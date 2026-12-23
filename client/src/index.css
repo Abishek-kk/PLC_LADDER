@@ -1,0 +1,53 @@
+@import '@fontsource/inter/400.css';
+@import '@fontsource/inter/500.css';
+@import '@fontsource/inter/600.css';
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    font-size: 14px;
+  }
+  :focus-visible {
+    outline: 2px solid #2563eb;
+    outline-offset: 1px;
+  }
+}
+
+@layer components {
+  .input {
+    @apply w-full rounded-md border border-line bg-white px-3 py-2 text-sm text-ink placeholder:text-muted/70 focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/15 disabled:bg-panel disabled:text-muted;
+  }
+  .label {
+    @apply mb-1 block text-xs font-medium text-ink;
+  }
+  .help {
+    @apply mt-1 text-xs text-muted;
+  }
+  .th {
+    @apply border-b border-line bg-panel px-3 py-2 text-left text-xs font-medium text-muted;
+  }
+  .td {
+    @apply border-b border-line px-3 py-2 align-top text-sm;
+  }
+}
+
+/* Ladder canvas: hover affordance on instruction hit targets. */
+.ladder-canvas .lv-hit:hover {
+  fill: rgba(37, 99, 235, 0.06);
+  stroke: rgba(37, 99, 235, 0.45);
+}
+
+.st-code .kw { color: #1d4ed8; font-weight: 600; }
+.st-code .ty { color: #7c3aed; }
+.st-code .cm { color: #6b7280; font-style: italic; }
+.st-code .nu { color: #b45309; }
+.st-code .lit { color: #0f766e; }
+.st-code .op { color: #374151; }

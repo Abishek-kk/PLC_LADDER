@@ -1,0 +1,11 @@
+node_modules/
+client/dist/
+server/storage/
+client/e2e/.storage/
+client/test-results/
+client/playwright-report/
+speech/models/*
+!speech/models/.gitkeep
+__pycache__/
+*.log
+.env

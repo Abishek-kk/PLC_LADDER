@@ -1,0 +1,23 @@
+{
+  "name": "plc-voicelogic",
+  "version": "1.0.0",
+  "private": true,
+  "description": "PLC VoiceLogic – Offline Voice-to-Ladder Programming Platform",
+  "workspaces": [
+    "core",
+    "server",
+    "client"
+  ],
+  "scripts": {
+    "dev": "concurrently -n server,client -c blue,green \"npm run dev -w server\" \"npm run dev -w client\"",
+    "build": "npm run build -w client",
+    "start": "npm run start -w server",
+    "test": "npm run test -w core && npm run test -w server",
+    "test:e2e": "npm run test:e2e -w client",
+    "typecheck": "npm run typecheck -w core && npm run typecheck -w server && npm run typecheck -w client"
+  },
+  "devDependencies": {
+    "concurrently": "^9.2.5",
+    "tsx": "^4.23.16"
+  }
+}
