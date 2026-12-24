@@ -371,8 +371,14 @@ def parse_instruction(sentence: str) -> ParsedInstruction:
     return result
 
 
+_ACTION_SPLIT_RE = re.compile(
+    r"\band\s+(?=(?:start|stop|activate|deactivate|turn|switch|run|enable|disable|halt)\b)",
+    re.IGNORECASE,
+)
+
+
 def parse_compound_instruction(sentence: str) -> list[ParsedInstruction]:
-    """Handle compound sentences with 'but', 'and also', or commas separating clauses."""
+    """Handle compound sentences with 'but', 'and also', commas, or 'and <action>'."""
     parts = re.split(r"\b(?:but|however)\b", sentence, maxsplit=1)
     if len(parts) == 2 and len(parts[1].strip()) > 10:
         results = [parse_instruction(p.strip()) for p in parts if p.strip()]
@@ -387,6 +393,24 @@ def parse_compound_instruction(sentence: str) -> list[ParsedInstruction]:
             results = [parse_instruction(c) for c in merged]
             if results and not any(r.is_ambiguous for r in results):
                 return results
+
+    parts = _ACTION_SPLIT_RE.split(sentence)
+    if len(parts) > 1:
+        clauses = [p.strip() for p in parts if len(p.strip()) > 3]
+        if len(clauses) > 1:
+            parses = [parse_instruction(c) for c in clauses]
+            has_mixed = (
+                any(any(a.action_type == "START" for a in p.actions) for p in parses)
+                and any(any(a.action_type == "STOP" for a in p.actions) for p in parses)
+            )
+            any_has_inputs = any(p.inputs for p in parses)
+            all_have_outputs = all(p.outputs for p in parses)
+            has_collective = re.search(r'\b(?:both|all)\b', clauses[0], re.IGNORECASE)
+            if has_mixed and any_has_inputs and all_have_outputs and not has_collective:
+                merged = _merge_condition_clauses(clauses)
+                results = [parse_instruction(c) for c in merged]
+                if results and not any(r.is_ambiguous for r in results):
+                    return results
 
     return [parse_instruction(sentence)]
 

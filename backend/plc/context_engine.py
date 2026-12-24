@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from .parser import ParsedInstruction, ParsedEntity, ParsedAction
+from .relationship_graph import RelationshipGraph, RelationshipEdge, RelType
 
 
 _SEQUENTIAL_MARKERS = [
@@ -19,7 +20,11 @@ _CONCURRENT_PATTERN = re.compile(
 )
 
 _DEPENDENCY_STOP_PATTERN = re.compile(
-    r"\bafter\s+([\w\s]+?)\s+(?:stops?|is\s+(?:off|stopped)|finishes?|completes?)\b"
+    r"\b(?:after|once|when)\s+([\w\s]+?)\s+(?:stops?|is\s+(?:off|stopped)|finishes?|completes?)\b"
+)
+
+_NEGATION_PATTERN = re.compile(
+    r"\bdo\s+not\b|\bnot\s+start\b|\bdo\s*n'?t\b|\bmust\s+not\b|\binhibit\b|\bprevent\b"
 )
 
 _CONDITION_DEVICE_PATTERN = re.compile(
@@ -27,7 +32,9 @@ _CONDITION_DEVICE_PATTERN = re.compile(
 )
 
 
-def enrich_instructions(instructions: list[ParsedInstruction]) -> list[ParsedInstruction]:
+def enrich_instructions(
+    instructions: list[ParsedInstruction],
+) -> list[ParsedInstruction]:
     if not instructions:
         return instructions
 
@@ -39,6 +46,7 @@ def enrich_instructions(instructions: list[ParsedInstruction]) -> list[ParsedIns
     _resolve_condition_devices(instructions)
     _resolve_level_conditions(instructions)
     _infer_detection_sensors(instructions)
+    _resolve_negation(instructions)
     _extract_relationships(instructions)
     _clean_dependency_outputs(instructions)
     _handle_termination_groups(instructions)
@@ -46,6 +54,68 @@ def enrich_instructions(instructions: list[ParsedInstruction]) -> list[ParsedIns
     _reevaluate_ambiguity(instructions)
 
     return instructions
+
+
+def build_relationship_graph(instructions: list[ParsedInstruction]) -> RelationshipGraph:
+    """Build a relationship graph from enriched instructions."""
+    graph = RelationshipGraph()
+
+    for inst in instructions:
+        for out in inst.outputs:
+            graph.add_node(out.canonical)
+        for inp in inst.inputs:
+            graph.add_node(inp.canonical)
+
+    for inst in instructions:
+        if not inst.outputs:
+            continue
+        primary_out = inst.outputs[0].canonical
+
+        if inst.depends_on_output:
+            rel = RelType.TEMPORAL if inst.timer else RelType.SEQUENTIAL
+            if any(a.action_type == "STOP" for a in inst.actions):
+                rel = RelType.DEPENDENCY
+            graph.add_edge(RelationshipEdge(
+                source=inst.depends_on_output,
+                target=primary_out,
+                rel_type=rel,
+                contact_type=inst.depends_on_contact,
+                timing=inst.timer.preset if inst.timer else None,
+                description=inst.original,
+            ))
+
+        for inp in inst.inputs:
+            if inp.canonical == inst.depends_on_output:
+                continue
+            has_stop = any(a.action_type == "STOP" for a in inst.actions)
+            if has_stop:
+                graph.add_edge(RelationshipEdge(
+                    source=inp.canonical,
+                    target=primary_out,
+                    rel_type=RelType.TERMINATION,
+                    contact_type=inp.contact_hint or "NC",
+                    description=inst.original,
+                ))
+            else:
+                graph.add_edge(RelationshipEdge(
+                    source=inp.canonical,
+                    target=primary_out,
+                    rel_type=RelType.CONDITIONAL,
+                    contact_type=inp.contact_hint or "NO",
+                    description=inst.original,
+                ))
+
+        if inst.latching_requested:
+            graph.add_edge(RelationshipEdge(
+                source=primary_out,
+                target=primary_out,
+                rel_type=RelType.CONCURRENT,
+                contact_type="NO",
+                description=f"Seal-in for {primary_out}",
+            ))
+
+    graph.validate()
+    return graph
 
 
 # ------------------------------------------------------------------
@@ -142,6 +212,24 @@ def _resolve_references(instructions: list[ParsedInstruction]) -> None:
                         inst.outputs.append(ParsedEntity(
                             canonical=canonical,
                             original=f"{canonical.lower()} (resolved: both)",
+                            span=(0, 0),
+                        ))
+
+        all_match = re.search(r"\ball\s+(\w+s?)\b", text)
+        if all_match:
+            type_word = all_match.group(1).rstrip("s").upper()
+            matching = list(dict.fromkeys(
+                c for c, _ in device_history if type_word in c
+            ))
+            if matching:
+                existing_out = [o for o in inst.outputs if type_word in o.canonical]
+                for e in existing_out:
+                    inst.outputs.remove(e)
+                for canonical in matching:
+                    if not any(o.canonical == canonical for o in inst.outputs):
+                        inst.outputs.append(ParsedEntity(
+                            canonical=canonical,
+                            original=f"{canonical.lower()} (resolved: all)",
                             span=(0, 0),
                         ))
 
@@ -262,16 +350,26 @@ def _extract_relationships(instructions: list[ParsedInstruction]) -> None:
         dep = _DEPENDENCY_STOP_PATTERN.search(text)
         if dep:
             ref = dep.group(1).strip()
+            matched_canonical = None
             for canonical in output_map:
                 if _matches_device_ref(ref, canonical):
-                    inst.depends_on_output = canonical
-                    inst.depends_on_contact = "NC"
+                    matched_canonical = canonical
                     break
-            if inst.depends_on_output:
-                if i == 0:
-                    continue
-                else:
-                    continue
+            if not matched_canonical:
+                for out in inst.outputs:
+                    if _matches_device_ref(ref, out.canonical):
+                        matched_canonical = out.canonical
+                        break
+            if matched_canonical:
+                inst.depends_on_output = matched_canonical
+                inst.depends_on_contact = "NC"
+                dep_outs = [o for o in inst.outputs
+                            if o.canonical == matched_canonical]
+                other_outs = [o for o in inst.outputs
+                              if o.canonical != matched_canonical]
+                if other_outs and dep_outs:
+                    inst.outputs = other_outs
+                continue
 
         if i == 0:
             continue
@@ -338,6 +436,15 @@ def _mark_sequence_steps(instructions: list[ParsedInstruction]) -> None:
 # ------------------------------------------------------------------
 # Ambiguity re-evaluation after enrichment
 # ------------------------------------------------------------------
+
+def _resolve_negation(instructions: list[ParsedInstruction]) -> None:
+    """Handle 'do not start when X' by flipping the input contact to NC."""
+    for inst in instructions:
+        if _NEGATION_PATTERN.search(inst.original.lower()):
+            for inp in inst.inputs:
+                if not inp.contact_hint:
+                    inp.contact_hint = "NC"
+
 
 def _infer_detection_sensors(instructions: list[ParsedInstruction]) -> None:
     """Infer PRODUCT_SENSOR when 'detect' appears with product/object but no sensor input."""

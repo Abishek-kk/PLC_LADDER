@@ -1147,5 +1147,267 @@ class TestCrossInstructionContext:
         assert "PUMP" not in outs
 
 
+# ============================================================
+# PART N: Problem 3 – Relationship Extraction Engine
+# ============================================================
+
+
+def _graph_edges(result: dict) -> list[dict]:
+    return result.get("relationship_graph", {}).get("edges", [])
+
+
+def _graph_validation(result: dict) -> dict:
+    return result.get("relationship_graph", {}).get("validation", {})
+
+
+def _rung_timer(rung) -> dict | None:
+    return rung.get("logic", {}).get("timer")
+
+
+class TestSequentialRelationship:
+
+    def test_then_keyword(self):
+        """P3-T1: 'then' creates sequential relationship MOTOR_1 → MOTOR_2."""
+        result = process_text("Start Motor 1, then start Motor 2.")
+        outs = _all_output_names(result)
+        assert "MOTOR_1" in outs
+        assert "MOTOR_2" in outs
+        rung2 = result["program"]["rungs"][1]
+        contacts = _rung_contacts(rung2)
+        assert ("MOTOR_1", "NO") in contacts
+        edges = _graph_edges(result)
+        seq = [e for e in edges if e["type"] == "sequential"]
+        assert len(seq) >= 1
+        assert seq[0]["source"] == "MOTOR_1"
+        assert seq[0]["target"] == "MOTOR_2"
+
+
+class TestTemporalRelationship:
+
+    def test_after_seconds(self):
+        """P3-T2: 'After 5 seconds' creates temporal edge with TON timer."""
+        result = process_text("Start Motor 1. After 5 seconds, start Motor 2.")
+        outs = _all_output_names(result)
+        assert "MOTOR_1" in outs
+        assert "MOTOR_2" in outs
+        rung2 = result["program"]["rungs"][1]
+        timer = _rung_timer(rung2)
+        assert timer is not None
+        assert timer["preset"] == 5.0
+        edges = _graph_edges(result)
+        temp = [e for e in edges if e["type"] == "temporal"]
+        assert len(temp) >= 1
+        assert temp[0]["timing"] == 5.0
+
+
+class TestSimultaneousRelationship:
+
+    def test_both_motors(self):
+        """P3-T3: 'Start both motors' resolves to MOTOR_1, MOTOR_2 in parallel."""
+        result = process_text("Start both motors simultaneously.")
+        outs = _all_output_names(result)
+        assert "MOTOR_1" in outs
+        assert "MOTOR_2" in outs
+        rungs = result["program"]["rungs"]
+        assert len(rungs) >= 2
+
+
+class TestConditionalRelationship:
+
+    def test_only_when(self):
+        """P3-T4: 'only when Sensor 1 is active' creates conditional relationship."""
+        result = process_text("Start Motor 2 only when Sensor 1 is active.")
+        outs = _all_output_names(result)
+        assert "MOTOR_2" in outs
+        ins = _all_input_names(result)
+        assert "SENSOR_1" in ins
+        rung = result["program"]["rungs"][0]
+        contacts = _rung_contacts(rung)
+        assert ("SENSOR_1", "NO") in contacts
+        edges = _graph_edges(result)
+        cond = [e for e in edges if e["type"] == "conditional"]
+        assert any(e["source"] == "SENSOR_1" and e["target"] == "MOTOR_2" for e in cond)
+
+
+class TestANDCondition:
+
+    def test_both_sensors_and(self):
+        """P3-T5: 'both Sensor 1 and Sensor 2' creates AND (series contacts)."""
+        result = process_text("Start the pump when both Sensor 1 and Sensor 2 are active.")
+        ins = _all_input_names(result)
+        assert "SENSOR_1" in ins
+        assert "SENSOR_2" in ins
+        rung = result["program"]["rungs"][0]
+        contacts = _rung_contacts(rung)
+        assert ("SENSOR_1", "NO") in contacts
+        assert ("SENSOR_2", "NO") in contacts
+        assert len(rung.get("branches", [])) == 0
+
+
+class TestORCondition:
+
+    def test_sensor_or_sensor(self):
+        """P3-T6: 'Sensor 1 or Sensor 2' creates OR (parallel branches)."""
+        result = process_text("Start the alarm when Sensor 1 or Sensor 2 becomes active.")
+        ins = _all_input_names(result)
+        assert "SENSOR_1" in ins
+        assert "SENSOR_2" in ins
+        rung = result["program"]["rungs"][0]
+        branches = _rung_branches(rung)
+        assert len(branches) >= 1
+
+
+class TestConcurrentRelationship:
+
+    def test_while_operates(self):
+        """P3-T7: 'while Motor 2 operates' keeps Motor 1 running concurrently."""
+        result = process_text("Keep Motor 1 running while Motor 2 operates.")
+        outs = _all_output_names(result)
+        assert "MOTOR_1" in outs
+        rung = result["program"]["rungs"][0]
+        contacts = _rung_contacts(rung)
+        assert ("MOTOR_2", "NO") in contacts
+        edges = _graph_edges(result)
+        conc = [e for e in edges if e["type"] == "concurrent"]
+        assert len(conc) >= 1
+
+
+class TestDependencyNCRelationship:
+
+    def test_after_stops(self):
+        """P3-T8: 'after Motor 1 stops' uses NC contact for dependency."""
+        result = process_text("Start Motor 2 after Motor 1 stops.")
+        outs = _all_output_names(result)
+        assert "MOTOR_2" in outs
+        rung = result["program"]["rungs"][0]
+        contacts = _rung_contacts(rung)
+        assert ("MOTOR_1", "NC") in contacts
+        edges = _graph_edges(result)
+        dep = [e for e in edges if e["contact_type"] == "NC"]
+        assert any(e["source"] == "MOTOR_1" and e["target"] == "MOTOR_2" for e in dep)
+
+
+class TestSelectiveStop:
+
+    def test_stop_one_keep_other(self):
+        """P3-T9: Stop Motor 2 selectively, Motor 1 keeps running."""
+        result = process_text("Stop Motor 2 when Sensor 1 activates, but keep Motor 1 running.")
+        outs = _all_output_names(result)
+        assert "MOTOR_2" in outs
+        assert "MOTOR_1" in outs
+        edges = _graph_edges(result)
+        term = [e for e in edges if e["type"] == "termination"]
+        assert any(e["source"] == "SENSOR_1" and e["target"] == "MOTOR_2" for e in term)
+
+
+class TestMultiStepSequence:
+
+    def test_three_motor_chain(self):
+        """P3-T10: Multi-step: M1 → 3s → M2, then 'once M2 stops' → 2s → M3."""
+        result = process_text(
+            "Start Motor 1. After 3 seconds, activate Motor 2. "
+            "Once Motor 2 stops, wait 2 seconds and activate Motor 3."
+        )
+        outs = _all_output_names(result)
+        assert "MOTOR_1" in outs
+        assert "MOTOR_2" in outs
+        assert "MOTOR_3" in outs
+        rungs = result["program"]["rungs"]
+        assert len(rungs) == 3
+        rung2 = rungs[1]
+        t2 = _rung_timer(rung2)
+        assert t2 is not None and t2["preset"] == 3.0
+        rung3 = rungs[2]
+        t3 = _rung_timer(rung3)
+        assert t3 is not None and t3["preset"] == 2.0
+        contacts3 = _rung_contacts(rung3)
+        assert ("MOTOR_2", "NC") in contacts3
+        edges = _graph_edges(result)
+        temp = [e for e in edges if e["type"] == "temporal"]
+        assert any(e["source"] == "MOTOR_1" and e["timing"] == 3.0 for e in temp)
+        assert any(e["source"] == "MOTOR_2" and e["timing"] == 2.0 for e in temp)
+
+
+class TestConveyorCylinder:
+
+    def test_start_stop_and_activate(self):
+        """P3-T11: Conveyor start/stop + cylinder activation on sensor."""
+        result = process_text(
+            "Start the conveyor when Start is pressed. "
+            "Stop it when Sensor 1 detects a product and activate the cylinder."
+        )
+        outs = _all_output_names(result)
+        assert "CONVEYOR" in outs
+        assert "CYLINDER" in outs
+        ins = _all_input_names(result)
+        assert "START_BUTTON" in ins
+        assert "SENSOR_1" in ins
+        rungs = result["program"]["rungs"]
+        assert len(rungs) >= 2
+
+
+class TestEmergencyStopAll:
+
+    def test_stop_all_motors(self):
+        """P3-T12: 'Stop all motors' with emergency stop uses NC contact."""
+        result = process_text("Stop all motors immediately when the emergency stop is activated.")
+        ins = _all_input_names(result)
+        assert "EMERGENCY_STOP" in ins
+        rung = result["program"]["rungs"][0]
+        contacts = _rung_contacts(rung)
+        assert ("EMERGENCY_STOP", "NC") in contacts
+        edges = _graph_edges(result)
+        term = [e for e in edges if e["type"] == "termination"]
+        assert len(term) >= 1
+
+
+class TestRelationshipGraph:
+
+    def test_graph_has_nodes_and_edges(self):
+        """Graph is populated with nodes and edges for multi-instruction input."""
+        result = process_text("Start Motor 1, then start Motor 2.")
+        graph = result.get("relationship_graph", {})
+        assert len(graph.get("nodes", [])) >= 2
+        assert len(graph.get("edges", [])) >= 1
+
+    def test_graph_valid_no_cycles(self):
+        """Simple sequential graph has no invalid cycles."""
+        result = process_text("Start Motor 1. After 5 seconds, start Motor 2.")
+        graph = result.get("relationship_graph", {})
+        assert len(graph.get("issues", [])) == 0
+
+    def test_complex_timer_concurrent_stop(self):
+        """P3-COMPLEX: Timer + concurrent + stop chain."""
+        result = process_text(
+            "Start Motor 1. After 5 seconds, activate Motor 2 while keeping Motor 1 running. "
+            "When Sensor 1 detects an object, turn OFF Motor 2."
+        )
+        outs = _all_output_names(result)
+        assert "MOTOR_1" in outs
+        assert "MOTOR_2" in outs
+        ins = _all_input_names(result)
+        assert "SENSOR_1" in ins
+        edges = _graph_edges(result)
+        types = {e["type"] for e in edges}
+        assert "concurrent" in types or "conditional" in types
+        assert "termination" in types
+
+    def test_full_process_sequence(self):
+        """P3-MULTI: Complete process with start/stop buttons and timer."""
+        result = process_text(
+            "Press Start to begin the process. Start Motor 1. After 5 seconds, start Motor 2. "
+            "Keep both motors running. Stop both motors when Stop is pressed."
+        )
+        outs = _all_output_names(result)
+        assert "MOTOR_1" in outs
+        assert "MOTOR_2" in outs
+        ins = _all_input_names(result)
+        assert "START_BUTTON" in ins
+        assert "STOP_BUTTON" in ins
+        edges = _graph_edges(result)
+        term = [e for e in edges if e["type"] == "termination"]
+        assert len(term) >= 1
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

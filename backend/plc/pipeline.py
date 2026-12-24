@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import re
+
 from .preprocessor import preprocess
 from .parser import parse_instruction, parse_compound_instruction, ParsedInstruction, ParsedAction, ParsedEntity
 from .ir import LadderProgram, ClarificationIssue
-from .context_engine import enrich_instructions
+from .context_engine import enrich_instructions, build_relationship_graph
 from .logic_engine import build_rungs
 from .ladder_generator import generate_diagram
 from .validator import validate
@@ -35,6 +37,7 @@ def process_text(text: str) -> dict:
         all_parsed.extend(parsed)
 
     all_parsed = enrich_instructions(all_parsed)
+    rel_graph = build_relationship_graph(all_parsed)
     all_parsed = _split_mixed_actions(all_parsed)
     all_parsed = _merge_timer_sequences(all_parsed)
     _materialise_dependencies(all_parsed)
@@ -98,6 +101,7 @@ def process_text(text: str) -> dict:
         "program": program.model_dump(),
         "diagram": diagram,
         "parsed_sentences": parsed_info,
+        "relationship_graph": rel_graph.to_dict(),
     }
 
 
@@ -250,6 +254,10 @@ def _split_mixed_actions(instructions: list[ParsedInstruction]) -> list[ParsedIn
             out_pos = text.find(raw)
             if out_pos < 0:
                 out_pos = text.find(out.canonical.lower().replace("_", " "))
+            if out_pos < 0 and "(resolved:" in out.original:
+                ref_m = re.search(r"\(resolved:\s*(\w+)", out.original)
+                if ref_m:
+                    out_pos = text.find(ref_m.group(1).lower())
             before = text[:out_pos] if out_pos > 0 else ""
             last_stop = max((before.rfind(w) for w in ACTIONS_STOP), default=-1)
             last_start = max((before.rfind(w) for w in ACTIONS_START), default=-1)
