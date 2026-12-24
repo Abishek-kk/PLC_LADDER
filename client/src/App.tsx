@@ -11,6 +11,9 @@ type InputMode = 'upload' | 'record';
 
 interface TranscriptionData {
   text: string;
+  corrected_text?: string;
+  corrections?: { original: string; suggested: string; position: number }[];
+  has_corrections?: boolean;
   segments: { start: number; end: number; text: string }[];
   language: string;
   duration: number;

@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from plc import process_text
+from plc.transcription import WHISPER_PROMPT, suggest_corrections
 
 app = FastAPI(title="Voice-to-Text API", version="1.0.0")
 
@@ -101,6 +102,7 @@ async def transcribe(audio: UploadFile = File(...)):
             language=None,
             task="transcribe",
             verbose=False,
+            initial_prompt=WHISPER_PROMPT,
         )
         elapsed = round(time.time() - start, 2)
 
@@ -111,15 +113,21 @@ async def transcribe(audio: UploadFile = File(...)):
                     "start": round(seg["start"], 2),
                     "end": round(seg["end"], 2),
                     "text": seg["text"].strip(),
+                    "avg_logprob": round(seg.get("avg_logprob", 0), 3),
                 }
             )
 
         detected_language = result.get("language", "en")
         full_text = result.get("text", "").strip()
 
+        correction_result = suggest_corrections(full_text)
+
         return JSONResponse(
             {
                 "text": full_text,
+                "corrected_text": correction_result["corrected_text"],
+                "corrections": correction_result["corrections"],
+                "has_corrections": correction_result["has_corrections"],
                 "segments": segments,
                 "language": detected_language,
                 "duration": elapsed,

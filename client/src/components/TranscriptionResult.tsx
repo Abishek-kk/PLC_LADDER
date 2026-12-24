@@ -1,5 +1,5 @@
 import { useState, useCallback, useRef } from 'react';
-import { Copy, Check, Download, RotateCcw, Pencil, Languages, Clock, Cpu, Zap } from 'lucide-react';
+import { Copy, Check, Download, RotateCcw, Pencil, Languages, Clock, Cpu, Zap, AlertTriangle } from 'lucide-react';
 
 interface Segment {
   start: number;
@@ -7,8 +7,17 @@ interface Segment {
   text: string;
 }
 
+interface Correction {
+  original: string;
+  suggested: string;
+  position: number;
+}
+
 interface TranscriptionData {
   text: string;
+  corrected_text?: string;
+  corrections?: Correction[];
+  has_corrections?: boolean;
   segments: Segment[];
   language: string;
   duration: number;
@@ -23,9 +32,10 @@ interface Props {
 }
 
 export default function TranscriptionResult({ data, onReset, onGenerateLadder, isGenerating }: Props) {
-  const [editedText, setEditedText] = useState(data.text);
+  const [editedText, setEditedText] = useState(data.corrected_text || data.text);
   const [isEditing, setIsEditing] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [showOriginal, setShowOriginal] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   const handleCopy = useCallback(async () => {
@@ -87,6 +97,48 @@ export default function TranscriptionResult({ data, onReset, onGenerateLadder, i
           {data.model}
         </span>
       </div>
+
+      {/* Correction banner */}
+      {data.has_corrections && data.corrections && data.corrections.length > 0 && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50 p-4">
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="h-4 w-4 text-amber-600 mt-0.5 shrink-0" />
+            <div className="flex-1 min-w-0">
+              <p className="text-sm font-medium text-amber-800">
+                {data.corrections.length} word{data.corrections.length > 1 ? 's' : ''} corrected for PLC vocabulary
+              </p>
+              <div className="mt-2 flex flex-wrap gap-2">
+                {data.corrections.map((c, i) => (
+                  <span key={i} className="inline-flex items-center gap-1.5 rounded-md bg-amber-100 px-2 py-1 text-xs">
+                    <span className="line-through text-amber-600">{c.original}</span>
+                    <span className="text-amber-800">→</span>
+                    <span className="font-medium text-amber-900">{c.suggested}</span>
+                  </span>
+                ))}
+              </div>
+              <div className="mt-2 flex items-center gap-3">
+                <button
+                  onClick={() => setShowOriginal(!showOriginal)}
+                  className="text-xs text-amber-700 underline hover:text-amber-900"
+                >
+                  {showOriginal ? 'Hide' : 'Show'} original text
+                </button>
+                <button
+                  onClick={() => { setEditedText(data.text); setIsEditing(true); }}
+                  className="text-xs text-amber-700 underline hover:text-amber-900"
+                >
+                  Revert to original
+                </button>
+              </div>
+              {showOriginal && (
+                <p className="mt-2 text-xs text-amber-700 bg-amber-100 rounded-md p-2 font-mono">
+                  {data.text}
+                </p>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Transcript card */}
       <div className="card">
