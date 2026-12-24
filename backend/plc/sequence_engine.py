@@ -1,0 +1,673 @@
+"""Sequence Management Engine: orders the operations of the validated IR into explicit steps.
+
+Each group of devices linked by order, time or a shared event becomes one `SequencePlan`:
+which outputs are on in every step, what ends the step, and what Start, Stop and Reset do.
+`logic_engine` turns the plan into rungs. Instructions that do not form a single ordered
+chain are left to the per-device logic, or refused when they can never run.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Iterable, Optional
+
+from pydantic import Field
+
+from .binding import looks_like_command
+from .ir import ClarificationIssue, TimerType
+from .ir_builder import describe_trigger, is_abort, split_device_id, trigger_signature
+from .program_ir import (
+    ActionType, Condition, ControlKind, DeviceRole, Operation, ProgramIR, SignalState, Timer, Trigger, _Strict,
+)
+
+_ENDS_ON = (ActionType.TURN_OFF, ActionType.RESET)
+
+
+class SequenceState(str, Enum):
+    IDLE = "IDLE"
+    READY = "READY"          # idle, and every interlock for starting is satisfied
+    RUNNING = "RUNNING"      # the active step is a timed run or waits only for its own device
+    WAITING = "WAITING"      # the active step waits for a delay or a sensor
+    COMPLETED = "COMPLETED"  # the last step is reached; its outputs stay as that step left them
+    ABORTED = "ABORTED"      # stopped before the last step; nothing continues until a new Start
+
+
+_ACTIVE = {SequenceState.RUNNING, SequenceState.WAITING}
+VALID_TRANSITIONS: dict[SequenceState, set[SequenceState]] = {
+    SequenceState.IDLE: {SequenceState.READY, *_ACTIVE},
+    SequenceState.READY: {SequenceState.IDLE, *_ACTIVE},
+    SequenceState.RUNNING: {*_ACTIVE, SequenceState.COMPLETED, SequenceState.ABORTED, SequenceState.IDLE},
+    SequenceState.WAITING: {*_ACTIVE, SequenceState.COMPLETED, SequenceState.ABORTED, SequenceState.IDLE},
+    SequenceState.COMPLETED: {*_ACTIVE, SequenceState.IDLE, SequenceState.READY},
+    SequenceState.ABORTED: {*_ACTIVE, SequenceState.IDLE, SequenceState.READY},
+}
+
+
+class Implementation(str, Enum):
+    STEP_BITS = "STEP_BITS"        # one memory bit per step
+    # The outputs themselves already hold the position. Steps with nothing to wait for pass within one scan.
+    DEVICE_LOGIC = "DEVICE_LOGIC"
+
+
+class Repeat(str, Enum):
+    ONCE_PER_START = "ONCE_PER_START"
+    CONTINUOUS = "CONTINUOUS"
+    UNSPECIFIED = "UNSPECIFIED"
+
+
+class Transition(_Strict):
+    to: str
+    condition: str
+    trigger: Trigger = Field(default_factory=list)  # IR condition ids that must hold
+    timer: Optional[str] = None
+    timed_from: list[str] = Field(default_factory=list)  # steps during which the timer runs
+    needs_new_signal: bool = False  # in a repeating cycle, last cycle's detection must have cleared first
+    operations: list[str] = Field(default_factory=list)
+
+
+class Step(_Strict):
+    id: str
+    number: int
+    state: SequenceState
+    operations: list[str]
+    active_outputs: list[str]
+    held_outputs: list[str]
+    devices: list[str]
+    entry_condition: str
+    completion_condition: str
+    depends_on: list[str]
+    timers: list[str]
+    sensors: list[str]
+    transitions: list[Transition] = Field(default_factory=list)
+    on_stop: str
+
+
+class StateRule(_Strict):
+    """When the sequence is in a state. Contacts are names, '/' meaning 'is off'; first match wins."""
+    state: SequenceState
+    step: Optional[str] = None
+    when: list[list[str]]
+
+
+class SequencePlan(_Strict):
+    id: str
+    implementation: Implementation
+    outputs: list[str]
+    start: Trigger
+    permissives: Trigger = Field(default_factory=list)
+    stop: Trigger
+    reset: Trigger
+    safe_state: dict[str, str]
+    restart_when_completed: bool
+    repeat: Repeat
+    steps: list[Step]
+    states: list[StateRule] = Field(default_factory=list)
+    stop_operations: list[str]
+
+    def bit(self, name: str) -> str:
+        return f"{self.id}_{name}"
+
+    def step(self, step_id: str) -> Step:
+        return next(s for s in self.steps if s.id == step_id)
+
+
+@dataclass
+class SequenceReport:
+    plans: list[SequencePlan] = field(default_factory=list)
+    issues: list[ClarificationIssue] = field(default_factory=list)
+    blocked: dict[str, tuple[str, str]] = field(default_factory=dict)  # device -> (reason, suggestion)
+
+    def warn(self, message: str, suggestion: str = "", severity: str = "warning") -> None:
+        if not any(i.message == message for i in self.issues):
+            self.issues.append(ClarificationIssue(message=message, severity=severity, suggestion=suggestion))
+
+    @property
+    def managed(self) -> set[str]:
+        """Outputs driven by step bits instead of their own logic."""
+        return {d for p in self.plans if p.implementation == Implementation.STEP_BITS for d in p.outputs}
+
+
+class _NotOneChain(Exception):
+    """The operations are valid but do not follow one another in a single order."""
+
+
+class _Impossible(Exception):
+    """The sequence can never run as described."""
+
+    def __init__(self, reason: str, suggestion: str = "", only_step: bool = False):
+        super().__init__(reason)
+        self.suggestion = suggestion
+        self.only_step = only_step  # the steps before the impossible one still work
+
+
+@dataclass(eq=False)
+class _Event:
+    """Operations that happen together, and what makes them happen."""
+    operations: list[Operation]
+    trigger: Trigger
+    timer: Timer | None
+    refs: list[Condition] = field(default_factory=list)    # states of devices in this sequence
+    inputs: list[Condition] = field(default_factory=list)  # everything else
+    after: _Event | None = None  # the event its timer counts from, when both share one signal
+
+    @property
+    def starts(self) -> list[str]:
+        return [o.target for o in self.operations if o.action == ActionType.TURN_ON]
+
+    @property
+    def stops(self) -> list[str]:
+        return [o.target for o in self.operations if o.action in _ENDS_ON]
+
+
+@dataclass(eq=False)
+class _Draft:
+    """A step while the chain is being built."""
+    operations: list[Operation]
+    on: list[str]
+    entry: _Event | None
+    exit: _Event | None = None
+    timed_from: int = 0
+    exit_trigger: Trigger = field(default_factory=list)
+    loops_to: int | None = None
+    entered: tuple[int, float] = (0, 0.0)  # (external events so far, seconds since the last one)
+
+
+def plan_sequences(ir: ProgramIR, withheld: Iterable[str] = ()) -> SequenceReport:
+    """Plan every sequence in a structurally valid IR. `withheld` devices already failed validation."""
+    report = SequenceReport()
+    planner = _Planner(ir, set(withheld), report)
+    groups = planner.groups()
+    for devices in groups:
+        planner.plan(devices)
+    named = any(re.search(r"\b(?:sequence|cycle)\b", s.text.lower()) for s in ir.statements)
+    if named and len(groups) > 1 and not report.plans and not report.blocked:
+        report.warn(f"The instructions mention a sequence, but nothing says in which order {_names(sum(groups, []))} "
+                    "work: each follows only its own signal.",
+                    "Link the steps, e.g. 'After Motor 1 starts, start Motor 2 when Sensor 1 is active'.")
+    return report
+
+
+class _Planner:
+    def __init__(self, ir: ProgramIR, withheld: set[str], report: SequenceReport):
+        self.ir = ir
+        self.withheld = withheld
+        self.report = report
+        outputs = {d.id for d in ir.devices if d.role == DeviceRole.OUTPUT}
+        self.outputs = outputs
+        self.aborts = [o for o in ir.operations if is_abort(ir, o) and not self._is_a_step(o)]
+        self.process = [o for o in ir.operations if o.target in outputs and o not in self.aborts
+                        and o.action != ActionType.INHIBIT and not self._is_reset(o)]
+
+    # -- which operations belong together ------------------------------
+
+    def _is_a_step(self, op: Operation) -> bool:
+        """'Press Stop to stop the pump. When the pump stops, start the fan': here Stop is a step.
+
+        A stop for several devices, or for everything, always interrupts: it must never start anything.
+        """
+        general = any(re.search(r"\b(?:all|every\w*|both)\b", s.text.lower())
+                      for s in self.ir.statements if s.id in op.trace.statements)
+        shared = any(o.target != op.target and set(o.trace.statements) & set(op.trace.statements)
+                     and self._signature(o) == self._signature(op) for o in self.ir.operations)
+        if general or shared or any(c.statement in op.trace.statements for c in self.ir.controls):
+            return False
+
+        def waits_for_stop(o: Operation) -> bool:
+            return any(c.source == op.target and c.state == SignalState.OFF for c in self._conditions(o))
+        ends = [o for o in self.ir.operations_on(op.target, *_ENDS_ON) if not is_abort(self.ir, o)]
+        return not ends and any(waits_for_stop(o) for o in self.ir.operations if o.action == ActionType.TURN_ON)
+
+    def _conditions(self, op: Operation) -> list[Condition]:
+        ids = dict.fromkeys(c for alternative in self.ir.device_trigger(op) for c in alternative)
+        return [self.ir.condition(c) for c in ids]
+
+    def _links(self, op: Operation) -> list[str]:
+        """Outputs this operation follows on from, as opposed to merely running alongside."""
+        return [c.source for c in self._conditions(op)
+                if c.source in self.outputs and (c.transition or self.ir.timer_of(op))]
+
+    def groups(self) -> list[list[str]]:
+        parent = {o.target: o.target for o in self.process}
+
+        def find(d: str) -> str:
+            while parent[d] != d:
+                d = parent[d]
+            return d
+
+        def join(a: str, b: str) -> None:
+            if a in parent and b in parent:
+                parent[find(b)] = find(a)
+
+        for op in self.process:
+            for source in self._links(op):
+                join(source, op.target)
+            for other in self.process:
+                if set(op.trace.statements) & set(other.trace.statements) and self._signature(other) in (
+                        self._signature(op), self._counted_from(op)):
+                    join(other.target, op.target)
+        roots = dict.fromkeys(find(d) for d in parent)
+        return [[d for d in parent if find(d) == root] for root in roots]
+
+    def _signature(self, op: Operation):
+        return trigger_signature(self.ir, op.trigger)
+
+    def _counted_from(self, op: Operation):
+        """The signature of the signal that starts this operation's timer."""
+        timer = self.ir.timer_of(op)
+        return trigger_signature(self.ir, timer.enabled_by) if timer else None
+
+    def _events(self, devices: list[str]) -> list[_Event]:
+        events: dict[object, _Event] = {}
+        for op in [o for o in self.process if o.target in devices]:
+            event = events.setdefault(self._signature(op), _Event([], self.ir.device_trigger(op), self.ir.timer_of(op)))
+            event.operations.append(op)
+            for c in self._conditions(op):
+                known = event.refs if c.source in devices else event.inputs
+                if c not in known:
+                    known.append(c)
+        for event in events.values():
+            # "stop A and start B after 3 seconds" on one signal: B is timed from the step that stops A.
+            event.after = events.get(self._counted_from(event.operations[0])) if event.inputs else None
+            if event.after:
+                event.trigger, event.refs, event.inputs = [], [], []
+        return list(events.values())
+
+    # -- planning ------------------------------------------------------
+
+    def plan(self, devices: list[str]) -> None:
+        events = self._events(devices)
+        linked = any(self._links(o) for e in events for o in e.operations) or any(
+            e.after or e.starts and e.stops for e in events)
+        if len(events) < 2 or not linked:
+            return
+        stops = [o for o in self.aborts if o.target in devices]
+        needs_memory = self._needs_memory(events)
+        try:
+            self._check_understood(devices, events)
+            drafts = self._chain(devices, events)
+            plan = self._describe(devices, drafts, stops, needs_memory)
+        except _NotOneChain as problem:
+            if self._drops_out(events):
+                for d in devices:
+                    self.report.blocked.setdefault(d, (
+                        f"the order of its sequence is not clear: {problem}",
+                        "Say which happens first, e.g. 'After Motor 2 starts, stop Motor 1 when Sensor 1 is active'."))
+            elif needs_memory:
+                self.report.warn(f"{_names(devices)} could not be ordered into one sequence: {problem}",
+                                 "Each device follows its own conditions instead. Check that this is intended.")
+            return
+        except _Impossible as problem:
+            if problem.only_step and not needs_memory:
+                # Nothing has to be remembered, so each output's own rung is still correct.
+                self.report.warn(f"{_names(devices)}: {problem}", problem.suggestion, severity="error")
+                return
+            for d in devices:
+                self.report.blocked.setdefault(d, (str(problem), problem.suggestion))
+            return
+        self.report.plans.append(plan)
+
+    def _needs_memory(self, events: list[_Event]) -> bool:
+        """Whether the outputs alone cannot tell how far the sequence has got."""
+        if any(e.stops for e in events):
+            return True
+        started = [d for e in events for d in e.starts]
+        return len(started) != len(set(started)) or self._drops_out(events)
+
+    def _drops_out(self, events: list[_Event]) -> bool:
+        """Whether a button starts a device that later steps need, but nothing keeps it on after the press."""
+        for e in events:
+            momentary = any("BUTTON" in c.source for c in e.inputs)
+            unheld = {d for d in e.starts if not ((s := self.ir.on_state(d)) and s.held)}
+            followed = any(later.after is e or any(r.source in unheld for r in later.refs) for later in events)
+            if momentary and followed:
+                return True
+        return False
+
+    def _check_understood(self, devices: list[str], events: list[_Event]) -> None:
+        """A sequence with a missing step, or an unreadable stop, must not be generated in part."""
+        lost = [d for d in devices if d in self.withheld]
+        if lost:
+            raise _Impossible(f"it belongs to a sequence whose step for {_names(lost)} was not accepted.")
+        order = {s.id: s.order for s in self.ir.statements}
+        text = {s.id: s.text for s in self.ir.statements}
+        first = min(order[s] for e in events for o in e.operations for s in o.trace.statements)
+        for u in self.ir.unresolved:
+            missing_step = order[u.statement] > first and looks_like_command(text[u.statement])
+            if missing_step or u.affects_stop:
+                raise _Impossible(f"it belongs to a sequence with an instruction that was not understood: "
+                                  f"\"{text[u.statement]}\".", "Rephrase that instruction and generate again.")
+
+    # -- ordering ------------------------------------------------------
+
+    def _chain(self, devices: list[str], events: list[_Event]) -> list[_Draft]:
+        for d in devices:
+            state = self.ir.on_state(d)
+            if state and state.while_conditions:
+                raise _NotOneChain(f"{d} runs only while another condition is true.")
+        for e in events:
+            if any(self.ir.counter_of(o) for o in e.operations):
+                raise _NotOneChain("it contains a counter.")
+            if e.timer and e.timer.type != TimerType.TON:
+                raise _NotOneChain(f"it contains a {e.timer.type.value} timer.")
+            refs = [{c for c in alternative if self.ir.condition(c).source in devices} for alternative in e.trigger]
+            if any(r != refs[0] for r in refs):
+                raise _NotOneChain("one step can follow several different steps.")
+
+        first = self._first(events)
+        for e in events:
+            if e is not first and not (e.trigger or e.after):
+                raise _Impossible(f"nothing says when the step for {_names(e.starts + e.stops)} should happen "
+                                  f"({'; '.join(o.trace.normalized for o in e.operations)}).",
+                                  "Give the command a condition or a time.")
+        remaining = [e for e in events if e is not first]
+        drafts: list[_Draft] = []
+        since: dict[object, int] = {}  # device or event -> the step in which it last changed
+        self._enter(drafts, since, first)
+        while remaining:
+            event = self._next(drafts, since, remaining)
+            if event is None:
+                break
+            remaining.remove(event)
+            self._enter(drafts, since, event)
+        self._check_leftovers(drafts, remaining)
+        return drafts
+
+    def _first(self, events: list[_Event]) -> _Event:
+        roots = [e for e in events if not e.refs and not e.stops and not e.after]
+        stop_only = [d for e in events if not e.refs and not e.after for d in e.stops]
+        if not roots and stop_only:
+            raise _NotOneChain(f"nothing starts {_names(stop_only)}.")
+        if not roots:
+            waits = "; ".join(f"{_names(e.starts or e.stops)} waits for {describe_trigger(self.ir, e.trigger)}"
+                              for e in events)
+            raise _Impossible(f"the sequence can never start ({waits}).",
+                              "Say which button or sensor starts the first step.")
+        with_start = [e for e in roots if any(split_device_id(c.source)[0] == "START_BUTTON" for c in e.inputs)]
+        return (with_start or roots)[0]
+
+    @staticmethod
+    def _anchor(since: dict[object, int], event: _Event) -> int | None:
+        """The step from which the event's timer counts."""
+        return since[event.after] if event.after else max((since[c.source] for c in event.refs), default=None)
+
+    def _enter(self, drafts: list[_Draft], since: dict[object, int], event: _Event) -> None:
+        on = list(drafts[-1].on) if drafts else []
+        count, seconds = drafts[-1].entered if drafts else (0, 0.0)
+        if event.timer and (event.inputs or not drafts):
+            # "3 seconds after Sensor 1 detects": remember the detection, then wait in a step of its own.
+            detected = _Event([], event.trigger, None, event.refs, event.inputs)
+            if drafts:
+                drafts[-1].exit, drafts[-1].exit_trigger = detected, event.trigger
+            drafts.append(_Draft([], on, detected, exit=event, timed_from=len(drafts), entered=(count + 1, 0.0)))
+            entered = (count + 1, event.timer.preset)
+        elif drafts:
+            anchor = self._anchor(since, event)
+            anchor = len(drafts) - 1 if anchor is None else anchor
+            drafts[-1].exit, drafts[-1].exit_trigger, drafts[-1].timed_from = event, event.trigger, anchor
+            if event.inputs:
+                entered = (count + 1, 0.0)
+            elif event.timer:
+                entered = (count, drafts[anchor].entered[1] + event.timer.preset)
+            else:
+                entered = (count, seconds)
+        else:
+            entered = (0, 0.0)
+        on = list(on)
+        for op in event.operations:
+            if op.action == ActionType.TURN_ON and op.target not in on:
+                on.append(op.target)
+            elif op.action in _ENDS_ON and op.target in on:
+                on.remove(op.target)
+            since[op.target] = len(drafts)
+        since[event] = len(drafts)
+        drafts.append(_Draft(list(event.operations), on, event, entered=entered))
+
+    def _next(self, drafts: list[_Draft], since: dict[object, int], remaining: list[_Event]) -> _Event | None:
+        on = drafts[-1].on
+
+        def holds(c: Condition) -> bool:
+            return c.source in since and (c.source in on) == (c.state == SignalState.ON)
+
+        def has_effect(e: _Event) -> bool:
+            return any(d not in on for d in e.starts) or any(d in on for d in e.stops)
+
+        ready = [e for e in remaining if has_effect(e) and all(holds(c) for c in e.refs)
+                 and (not e.after or e.after in since)]
+        external = [e for e in ready if e.inputs or not e.refs and not e.after]
+        timed = [e for e in ready if e not in external and e.timer]
+        immediate = [e for e in ready if e not in external and not e.timer]
+        if immediate:
+            return immediate[0]
+        if timed and external:
+            raise _NotOneChain(f"the timed step for {_names(timed[0].starts + timed[0].stops)} and the signal from "
+                               f"{_names(c.source for c in external[0].inputs)} can come in either order.")
+        if timed:
+            return min(timed, key=lambda e: self._due(drafts, since, e))
+        if len(external) > 1 and not any(e.starts for e in external):
+            raise _NotOneChain(f"{_names(d for e in external for d in e.stops)} stop independently of each other.")
+        for e in external[1:]:
+            names = _names(c.source for c in e.inputs)
+            self.report.warn(
+                f"{names} is only checked after the step for {_names(external[0].starts + external[0].stops)}, "
+                "in the order of the instructions.", f"If {names} can come earlier, say what should happen then.")
+        return external[0] if external else None
+
+    def _due(self, drafts: list[_Draft], since: dict[object, int], event: _Event) -> float:
+        """Seconds from now until the timer of `event` is done."""
+        count, now = drafts[-1].entered
+        anchor_count, begun = drafts[self._anchor(since, event)].entered
+        if anchor_count != count:
+            raise _NotOneChain("a timer runs across a step of unknown length.")
+        left = begun + event.timer.preset - now
+        if left < 0:
+            raise _NotOneChain("a timer would already be done before the step it belongs to.")
+        return left
+
+    def _check_leftovers(self, drafts: list[_Draft], remaining: list[_Event]) -> None:
+        def reached(c: Condition) -> bool:
+            """Whether some step switches the device to the state this condition waits for."""
+            was_on = [False] + [c.source in d.on for d in drafts]
+            changes = {b for a, b in zip(was_on, was_on[1:]) if a != b}
+            return (c.state == SignalState.ON) in changes
+
+        for e in remaining:
+            who = _names(e.starts + e.stops)
+            never = next((c for c in e.refs if not reached(c)), None)
+            if never:
+                word = "start" if never.state == SignalState.ON else "stop"
+                by_stop = [o for o in self.aborts if o.target == never.source and word == "stop"]
+                if by_stop:
+                    raise _Impossible(
+                        f"the step for {who} can never be reached: it waits for {never.source} to stop, but only "
+                        f"'{describe_trigger(self.ir, self.ir.device_trigger(by_stop[0]))}' stops it, and that "
+                        "cancels the whole sequence.", f"Say which step stops {never.source}.", only_step=True)
+                raise _Impossible(f"the step for {who} can never be reached: it waits for {never.source} to {word}, "
+                                  f"but no earlier step makes it {word}.",
+                                  f"Say what makes {never.source} {word}.", only_step=True)
+            if any((c.source in drafts[-1].on) != (c.state == SignalState.ON) for c in e.refs):
+                raise _NotOneChain(f"the step for {who} depends on a device that has already changed by then.")
+            raise _Impossible(f"the step for {who} would change nothing at its place in the sequence "
+                              f"({'; '.join(o.trace.normalized for o in e.operations)}).",
+                              "Remove the instruction or say when it should happen.", only_step=True)
+
+    # -- result --------------------------------------------------------
+
+    def _describe(self, devices: list[str], drafts: list[_Draft], stops: list[Operation], needs_memory: bool
+                  ) -> SequencePlan:
+        if any(self.ir.timer_of(o) for o in stops):
+            raise _NotOneChain("it has a delayed stop.")
+        plan_id = f"SEQ{len(self.report.plans) + 1}"
+        repeat = self._close_cycle(drafts, needs_memory)
+        kinds = {c.kind for c in self.ir.controls}
+        resets = [o for o in stops if self._is_reset(o)]
+        resets += [o for o in self.ir.operations if o.target in devices and o not in stops and self._is_reset(o)]
+        stops = [o for o in stops if o not in resets]
+        stop, reset = self._merged(stops), self._merged(resets)
+        start = drafts[0].entry.trigger
+
+        steps = [self._step(plan_id, i, drafts, bool(stop), devices) for i in range(len(drafts))]
+        if repeat == Repeat.CONTINUOUS and drafts[-1].loops_to is not None:
+            for step in steps[drafts[-1].loops_to:]:
+                step.transitions[0].needs_new_signal = bool(step.sensors)
+        plan = SequencePlan(
+            id=plan_id, outputs=devices, start=start, permissives=self._permissives(drafts), stop=stop, reset=reset,
+            implementation=Implementation.STEP_BITS if needs_memory else Implementation.DEVICE_LOGIC,
+            safe_state={d: "OFF" for d in devices}, repeat=repeat, steps=steps,
+            restart_when_completed=not stop or not drafts[-1].on or ControlKind.RESTART in kinds,
+            stop_operations=[o.id for o in stops + resets])
+        plan.states = self._state_rules(plan)
+        if needs_memory:
+            self._report_start_and_stop(plan, stops, drafts)
+        return plan
+
+    @staticmethod
+    def _is_reset(op: Operation) -> bool:
+        return op.action == ActionType.RESET and op.trace.phrase.startswith("reset")
+
+    def _merged(self, operations: list[Operation]) -> Trigger:
+        merged: Trigger = []
+        for op in operations:
+            merged += [a for a in self.ir.device_trigger(op) if a not in merged]
+        return merged
+
+    def _close_cycle(self, drafts: list[_Draft], needs_memory: bool) -> Repeat:
+        kinds = {c.kind for c in self.ir.controls}
+        last = drafts[-1]
+        started_before = {d for draft in drafts[:-2] for d in draft.on} - set(drafts[-2].on)
+        runs_again = sorted(started_before & set(last.entry.starts))
+        start_inputs = drafts[0].entry.inputs
+        by_sensor = bool(start_inputs) and not any("BUTTON" in c.source for c in start_inputs)
+
+        if ControlKind.REPEAT in kinds and needs_memory and not (by_sensor and not last.on):
+            target = next((i for i, d in enumerate(drafts[:-2]) if set(d.on) == set(last.on)), None)
+            if target is None and not last.on:
+                target = 0
+            if target is None:
+                raise _Impossible(f"the cycle should repeat, but nothing ends its last step "
+                                  f"({_names(last.on)} stays on).", "Say how long the last step lasts or what ends it.")
+            if target == len(drafts) - 2:
+                raise _Impossible(f"the cycle should repeat, but {_names(drafts[target].on)} would never switch off.",
+                                  "Say how long to wait before the next cycle.")
+            drafts.pop()
+            drafts[-1].loops_to = target
+            return Repeat.CONTINUOUS
+        if ControlKind.REPEAT in kinds:
+            return Repeat.CONTINUOUS
+        if runs_again and ControlKind.ONCE not in kinds:
+            waits_for = next((d.exit.inputs for d in drafts if set(d.on) == set(last.on) and d.exit), [])
+            again = f"the next {_names([c.source for c in waits_for])} signal" if waits_for else "the process"
+            self.report.warn(
+                f"It is not clear whether the cycle repeats: {_names(runs_again)} runs again after the last step, but "
+                f"the instructions do not say whether {again} starts another cycle. The ladder runs one cycle and "
+                f"then leaves {_names(last.on)} on.",
+                "Add 'Repeat the cycle until Stop is pressed' or 'Run the cycle only once'.", severity="error")
+            return Repeat.UNSPECIFIED
+        return Repeat.ONCE_PER_START
+
+    def _permissives(self, drafts: list[_Draft]) -> Trigger:
+        """Start conditions other than the button itself."""
+        result: Trigger = []
+        for alternative in drafts[0].entry.trigger:
+            buttons = [c for c in alternative if "BUTTON" in self.ir.condition(c).source]
+            others = [c for c in alternative if c not in buttons]
+            if buttons and others and others not in result:
+                result.append(others)
+        return result
+
+    def _step(self, plan_id: str, index: int, drafts: list[_Draft], has_stop: bool, devices: list[str]) -> Step:
+        def step_id(i: int) -> str:
+            return f"{plan_id}_STEP{i + 1}"
+
+        draft = drafts[index]
+        transitions = []
+        if draft.exit:
+            target = index + 1 if draft.loops_to is None else draft.loops_to
+            timer = draft.exit.timer
+            transitions.append(Transition(
+                to=step_id(target), trigger=draft.exit_trigger, timer=timer.id if timer else None,
+                timed_from=[step_id(i) for i in range(draft.timed_from, index + 1)] if timer else [],
+                condition=self._condition_text(draft), operations=[o.id for o in draft.exit.operations]))
+        entry = "the sequence starts" if index == 0 else self._condition_text(drafts[index - 1])
+        start = describe_trigger(self.ir, drafts[0].entry.trigger)
+        if index == 0:
+            entry = start or "the PLC starts running"
+        before = drafts[index - 1].on if index else []
+        sensors = [c.source for c in draft.exit.inputs] if draft.exit and draft.exit_trigger else []
+        used = [d for o in draft.operations for d in o.trace.devices] + draft.on + sensors
+        return Step(
+            id=step_id(index), number=index + 1, state=self._activity(draft), entry_condition=entry,
+            operations=[o.id for o in draft.operations], active_outputs=list(draft.on),
+            held_outputs=[d for d in draft.on if d in before], devices=list(dict.fromkeys(used)),
+            completion_condition=self._condition_text(draft) if draft.exit else "none: this is the last step",
+            depends_on=[step_id(index - 1)] if index else [],
+            timers=[draft.exit.timer.id] if draft.exit and draft.exit.timer else [], sensors=sensors,
+            transitions=transitions,
+            on_stop=(f"{_names(devices)} OFF, timers cleared, "
+                     + ("ABORTED" if draft.exit else "IDLE")) if has_stop else "no Stop command was given")
+
+    def _condition_text(self, draft: _Draft) -> str:
+        event = draft.exit
+        parts = [describe_trigger(self.ir, draft.exit_trigger)] if draft.exit_trigger else []
+        if event.timer:
+            return f"{event.timer.preset:g} s" + (f" after {parts[0]}" if parts else " in this step")
+        return parts[0]
+
+    @staticmethod
+    def _activity(draft: _Draft) -> SequenceState:
+        if not draft.exit:
+            return SequenceState.COMPLETED
+        event = draft.exit
+        timed_run = event.timer and any(c.source in event.stops for c in event.refs)
+        sensor = bool(event.inputs and draft.exit_trigger)
+        return SequenceState.WAITING if sensor or (event.timer and not timed_run) else SequenceState.RUNNING
+
+    def _state_rules(self, plan: SequencePlan) -> list[StateRule]:
+        def rule(state: SequenceState, *when: list[str], step: str | None = None) -> StateRule:
+            return StateRule(state=state, step=step, when=list(when))
+
+        ready = [[("" if self.ir.condition(c).state == SignalState.ON else "/") + self.ir.condition(c).source
+                  for c in alternative] for alternative in plan.permissives]
+        if plan.implementation == Implementation.STEP_BITS:
+            run, abort = plan.bit("RUN"), plan.bit("ABORT")
+            rules = [rule(SequenceState.ABORTED, [abort])] if plan.stop else []
+            rules += [rule(s.state, [s.id], step=s.id) for s in plan.steps]
+            rules += [rule(SequenceState.READY, *[[f"/{run}", *r] for r in ready])] if ready else []
+            return rules + [rule(SequenceState.IDLE, [f"/{run}"])]
+        rules = []
+        for s, following in zip(plan.steps, [*plan.steps[1:], None]):
+            new = [d for d in following.active_outputs if d not in s.active_outputs] if following else []
+            if s.active_outputs:
+                rules.append(rule(s.state, [*s.active_outputs, *(f"/{d}" for d in new)], step=s.id))
+        rules += [rule(SequenceState.READY, *ready)] if ready else []
+        return rules + [rule(SequenceState.IDLE, [])]
+
+    def _report_start_and_stop(self, plan: SequencePlan, stops: list[Operation], drafts: list[_Draft]) -> None:
+        if not plan.start:
+            self.report.warn(
+                f"No start command was given for the sequence of {_names(plan.outputs)}: it runs once as soon as the "
+                "PLC starts.", "Say what starts it, e.g. 'when Start is pressed'.")
+        if not stops:
+            self.report.warn(f"No command stops the sequence of {_names(plan.outputs)} once it has started.",
+                             "Add e.g. 'If Stop is pressed, cancel the sequence.'")
+        by_trigger: dict[object, list[Operation]] = {}
+        for op in stops:
+            by_trigger.setdefault(self._signature(op), []).append(op)
+        for operations in by_trigger.values():
+            named = [o.target for o in operations]
+            unnamed = [d for d in plan.outputs if d not in named]
+            if unnamed:
+                self.report.warn(
+                    f"'{describe_trigger(self.ir, self.ir.device_trigger(operations[0]))}' is only said to stop "
+                    f"{_names(named)}. Because it interrupts the sequence, {_names(unnamed)} is switched off too.",
+                    "Say so explicitly if another device must keep running.")
+        if any(split_device_id(self.ir.condition(c).source)[0] == "EMERGENCY_STOP" for a in plan.stop for c in a):
+            self.report.warn(
+                "The emergency stop in this ladder only cancels the sequence. It does not replace a safety-rated "
+                "emergency-stop circuit.", "Wire the emergency stop through dedicated safety hardware.")
+
+
+def _names(devices: Iterable[str]) -> str:
+    unique = list(dict.fromkeys(devices))
+    return " and ".join([", ".join(unique[:-1]), unique[-1]] if len(unique) > 1 else unique)

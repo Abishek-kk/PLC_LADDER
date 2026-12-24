@@ -6,6 +6,7 @@ from .preprocessor import preprocess
 from .parser import parse_compound_instruction, ParsedInstruction, ParsedEntity
 from .ir import ClarificationIssue, ComponentType, LadderProgram, PLCComponent, Rung
 from .program_ir import DeviceRole, ProgramIR
+from .binding import WHOLE_PROCESS
 from .context_engine import enrich_instructions
 from .ir_builder import build_ir, relationship_graph
 from .ir_validator import validate_ir
@@ -42,7 +43,8 @@ def process_text(text: str) -> dict:
 
     ir = build_ir(all_parsed)
     report = validate_ir(ir)
-    rungs = build_rungs(ir, set(report.withheld)) if report.structurally_valid else []
+    sequences = report.sequences.plans
+    rungs = build_rungs(ir, set(report.withheld), sequences) if report.structurally_valid else []
 
     program = LadderProgram(rungs=rungs)
     program.all_inputs, program.all_outputs = _component_lists(ir, rungs)
@@ -69,6 +71,7 @@ def process_text(text: str) -> dict:
             "nodes": [], "edges": [], "issues": []},
         "ir": ir.model_dump(mode="json"),
         "ir_validation": {"status": report.status, "withheld": report.withheld},
+        "sequences": [p.model_dump(mode="json") for p in sequences],
     }
 
 
@@ -88,7 +91,8 @@ def _component_lists(ir: ProgramIR, rungs: list[Rung]) -> tuple[list[PLCComponen
             coils.append(component)
 
     def unique(components: list[PLCComponent]) -> list[PLCComponent]:
-        return list({c.name: c for c in reversed(components)}.values())[::-1]
+        """Real devices only: memory bits (M...) exist on the rungs, not on the machine."""
+        return list({c.name: c for c in reversed(components) if not c.address.startswith("M")}.values())[::-1]
     return unique(contacts), unique(coils)
 
 
@@ -149,6 +153,9 @@ def _merge_trigger_with_target(instructions: list[ParsedInstruction | None]) -> 
         if inst is None:
             continue
 
+        if WHOLE_PROCESS.search(inst.original.lower()):
+            continue
+
         is_trigger = (inst.inputs and not inst.outputs
                       and any(a.action_type == "START" for a in inst.actions))
         if not is_trigger:
@@ -179,7 +186,7 @@ def _merge_stop_context(instructions: list[ParsedInstruction | None]) -> None:
             continue
         has_stop_signal = (any(a.action_type == "STOP" for a in inst.actions)
                           or any("STOP" in inp.canonical for inp in inst.inputs))
-        if not inst.outputs and has_stop_signal and inst.inputs:
+        if not inst.outputs and has_stop_signal and inst.inputs and not WHOLE_PROCESS.search(inst.original.lower()):
             if len(all_outputs) == 1:
                 inst.outputs.append(ParsedEntity(
                     canonical=all_outputs[0],

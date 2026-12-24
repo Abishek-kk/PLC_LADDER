@@ -78,7 +78,7 @@ class Condition(_Strict):
     kind: ConditionKind
     source: str
     state: SignalState = SignalState.ON
-    # True for events such as "once Motor 1 stops", as opposed to "while Motor 1 is off".
+    # True for events ("once Motor 1 stops", "then ..."), False for levels ("while Motor 1 is off").
     transition: bool = False
     text: str = ""
 
@@ -141,6 +141,21 @@ class Sequence(_Strict):
     steps: list[list[str]]
 
 
+class ControlKind(str, Enum):
+    CANCEL = "CANCEL"
+    RESET = "RESET"
+    RESTART = "RESTART"
+    REPEAT = "REPEAT"
+    ONCE = "ONCE"
+
+
+class SequenceControl(_Strict):
+    """A command about the process as a whole, e.g. "cancel the sequence" or "repeat the cycle"."""
+    kind: ControlKind
+    trigger: Trigger = Field(default_factory=list)
+    statement: str
+
+
 class Unresolved(_Strict):
     statement: str
     reason: str
@@ -159,6 +174,7 @@ class ProgramIR(_Strict):
     states: list[State] = Field(default_factory=list)
     relationships: list[Relationship] = Field(default_factory=list)
     sequences: list[Sequence] = Field(default_factory=list)
+    controls: list[SequenceControl] = Field(default_factory=list)
     unresolved: list[Unresolved] = Field(default_factory=list)
 
     def device(self, device_id: str) -> Optional[Device]:

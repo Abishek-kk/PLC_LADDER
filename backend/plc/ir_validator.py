@@ -7,10 +7,11 @@ from collections import Counter as Tally
 from dataclasses import dataclass, field
 
 from .ir import ClarificationIssue
-from .ir_builder import describe_trigger, device_role, relationship_graph, same_trigger
+from .ir_builder import describe_trigger, device_role, is_abort, relationship_graph, same_trigger
 from .logic_engine import unsupported_devices
+from .sequence_engine import SequenceReport, plan_sequences
 from .program_ir import (
-    ActionType, ConditionKind, DeviceRole, ProgramIR, Resolution, SignalState,
+    ActionType, Condition, ConditionKind, DeviceRole, Operation, ProgramIR, Resolution, SignalState,
 )
 
 
@@ -20,6 +21,7 @@ class IRReport:
     withheld: dict[str, str] = field(default_factory=dict)  # device id -> why it gets no rung
     structurally_valid: bool = True
     has_unresolved: bool = False
+    sequences: SequenceReport = field(default_factory=SequenceReport)
 
     @property
     def status(self) -> str:
@@ -48,13 +50,17 @@ def validate_ir(ir: ProgramIR) -> IRReport:
     _check_unresolved(ir, report)
     _check_timers_and_counters(ir, report)
     _check_device_logic(ir, report)
-    for device, reason in unsupported_devices(ir).items():
+    report.sequences = plan_sequences(ir, report.withheld)
+    for device, (reason, suggestion) in report.sequences.blocked.items():
+        report.withhold(device, reason, suggestion)
+    report.issues += report.sequences.issues
+    for device, reason in unsupported_devices(ir, report.sequences.managed).items():
         report.withhold(device, reason)
     _check_events(ir, report)
     _check_automatic_restart(ir, report)
     _withhold_dependents(ir, report)
     for issue in relationship_graph(ir).issues:
-        if issue.message.startswith("Circular"):
+        if issue.message.startswith("Circular") and not set(issue.nodes) <= report.sequences.managed:
             report.warn(issue.message, "Give at least one of these devices an independent start condition.")
     return report
 
@@ -118,6 +124,10 @@ def _check_structure(ir: ProgramIR, report: IRReport) -> None:
             faults.append(f"State {s.id} refers to a statement that does not exist.")
         if not set(s.entered_by) | set(s.exited_by) <= operations:
             faults.append(f"State {s.id} refers to an operation that does not exist.")
+    for c in ir.controls:
+        check_trigger(f"The {c.kind.value} command", c.trigger)
+        if c.statement not in statements:
+            faults.append(f"The {c.kind.value} command refers to a statement that does not exist.")
     for r in ir.relationships:
         if r.source not in operations | conditions or r.target not in operations:
             faults.append(f"Relationship {r.id} refers to an operation or condition that does not exist.")
@@ -136,7 +146,8 @@ def _check_structure(ir: ProgramIR, report: IRReport) -> None:
 def _check_unresolved(ir: ProgramIR, report: IRReport) -> None:
     text = {s.id: s.text for s in ir.statements}
     used = {s for o in ir.operations for s in o.trace.statements}
-    used |= {s for state in ir.states for s in state.statements} | {u.statement for u in ir.unresolved}
+    used |= {s for state in ir.states for s in state.statements}
+    used |= {u.statement for u in ir.unresolved} | {c.statement for c in ir.controls}
     for sid in [s.id for s in ir.statements if s.id not in used]:
         report.error(f"An instruction was not carried into the program: \"{text[sid]}\"",
                      "Rephrase the instruction and generate again.")
@@ -207,7 +218,8 @@ def _check_device_logic(ir: ProgramIR, report: IRReport) -> None:
 
 
 def _check_events(ir: ProgramIR, report: IRReport) -> None:
-    for o in ir.operations:
+    skipped = {*report.withheld, *report.sequences.managed}
+    for o in [o for o in ir.operations if o.target not in skipped]:
         for alternative in ir.device_trigger(o):
             for c in map(ir.condition, alternative):
                 if c.transition and c.state == SignalState.OFF and o.action == ActionType.TURN_ON:
@@ -222,16 +234,26 @@ def _check_automatic_restart(ir: ProgramIR, report: IRReport) -> None:
     def stops(device: str):
         return ir.operations_on(device, ActionType.TURN_OFF, ActionType.RESET)
 
-    for d in (d for d in ir.devices if d.role == DeviceRole.OUTPUT and d.id not in report.withheld):
+    def needs_new_event(start: Condition, stop: Operation) -> bool:
+        """A button must be pressed again. A sensor may simply still be in the state that started the device."""
+        if ir.device(start.source).role != DeviceRole.INPUT:
+            return start.state == SignalState.OFF
+        if "BUTTON" in start.source:
+            return start.state == SignalState.ON
+        return not is_abort(ir, stop)
+
+    skipped = {*report.withheld, *report.sequences.managed}
+    for d in (d for d in ir.devices if d.role == DeviceRole.OUTPUT and d.id not in skipped):
         for stop in stops(d.id):
             for start in ir.operations_on(d.id, ActionType.TURN_ON):
                 sources = [ir.condition(c) for alt in ir.device_trigger(start) for c in alt]
-                if any(ir.device(c.source).role == DeviceRole.INPUT or c.state == SignalState.OFF for c in sources):
-                    continue  # needs a new press or detection
+                if any(needs_new_event(c, stop) for c in sources):
+                    continue
                 if any(same_trigger(ir, stop, o) for c in sources for o in stops(c.source)):
                     continue  # the same event also stops what started it
                 names = " and ".join(dict.fromkeys(c.source for c in sources))
-                because = f"if {names} is still on" if names else "because nothing else holds it off"
+                state = "off" if sources and sources[0].state == SignalState.OFF else "on"
+                because = f"if {names} is still {state}" if names else "because nothing else holds it off"
                 report.warn(
                     f"{d.id} will start again by itself once '{describe_trigger(ir, stop.trigger)}' is no longer "
                     f"true, {because}.",

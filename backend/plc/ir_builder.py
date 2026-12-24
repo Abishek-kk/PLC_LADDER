@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import re
+
 from .binding import Command, Delay, Fact, FactTrigger, bind
-from .dictionary import INPUTS, OUTPUTS
+from .dictionary import ABORT_INPUTS, INPUTS, OUTPUTS
 from .ir import CounterType, TimerType
 from .parser import ParsedInstruction
 from .program_ir import (
-    ActionType, Condition, ConditionKind, Counter, Device, DeviceRole, Operation, ProgramIR,
-    Relationship, Resolution, Sequence, SignalState, State, StateValue, Statement, Timer, Trace,
+    ActionType, Condition, ConditionKind, ControlKind, Counter, Device, DeviceRole, Operation, ProgramIR,
+    Relationship, Resolution, Sequence, SequenceControl, SignalState, State, StateValue, Statement, Timer, Trace,
     Trigger, Unresolved,
 )
 from .relationship_graph import RelationshipEdge, RelationshipGraph, RelType
@@ -17,6 +19,18 @@ from .relationship_graph import RelationshipEdge, RelationshipGraph, RelType
 _INPUT_TYPES = set(INPUTS) | {"LEVEL_LOW", "LEVEL_HIGH"}
 _OUTPUT_TYPES = set(OUTPUTS)
 _ENDS_ON = (ActionType.TURN_OFF, ActionType.RESET)
+
+# Targets that stand for something only known once every instruction has been read.
+_PLACEHOLDERS = ("TIMER", "TIMERS", "COUNTER", "SEQUENCE")
+
+_ONCE = re.compile(
+    r"\b(?:only|just)\s+once\b|\bonce\s+only\b|\b(?:one|single)\s+cycle\b|\bnot\s+(?:be\s+)?repeat(?:ed)?\b")
+_REPEAT = re.compile(
+    r"\brepeat(?:s|ed|ing)?\b(?!\s+(?:\w+\s+){0,3}(?:\d+|two|three|four|five|six|seven|eight|nine|ten)\s+times)"
+    r"|\bfor\s+(?:each|every|the\s+next)\s+(?:product|part|object|item|piece|cycle)\b"
+    r"|\bkeep\s+(?:alternating|repeating|cycling)\b"
+    r"|\bwait\s+for\s+the\s+next\b|\bcontinuous\s+cycle\b|\bcycle\s+continuously\b")
+_ACTIVITY = re.compile(r"\b([a-z]+ing)\s+$")
 
 
 def split_device_id(device_id: str) -> tuple[str, int | None]:
@@ -31,6 +45,14 @@ def device_role(device_id: str) -> DeviceRole | None:
     return DeviceRole.INPUT if base in _INPUT_TYPES else None
 
 
+def is_abort(ir: ProgramIR, op: Operation) -> bool:
+    """A stop caused by a stop button or a protective device, which can happen at any moment."""
+    trigger = ir.device_trigger(op)
+    return op.action in _ENDS_ON and bool(trigger) and all(
+        any(split_device_id(ir.condition(c).source)[0] in ABORT_INPUTS for c in alternative)
+        for alternative in trigger)
+
+
 def build_ir(instructions: list[ParsedInstruction]) -> ProgramIR:
     return _Builder().build(instructions)
 
@@ -43,14 +65,19 @@ class _Builder:
         self.holds: list[tuple] = []
         self.concurrent: list[tuple[str, str]] = []
         self.delays: dict[tuple, str] = {}
+        self.activities: dict[str, str] = {}  # "drilling" -> the device described that way
 
     def build(self, instructions: list[ParsedInstruction]) -> ProgramIR:
         explicit_holds: set[str] = set()
         inferred_holds: list[ParsedInstruction] = []
         for inst in instructions:
             ids = self._statements(inst)
-            binding = bind(inst, self._implicit(inst))
+            self._learn_activities(inst)
+            binding = bind(inst, self._implicit(inst), self.activities)
+            controlled = self._controls(inst, binding.commands, ids)
             usable = [c for c in binding.commands if c.targets or c.noun]
+            if controlled and not usable and not binding.holds:
+                continue
             if inst.is_ambiguous and not usable:
                 self._unresolved(inst, ids, inst.ambiguity_reason, [])
                 continue
@@ -81,11 +108,46 @@ class _Builder:
                 for t in targets:
                     self.held.setdefault(t, [])
                     self.held_by.setdefault(t, []).extend(f"S{order}" for order, _ in inst.sources)
-        self._resolve_named_resets()
+        self._resolve_placeholders()
         self._build_states()
         self._build_relationships()
         self._build_sequences()
         return self.ir
+
+    # -- the process as a whole ----------------------------------------
+
+    def _learn_activities(self, inst: ParsedInstruction) -> None:
+        """Remember 'drilling' from 'the drilling motor', and 'pumping' from a pump."""
+        text = inst.original.lower()
+        for e in inst.outputs:
+            word = _ACTIVITY.search(text[:e.span[0]]) if e.span[1] else None
+            if word:
+                self.activities.setdefault(word.group(1), e.canonical)
+            stem = split_device_id(e.canonical)[0].lower()
+            self.activities.setdefault(f"{stem}ing", e.canonical)
+
+    def _controls(self, inst: ParsedInstruction, commands: list[Command], ids: list[str]) -> bool:
+        """Record commands about the sequence itself. Returns whether the sentence contained one."""
+        found = []
+        for c in [c for c in commands if c.noun == "sequence"]:
+            restart = c.phrase.startswith("restart")
+            kind = ControlKind.RESTART if restart else (
+                ControlKind.RESET if c.phrase.startswith("reset") else ControlKind.CANCEL)
+            found.append((kind, self._trigger(c.trigger)))
+            if restart:
+                commands.remove(c)
+        text = inst.original.lower()
+        if _ONCE.search(text):
+            found.append((ControlKind.ONCE, []))
+        elif _REPEAT.search(text):
+            found.append((ControlKind.REPEAT, []))
+            stops = [e.canonical for e in inst.inputs if split_device_id(e.canonical)[0] in ABORT_INPUTS]
+            if stops and re.search(r"\b(?:until|till|unless)\b", text) and not any(c.targets or c.noun for c in commands):
+                commands.append(Command(ActionType.TURN_OFF, "until", 0, 0, noun="sequence",
+                                        trigger=[[Fact(s)] for s in stops]))
+        for kind, trigger in found:
+            self.ir.controls.append(SequenceControl(kind=kind, trigger=trigger, statement=ids[0]))
+        return bool(found)
 
     # -- registries ----------------------------------------------------
 
@@ -147,7 +209,12 @@ class _Builder:
             return []
         if inst.depends_on_contact == "NC":
             return [Fact(name, SignalState.OFF, True, f"{name} stops")]
-        earlier = [o for o in self.ir.operations if o.target == name and o.trace.phrase != "until"]
+        earlier = [o for o in self.ir.operations if o.target == name
+                   and not (o.trace.phrase == "until" and is_abort(self.ir, o))]
+        if earlier and earlier[-1].trace.phrase == "until" and not inst.timer and len(earlier[-1].trigger) == 1:
+            # "Run A until S. Then ...": the next step happens at S, together with A stopping.
+            event = [self.ir.condition(c) for c in earlier[-1].trigger[0]]
+            return [Fact(c.source, c.state, True, c.text) for c in event]
         off = bool(earlier) and earlier[-1].action in _ENDS_ON
         names = [name]
         if earlier:
@@ -156,18 +223,12 @@ class _Builder:
             names = [o.target for o in self.ir.operations if self.ir.device(o.target)
                      and (o.order, o.action, o.trigger) == (last.order, last.action, last.trigger)
                      and o.trace.phrase == last.trace.phrase]
-        return [Fact(n, SignalState.OFF if off else SignalState.ON, text=f"{n} is {'off' if off else 'on'}")
+        return [Fact(n, SignalState.OFF if off else SignalState.ON, True, f"{n} is {'off' if off else 'on'}")
                 for n in names]
 
     def _operations(self, command: Command, inst: ParsedInstruction, ids: list[str]) -> list[Operation]:
         created: list[Operation] = []
         targets = [command.noun.upper()] if command.noun else command.targets
-        if command.noun == "sequence":
-            targets = list(dict.fromkeys(o.target for o in self.ir.operations if o.action == ActionType.TURN_ON))
-            if not targets:
-                self._unresolved(inst, ids, "There is no earlier sequence to reset.", [])
-            command.notes.append(f"'the sequence' was read as {', '.join(targets)}.")
-            command.noun = ""
         for target in targets:
             already_named = self.ir.device(target) is not None
             if not command.noun and not self._device(target):
@@ -177,13 +238,18 @@ class _Builder:
             if unknown:
                 self._unresolved(inst, ids, f"The condition refers to {', '.join(unknown)}, which is not a known "
                                             "device.", [target] if self.ir.device(target) else [])
+            for f in [f for alt in command.trigger for f in alt if f.completed]:
+                if self._device(f.device) and not self._end_of_run(f.device):
+                    self._unresolved(
+                        inst, ids, f"Nothing says when '{f.text}': give {f.device} a run time or a sensor.",
+                        [target] if self.ir.device(target) else [])
             facts = self._without_redundant_self(command, target)
             trigger = self._gated_trigger(command, inst, facts)
             assumed = self._assumption(inst, target, already_named)
             notes = command.notes + ([assumed] if assumed else [])
             twin = next((o for o in self.ir.operations
                          if (o.action, o.target) == (command.action, target)
-                         and _signature(self.ir, o) == _trigger_signature(self.ir, trigger)), None)
+                         and _signature(self.ir, o) == trigger_signature(self.ir, trigger)), None)
             if twin:
                 twin.trace.statements += [i for i in ids if i not in twin.trace.statements]
                 created.append(twin)
@@ -207,10 +273,17 @@ class _Builder:
             # "turn it off after 5 seconds" with nothing else to count from: from when it came on.
             if command.action == ActionType.TURN_OFF:
                 return command.trigger or [[Fact(target, text=f"{target} is on")]]
-        reduced = [[f for f in alt if f.device != target] for alt in command.trigger]
+        reduced = [[f for f in alt if f.device != target or f.completed] for alt in command.trigger]
         return reduced if all(reduced) else command.trigger
 
+    def _end_of_run(self, device: str) -> Trigger | None:
+        """The trigger that ends the device's run: 'keep it running for 5 seconds', 'until Sensor 1 ...'."""
+        ends = [o for o in self.ir.operations_on(device, *_ENDS_ON) if not is_abort(self.ir, o)]
+        return ends[-1].trigger if ends else None
+
     def _gated_trigger(self, command: Command, inst: ParsedInstruction, facts: FactTrigger) -> Trigger:
+        if len(facts) == 1 and len(facts[0]) == 1 and facts[0][0].completed and not command.delay:
+            return self._end_of_run(facts[0][0].device) or self._trigger(facts)
         trigger = self._trigger(facts)
         if command.delay:
             timer_id = self._timer(command.delay, trigger)
@@ -256,23 +329,45 @@ class _Builder:
         op.trace.devices = sources
         op.trace.normalized = describe_operation(self.ir, op)
 
-    def _resolve_named_resets(self) -> None:
-        """Point 'reset the timer' / 'reset the counter' at the timer or counter it means."""
+    def _resolve_placeholders(self) -> None:
+        """Point 'the timer', 'all timers', 'the counter' and 'the sequence' at what they mean."""
+        replaced: dict[str, str] = {}
+        resolved: list[Operation] = []
+        number = len(self.ir.operations)
         for op in self.ir.operations:
-            if op.target not in ("TIMER", "COUNTER"):
+            if op.target not in _PLACEHOLDERS:
+                resolved.append(op)
                 continue
-            pool = self.ir.timers if op.target == "TIMER" else self.ir.counters
-            if len(pool) == 1:
-                op.target = pool[0].id
-            else:
+            targets = self._placeholder_targets(op)
+            if not targets:
                 noun = op.target.lower()
-                reason = f"There is no {noun} to reset." if not pool else f"It is unclear which {noun} to reset."
-                op.resolution = Resolution.UNRESOLVED
-                op.notes.append(reason)
+                known = {"TIMER": self.ir.timers, "COUNTER": self.ir.counters}.get(op.target)
+                reason = f"It is unclear which {noun} to reset." if known else f"There is no {noun} to stop or reset."
                 self.ir.unresolved.append(Unresolved(
                     statement=op.trace.statements[0], reason=reason, affects_stop=True))
-            op.trace.normalized = describe_operation(self.ir, op)
-        self.ir.operations = [o for o in self.ir.operations if o.target not in ("TIMER", "COUNTER")]
+            for i, target in enumerate(targets):
+                copy = op.model_copy(deep=True, update={"target": target})
+                if i:
+                    number += 1
+                    copy.id = f"OP{number}"
+                self._describe(copy)
+                resolved.append(copy)
+                replaced.setdefault(op.id, copy.id)
+        kept = {o.id for o in resolved}
+        self.concurrent = [(replaced.get(a, a), replaced.get(b, b)) for a, b in self.concurrent]
+        self.concurrent = [(a, b) for a, b in self.concurrent if {a, b} <= kept]
+        self.ir.operations = resolved
+
+    def _placeholder_targets(self, op: Operation) -> list[str]:
+        if op.target == "SEQUENCE":
+            started = dict.fromkeys(o.target for o in self.ir.operations if o.action == ActionType.TURN_ON)
+            stopped = {o.target for o in self.ir.operations
+                       if o.action in _ENDS_ON and _signature(self.ir, o) == _signature(self.ir, op)}
+            return [d for d in started if d not in stopped] or [d for d in started][:1]
+        if op.target == "TIMERS":
+            return [t.id for t in self.ir.timers]
+        pool = self.ir.timers if op.target == "TIMER" else self.ir.counters
+        return [pool[0].id] if len(pool) == 1 else []
 
     # -- states --------------------------------------------------------
 
@@ -391,21 +486,21 @@ class _Builder:
             self._state(sid, StateValue.COMPLETED, steps[-1], [])
 
 
-def _trigger_signature(ir: ProgramIR, trigger: Trigger):
+def trigger_signature(ir: ProgramIR, trigger: Trigger):
     def leaf(cid: str):
         c = ir.condition(cid)
         if c.kind == ConditionKind.TIMER_DONE:
             t = ir.timer(c.source)
-            return ("T", t.type.value, t.preset, _trigger_signature(ir, t.enabled_by))
+            return ("T", t.type.value, t.preset, trigger_signature(ir, t.enabled_by))
         if c.kind == ConditionKind.COUNTER_DONE:
             k = ir.counter(c.source)
-            return ("K", k.type.value, k.preset, _trigger_signature(ir, k.counts))
+            return ("K", k.type.value, k.preset, trigger_signature(ir, k.counts))
         return ("D", c.source, c.state.value)
     return frozenset(frozenset(leaf(c) for c in alt) for alt in trigger)
 
 
 def _signature(ir: ProgramIR, op: Operation):
-    return _trigger_signature(ir, op.trigger)
+    return trigger_signature(ir, op.trigger)
 
 
 def same_trigger(ir: ProgramIR, a: Operation, b: Operation) -> bool:

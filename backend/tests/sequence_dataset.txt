@@ -1,0 +1,66 @@
+# Labelled sequence instructions: "instruction => expected steps", written by hand from the meaning of the text.
+# A step is "outputs that are on > what ends it"; "-" means no output is on. An end is a time (5s), one or more
+# signals (SENSOR_1, "A&B", "A|B") or "end". "loopN" after the last end returns to step N.
+# REFUSE: must not generate a ladder. NONE: valid, but not a sequence. "?" at the end: repeat policy is ambiguous.
+# Steps that last a single scan are left out.
+Press the start button to run the pump. After 10 seconds, switch off the pump and switch on the fan. The stop button stops everything. => PUMP > 10s; FAN > end
+When I press start, turn on the heater. Ten seconds later, turn on the fan. When stop is pressed, turn off both. => HEATER > 10s; FAN HEATER > end
+Start the conveyor when the start button is pressed. When the proximity sensor detects a box, stop the conveyor. After 3 seconds, start the conveyor again. Stop everything when stop is pressed. => CONVEYOR > PROXIMITY_SENSOR; - > 3s; CONVEYOR > end ?
+Press start to turn on the alarm. After 3 seconds, turn off the alarm and start the conveyor. Press stop to stop the conveyor. => ALARM > 3s; CONVEYOR > end
+On start, run motor 1 for 5 seconds, then run motor 2 for 5 seconds, then run motor 3 for 5 seconds. Press stop to stop all motors. => MOTOR_1 > 5s; MOTOR_2 > 5s; MOTOR_3 > 5s; - > end
+Press start to extend the cylinder. When limit switch 1 is activated, start the motor. After 8 seconds, stop the motor and retract the cylinder. Press stop to cancel the sequence. => CYLINDER > LIMIT_SWITCH_1; CYLINDER MOTOR > 8s; - > end
+Press start to open the valve. When the level sensor is high, close the valve and start the heater. When the temperature sensor is active, stop the heater and start the pump. Press stop to stop everything. => SOLENOID > LEVEL_HIGH; HEATER > TEMPERATURE_SENSOR; PUMP > end
+Start motor 1 and motor 2 together when start is pressed. After 6 seconds, stop motor 1. After another 4 seconds, stop motor 2. The stop button stops both motors. => MOTOR_1 MOTOR_2 > 6s; MOTOR_2 > 4s; - > end
+Press start. The conveyor runs. When sensor 1 detects a part, the conveyor stops and the cylinder activates. After 2 seconds, the cylinder deactivates. Pressing stop stops everything. => CONVEYOR > SENSOR_1; CYLINDER > 2s; - > end
+Start the pump when start is pressed. Once the pressure sensor is active, start the motor. Stop the pump 5 seconds after the motor starts. If stop is pressed, stop the pump and the motor. => PUMP > PRESSURE_SENSOR; MOTOR PUMP > 5s; MOTOR > end
+Press start to run motor 1. After motor 1 has been running for 10 seconds, start motor 2 and stop motor 1. Press stop to stop all motors. => MOTOR_1 > 10s; MOTOR_2 > end
+Press start to switch on the lamp. After 2 seconds switch off the lamp. After 2 seconds switch on the lamp again. Repeat until stop is pressed. => INDICATOR_LAMP > 2s; - > 2s loop1
+Press start to run the conveyor. When sensor 1 detects a bottle, stop the conveyor and open the valve. After 4 seconds, close the valve and start the conveyor. Repeat this cycle for every bottle. Press stop to stop everything. => CONVEYOR > SENSOR_1; SOLENOID > 4s loop1
+Start the motor when start is pressed. Stop it after 30 seconds. Press stop to stop the motor immediately. => MOTOR > 30s; - > end
+Start motor 1, then motor 2, then motor 3 at 5 second intervals when start is pressed. Stop all motors when stop is pressed. => MOTOR_1 > 5s; MOTOR_1 MOTOR_2 > 5s; MOTOR_1 MOTOR_2 MOTOR_3 > end
+When start is pressed, start motor 1. When motor 1 is running, wait 5 seconds and start motor 2. When motor 2 is running, wait 5 seconds and start motor 3. When stop is pressed, stop all motors. => MOTOR_1 > 5s; MOTOR_1 MOTOR_2 > 5s; MOTOR_1 MOTOR_2 MOTOR_3 > end
+Press start to run the conveyor until sensor 2 is active. Then activate the cylinder for 3 seconds. Press stop to cancel everything. => CONVEYOR > SENSOR_2; CYLINDER > 3s; - > end
+Press start to start the fan. After 5 seconds, start the heater. When the temperature sensor is active, stop the heater. After 60 seconds, stop the fan. Press stop to stop everything. => FAN > 5s; FAN HEATER > TEMPERATURE_SENSOR; FAN > 60s; - > end
+Press start to activate cylinder 1. When limit switch 1 is on, activate cylinder 2. When limit switch 2 is on, deactivate cylinder 1. When limit switch 3 is on, deactivate cylinder 2. Press stop to reset the sequence. => CYLINDER_1 > LIMIT_SWITCH_1; CYLINDER_1 CYLINDER_2 > LIMIT_SWITCH_2; CYLINDER_2 > LIMIT_SWITCH_3; - > end
+Start the conveyor when start is pressed. If the product sensor detects an item, stop the conveyor, activate the cylinder, and turn on the lamp. After 3 seconds, deactivate the cylinder and turn off the lamp. Press stop to stop everything. => CONVEYOR > PRODUCT_SENSOR; CYLINDER INDICATOR_LAMP > 3s; - > end
+Press start to run motor 1 and motor 2 simultaneously. Press stop to stop both motors. => NONE
+Start motor 1 when sensor 1 is active. Start motor 2 when sensor 2 is active. => NONE
+Press start to start motor 1. When the job is done, stop motor 1 and start motor 2. Press stop to stop everything. => REFUSE
+Press start to run the conveyor. After a while, stop the conveyor and activate the cylinder. Press stop to stop everything. => REFUSE
+Start motor 1 after motor 2 starts. Start motor 2 after motor 1 starts. => REFUSE
+Press start to run motor 1. After 5 seconds, start motor 1. Press stop to stop motor 1. => REFUSE
+Press start to run motor 1. After 5 seconds, stop motor 1 and start motor 1. Press stop to stop everything. => REFUSE
+Press the start button to start motor 1. 10 seconds after motor 1 starts, start motor 2. When motor 2 starts, stop motor 1. Press stop to stop all motors. => MOTOR_1 > 10s; MOTOR_2 > end
+Press start to lower the gate. After 5 seconds, run the motor for 10 seconds. Press stop to stop everything. => REFUSE
+When the start button is pressed, start the mixer motor. After 20 seconds, stop the mixer motor and open the drain valve. When the level sensor is empty, close the drain valve. When stop is pressed, stop the motor and close the valve. => MOTOR > 20s; SOLENOID > LEVEL_LOW; - > end
+Press start to run the conveyor. When sensor 1 detects a part, wait 2 seconds and stop the conveyor. Then activate the cylinder. Press stop to stop everything. => CONVEYOR > SENSOR_1; CONVEYOR > 2s; CYLINDER > end
+Press start to start the pump and the fan at the same time. When the flow sensor is active, stop the fan. After 15 seconds, stop the pump and sound the alarm. Press stop to stop everything. => FAN PUMP > FLOW_SENSOR; PUMP > 15s; ALARM > end
+Press start to run motor 1 for 3 seconds. Then run motor 2 until sensor 1 is active. Then run motor 3 for 4 seconds. Press stop to stop everything. => MOTOR_1 > 3s; MOTOR_2 > SENSOR_1; MOTOR_3 > 4s; - > end
+If start is pressed and the safety door is closed, start the conveyor. When sensor 1 is active, stop the conveyor and start the heater. After 10 seconds, stop the heater. If stop is pressed or the safety door is opened, stop everything. => CONVEYOR > SENSOR_1; HEATER > 10s; - > end
+Press start to activate the cylinder. When both limit switch 1 and limit switch 2 are active, start the motor. After 5 seconds, stop the motor and release the cylinder. Press stop to stop everything. => CYLINDER > LIMIT_SWITCH_1&LIMIT_SWITCH_2; CYLINDER MOTOR > 5s; - > end
+Press start to start the conveyor. When sensor 1 or sensor 2 detects a part, stop the conveyor and turn on the alarm. Press stop to stop everything. => CONVEYOR > SENSOR_1|SENSOR_2; ALARM > end
+Start the pump with the start button. Thirty seconds later stop the pump and start the heater. Two minutes later stop the heater. The stop button cancels the sequence. => PUMP > 30s; HEATER > 120s; - > end
+Press start to run the conveyor. When the sensor detects a product, stop the conveyor and clamp the product with the cylinder. After 1 second, start the drill motor. After 4 seconds, stop the drill motor and release the cylinder. Run one cycle only. Press stop to stop everything. => CONVEYOR > SENSOR; CYLINDER > 1s; CYLINDER MOTOR > 4s; - > end
+Turn on the fan when start is pressed. After the fan has run for 10 seconds, turn on the heater. After the heater has run for 20 seconds, turn off the heater. After 10 more seconds, turn off the fan. Stop everything when stop is pressed. => FAN > 10s; FAN HEATER > 20s; FAN > 10s; - > end
+Press start to run motor 1, and when sensor 1 detects a part, stop motor 1 and start motor 2, and after 5 seconds stop motor 2. Press stop to stop everything. => MOTOR_1 > SENSOR_1; MOTOR_2 > 5s; - > end
+# Second set, written after the first one had been used for improvements.
+When the start button is pushed, the pump should start. Fifteen seconds after that, start the mixer motor. When the level sensor reads high, stop the pump. Then after 30 seconds stop the motor. The stop button must stop everything. => PUMP > 15s; MOTOR PUMP > LEVEL_HIGH; MOTOR > 30s; - > end
+Press start and the conveyor begins to move. When the photo sensor sees a box, the conveyor stops. Three seconds later the conveyor starts again. Do this continuously until stop is pressed. => REFUSE
+Pressing the start button turns on fan 1. After 1 minute fan 2 turns on and fan 1 turns off. After another minute, fan 2 turns off. Press stop to stop all fans. => FAN_1 > 60s; FAN_2 > 60s; - > end
+Start pump 1 when start is pressed. When pump 1 has been running for 20 seconds, stop pump 1 and start pump 2. When pump 2 has been running for 20 seconds, stop pump 2 and start pump 1. Keep alternating until stop is pressed. => PUMP_1 > 20s; PUMP_2 > 20s loop1
+Press start to extend cylinder 1. When limit switch 1 is reached, extend cylinder 2 and turn on the motor. After 6 seconds, turn off the motor, retract cylinder 2 and retract cylinder 1. Press stop to retract both cylinders and stop the motor. => CYLINDER_1 > LIMIT_SWITCH_1; CYLINDER_1 CYLINDER_2 MOTOR > 6s; - > end
+Turn on the heater when start is pressed. Once the temperature sensor is on, turn off the heater, turn on the fan and turn on the lamp. After 45 seconds, turn off the fan and the lamp. Emergency stop shuts down everything. => HEATER > TEMPERATURE_SENSOR; FAN INDICATOR_LAMP > 45s; - > end
+Press start to run the feed pump. After 8 seconds, stop the pump, wait 2 seconds, and then start the conveyor. Press stop to stop everything. => PUMP > 8s; - > 2s; CONVEYOR > end
+When start is pressed, open the valve for 10 seconds. Then start the motor for 20 seconds. Then sound the alarm for 3 seconds. Stop everything if stop is pressed. => SOLENOID > 10s; MOTOR > 20s; ALARM > 3s; - > end
+Press start to start motor 1, motor 2 and motor 3 together. After 10 seconds, stop motor 1 and motor 2. After 5 seconds, stop motor 3. Press stop to stop all motors. => MOTOR_1 MOTOR_2 MOTOR_3 > 10s; MOTOR_3 > 5s; - > end
+Press start to start the conveyor. When sensor 1 detects a part, start the timer. After 4 seconds, stop the conveyor and start the drill motor. Press stop to stop everything. => CONVEYOR > SENSOR_1; CONVEYOR > 4s; MOTOR > end
+Press the start button to begin. First start the exhaust fan. After 5 seconds start the heater. When the temperature sensor is active, stop the heater and after 30 seconds stop the fan. The stop button cancels everything. => FAN > 5s; FAN HEATER > TEMPERATURE_SENSOR; FAN > 30s; - > end
+Press start to run the conveyor. When sensor 1 is active, stop the conveyor. When sensor 1 is inactive, start the conveyor. Press stop to stop the conveyor. => CONVEYOR > SENSOR_1; - > !SENSOR_1 loop1
+Start the pump when start is pressed and stop it when the level sensor is full. Then start the mixer motor and run it for 60 seconds. Then open the drain valve. Press stop to stop everything. => PUMP > LEVEL_HIGH; MOTOR > 60s; SOLENOID > end
+Press start to run motor 1. Five seconds later, run motor 2. Five seconds later, run motor 3. If the overload trips, stop all motors. If stop is pressed, stop all motors. => MOTOR_1 > 5s; MOTOR_1 MOTOR_2 > 5s; MOTOR_1 MOTOR_2 MOTOR_3 > end
+Press start to run the conveyor. When the box is in position, stop the conveyor and run the motor for 5 seconds. Press stop to stop everything. => REFUSE
+Press start to turn on the lamp. When the push button is pressed, turn off the lamp and start the motor. When the push button is released, stop the motor. Press stop to stop everything. => INDICATOR_LAMP > PUSH_BUTTON; MOTOR > !PUSH_BUTTON; - > end
+Press start to run motor 1. After 10 seconds stop motor 1. Never start motor 2 while motor 1 is running. After motor 1 stops, start motor 2. Press stop to stop both motors. => MOTOR_1 > 10s; MOTOR_2 > end
+Press start to start motor 2 after 5 seconds. When motor 2 starts, start the alarm for 2 seconds. Press stop to stop everything. => - > 5s; ALARM MOTOR_2 > 2s; MOTOR_2 > end
+Start the motor when start is pressed. After 5 seconds, reverse the motor. Press stop to stop the motor. => REFUSE
+Press start to close the clamp. After 2 seconds, start the saw. When limit switch 1 is active, stop the saw and open the clamp. Press stop to stop everything. => REFUSE

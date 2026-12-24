@@ -7,18 +7,18 @@ INPUTS: dict[str, list[str]] = {
         "start button", "start switch", "start push button", "start pb",
         "on button", "run button", "go button",
         "press start", "push start", "pressing start", "pushing start",
-        "hit start", "hitting start",
+        "hit start", "hitting start", "start command", "start signal",
     ],
     "STOP_BUTTON": [
         "stop button", "stop switch", "stop push button", "stop pb",
         "off button", "halt button",
         "press stop", "push stop", "pressing stop", "pushing stop",
-        "hit stop", "hitting stop",
+        "hit stop", "hitting stop", "stop command", "stop signal",
     ],
     "RESET_BUTTON": [
         "reset button", "reset switch", "reset push button", "reset pb",
         "press reset", "push reset", "pressing reset", "pushing reset",
-        "reset is pressed", "reset is pushed",
+        "reset is pressed", "reset is pushed", "reset command", "reset signal",
     ],
     "PUSH_BUTTON": [
         "push button", "pushbutton", "pb", "momentary button", "momentary switch",
@@ -109,7 +109,7 @@ OUTPUTS: dict[str, list[str]] = {
 
 ACTIONS_START: list[str] = [
     "start", "turn on", "turn it on", "activate", "enable", "energize", "run",
-    "switch on", "power on", "begin", "engage",
+    "switch on", "power on", "begin", "engage", "restart",
 ]
 
 ACTIONS_STOP: list[str] = [
@@ -122,8 +122,13 @@ ACTIONS_STOP: list[str] = [
 # Verbs that only mean "energise" / "de-energise" for one kind of device.
 DEVICE_VERBS: dict[str, tuple[list[str], list[str]]] = {
     "SOLENOID": (["open"], ["close"]),
-    "CYLINDER": (["extend", "advance"], ["retract"]),
+    "CYLINDER": (["extend", "advance", "clamp"], ["retract", "release", "unclamp"]),
     "ALARM": (["sound", "ring"], ["silence", "mute"]),
+}
+
+# A stop caused by one of these cancels a sequence; a stop caused by any other input is a step in it.
+ABORT_INPUTS: set[str] = {
+    "STOP_BUTTON", "EMERGENCY_STOP", "OVERLOAD_RELAY", "SMOKE_SENSOR", "SAFETY_DOOR", "SAFETY_INTERLOCK",
 }
 
 # Inputs that are ON when something is wrong, so "healthy" means OFF.

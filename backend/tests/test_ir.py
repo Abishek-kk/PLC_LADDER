@@ -270,7 +270,9 @@ def test_nothing_is_lost_between_stages(text, devices, delays):
     rungs = result["program"]["rungs"]
     contacts = {c["name"] for r in rungs for c in r["inputs"] + [x for b in r["branches"] for x in b]}
     coils = [r["outputs"][0]["name"] for r in rungs]
-    assert {n for n in contacts | set(coils) if not n.startswith("RUN_SEQ")} == devices
+    memory = {c["name"] for r in rungs for c in r["inputs"] + r["outputs"] + [x for b in r["branches"] for x in b]
+              if c["address"].startswith("M")}
+    assert (contacts | set(coils)) - memory == devices
     assert len(coils) == len(set(coils)), "two rungs drive one coil"
     assert [r["logic"]["timer"]["preset"] for r in rungs if r["logic"]["timer"]] == delays
     assert {o for r in rungs for o in r["operations"]} == {o.id for o in ir.operations}
@@ -363,8 +365,6 @@ def test_problem_with_one_device_does_not_block_an_unrelated_one():
 
 
 @pytest.mark.parametrize("text", [
-    "Start the motor when Start is pressed. Keep the motor running for 10 seconds.",
-    "Start Motor 1 when Sensor 1 is active. After 10 seconds, stop Motor 1.",
     "Start the motor 5 seconds after Start is pressed. Stop the motor 10 seconds after Stop is pressed.",
     "Count 10 pieces with Sensor 1 then turn on the lamp. Reset the counter when the reset button is pressed.",
 ])
@@ -386,12 +386,22 @@ def test_headline_example_behaviour():
 
 
 def test_restart_after_a_sensor_clears_is_announced():
-    """Known limitation: a level-based stop releases when the sensor clears. It must not be silent."""
+    """A level-based stop outside a sequence releases when the sensor clears. It must not be silent."""
+    plc = Ladder("Start the pump when Start is pressed and keep it running. Start the fan when the pump is running. "
+                 "Stop the fan when Sensor 1 is active.")
+    assert plc.press("START_BUTTON") == {"PUMP", "FAN"}
+    assert plc.run(SENSOR_1=True) == {"PUMP"}
+    assert plc.run(SENSOR_1=False) == {"PUMP", "FAN"}
+    assert "FAN will start again by itself" in messages(plc.result, "warning")
+
+
+def test_a_device_stopped_inside_a_sequence_stays_stopped():
+    """Motor 2 used to start again 5 seconds after Sensor 1 cleared."""
     plc = Ladder(HEADLINE)
     plc.press("START_BUTTON")
-    plc.run(6, SENSOR_1=True)
-    assert plc.run(6, SENSOR_1=False) == {"MOTOR_1", "MOTOR_2"}
-    assert "MOTOR_2 will start again by itself" in messages(plc.result, "warning")
+    assert plc.run(6) == {"MOTOR_1", "MOTOR_2"}
+    assert plc.run(1, SENSOR_1=True) == {"MOTOR_1"}
+    assert plc.run(20, SENSOR_1=False) == {"MOTOR_1"}
 
 
 def test_stop_beats_start_and_seal_in():

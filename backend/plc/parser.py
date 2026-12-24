@@ -263,6 +263,8 @@ _TIME_UNITS = r"(?:seconds?|secs?|minutes?|mins?|milliseconds?|ms|hours?|hrs?)"
 
 def _normalize_number_words_for_time(text: str) -> str:
     """Convert number words to digits when adjacent to time units."""
+    text = re.sub(r"\b(?:another|an?)\s+(?=(?:minute|hour)\b)", "1 ", text)
+    text = re.sub(r"\b(?:more|additional|further)[\s-]+(?=" + _TIME_UNITS + r")", "", text)
     for ten_word, ten_val in [("twenty", 20), ("thirty", 30), ("forty", 40), ("fifty", 50)]:
         for unit_word, unit_val in _NUMBER_WORDS.items():
             if unit_val < 1 or unit_val >= 10:

@@ -27,7 +27,7 @@ _NEGATION_PATTERN = re.compile(
 )
 
 _CONDITION_DEVICE_PATTERN = re.compile(
-    r"\b(?:while|when|if|until)\s+(?:the\s+)?(.+?)\s+(?:is\s+)?(?:active|running|on|operat(?:es|ing)|working)\b"
+    r"\b(?:while|when|if|until)\s+(?:the\s+)?([^,;.]+?)\s+(?:is\s+)?(?:active|running|on|operat(?:es|ing)|working)\b"
 )
 
 
@@ -127,8 +127,11 @@ def _resolve_references(instructions: list[ParsedInstruction]) -> None:
         all_match = re.search(r"\ball\s+(\w+s?)\b", text)
         if all_match:
             type_word = all_match.group(1).rstrip("s").upper()
+            # "all motors" includes motors that are only named in a later sentence.
+            later = [o.canonical for i in instructions[instructions.index(inst) + 1:] for o in i.outputs]
             matching = list(dict.fromkeys(
-                c for c, _ in device_history if type_word in c
+                c for c in [c for c, _ in device_history] + later
+                if type_word in c and (c != type_word or not any(d.startswith(f"{type_word}_") for d in later))
             ))
             if matching:
                 existing_out = [o for o in inst.outputs if type_word in o.canonical]
@@ -337,7 +340,9 @@ def _clean_dependency_outputs(instructions: list[ParsedInstruction]) -> None:
     for inst in instructions:
         if not inst.depends_on_output:
             continue
-        others = [o for o in inst.outputs if o.canonical != inst.depends_on_output]
+        # In "after 5 seconds, stop both motors" the motor the delay counts from is also a target.
+        others = [o for o in inst.outputs if o.canonical != inst.depends_on_output
+                  or re.search(r"\(resolved: (?:both|all)\)", o.original)]
         if others:
             inst.outputs = others
 
