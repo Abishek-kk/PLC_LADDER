@@ -1,0 +1,255 @@
+"""Strict validation of the semantic IR before any rung is generated."""
+
+from __future__ import annotations
+
+import math
+from collections import Counter as Tally
+from dataclasses import dataclass, field
+
+from .ir import ClarificationIssue
+from .ir_builder import describe_trigger, device_role, relationship_graph, same_trigger
+from .logic_engine import unsupported_devices
+from .program_ir import (
+    ActionType, ConditionKind, DeviceRole, ProgramIR, Resolution, SignalState,
+)
+
+
+@dataclass
+class IRReport:
+    issues: list[ClarificationIssue] = field(default_factory=list)
+    withheld: dict[str, str] = field(default_factory=dict)  # device id -> why it gets no rung
+    structurally_valid: bool = True
+    has_unresolved: bool = False
+
+    @property
+    def status(self) -> str:
+        if not self.structurally_valid:
+            return "invalid"
+        incomplete = self.has_unresolved or self.withheld or any(i.severity == "error" for i in self.issues)
+        return "incomplete" if incomplete else "valid"
+
+    def error(self, message: str, suggestion: str = "") -> None:
+        self.issues.append(ClarificationIssue(message=message, severity="error", suggestion=suggestion))
+
+    def warn(self, message: str, suggestion: str = "") -> None:
+        self.issues.append(ClarificationIssue(message=message, severity="warning", suggestion=suggestion))
+
+    def withhold(self, device: str, reason: str, suggestion: str = "") -> None:
+        if device not in self.withheld:
+            self.withheld[device] = reason
+            self.error(f"No rung generated for {device}: {reason}", suggestion)
+
+
+def validate_ir(ir: ProgramIR) -> IRReport:
+    report = IRReport(has_unresolved=bool(ir.unresolved))
+    _check_structure(ir, report)
+    if not report.structurally_valid:
+        return report
+    _check_unresolved(ir, report)
+    _check_timers_and_counters(ir, report)
+    _check_device_logic(ir, report)
+    for device, reason in unsupported_devices(ir).items():
+        report.withhold(device, reason)
+    _check_events(ir, report)
+    _check_automatic_restart(ir, report)
+    _withhold_dependents(ir, report)
+    for issue in relationship_graph(ir).issues:
+        if issue.message.startswith("Circular"):
+            report.warn(issue.message, "Give at least one of these devices an independent start condition.")
+    return report
+
+
+def _check_structure(ir: ProgramIR, report: IRReport) -> None:
+    """Faults here mean the IR itself is broken, so nothing may be generated from it."""
+    faults: list[str] = []
+    for name in ("statements", "devices", "conditions", "timers", "counters",
+                 "operations", "states", "relationships", "sequences"):
+        for item_id, count in Tally(x.id for x in getattr(ir, name)).items():
+            if count > 1:
+                faults.append(f"Duplicate id '{item_id}' in {name}.")
+
+    devices = {d.id for d in ir.devices}
+    conditions = {c.id for c in ir.conditions}
+    timers = {t.id for t in ir.timers}
+    counters = {c.id for c in ir.counters}
+    operations = {o.id for o in ir.operations}
+    statements = {s.id for s in ir.statements}
+
+    for d in ir.devices:
+        if device_role(d.id) != d.role:
+            faults.append(f"Device '{d.id}' is not a known {d.role.value.lower()} device.")
+
+    sources = {ConditionKind.DEVICE_STATE: devices, ConditionKind.TIMER_DONE: timers,
+               ConditionKind.COUNTER_DONE: counters}
+    for c in ir.conditions:
+        if c.source not in sources[c.kind]:
+            faults.append(f"Condition {c.id} refers to '{c.source}', which does not exist.")
+
+    def check_trigger(owner: str, trigger) -> None:
+        for alternative in trigger:
+            if not alternative:
+                faults.append(f"{owner} has an empty condition group.")
+            for cid in alternative:
+                if cid not in conditions:
+                    faults.append(f"{owner} refers to condition '{cid}', which does not exist.")
+
+    for t in ir.timers:
+        check_trigger(t.id, t.enabled_by)
+    for c in ir.counters:
+        check_trigger(c.id, c.counts)
+
+    outputs = {d.id for d in ir.devices if d.role == DeviceRole.OUTPUT}
+    for o in ir.operations:
+        check_trigger(o.id, o.trigger)
+        valid = outputs | timers | counters if o.action == ActionType.RESET else outputs
+        if o.target not in valid:
+            faults.append(f"{o.id} cannot {o.action.value} '{o.target}': it is not a valid target.")
+        if not o.trace.statements or not set(o.trace.statements) <= statements:
+            faults.append(f"{o.id} cannot be traced to an original instruction.")
+        if not set(o.trace.devices) <= devices:
+            faults.append(f"{o.id} traces to a device that does not exist.")
+
+    sequences = {s.id for s in ir.sequences}
+    for s in ir.states:
+        check_trigger(s.id, s.while_conditions)
+        if s.subject not in devices | sequences:
+            faults.append(f"State {s.id} describes '{s.subject}', which does not exist.")
+        if not set(s.statements) <= statements:
+            faults.append(f"State {s.id} refers to a statement that does not exist.")
+        if not set(s.entered_by) | set(s.exited_by) <= operations:
+            faults.append(f"State {s.id} refers to an operation that does not exist.")
+    for r in ir.relationships:
+        if r.source not in operations | conditions or r.target not in operations:
+            faults.append(f"Relationship {r.id} refers to an operation or condition that does not exist.")
+    for s in ir.sequences:
+        if not {o for step in s.steps for o in step} <= operations:
+            faults.append(f"Sequence {s.id} refers to an operation that does not exist.")
+    for u in ir.unresolved:
+        if u.statement not in statements or not set(u.devices) <= devices:
+            faults.append("An unresolved item refers to a statement or device that does not exist.")
+
+    for fault in faults:
+        report.error(f"Invalid IR: {fault}")
+    report.structurally_valid = not faults
+
+
+def _check_unresolved(ir: ProgramIR, report: IRReport) -> None:
+    text = {s.id: s.text for s in ir.statements}
+    used = {s for o in ir.operations for s in o.trace.statements}
+    used |= {s for state in ir.states for s in state.statements} | {u.statement for u in ir.unresolved}
+    for sid in [s.id for s in ir.statements if s.id not in used]:
+        report.error(f"An instruction was not carried into the program: \"{text[sid]}\"",
+                     "Rephrase the instruction and generate again.")
+    for u in ir.unresolved:
+        report.warn(f"Could not interpret: \"{text[u.statement]}\"", u.reason)
+        for device in u.devices:
+            report.withhold(device, u.reason, "Rephrase the instruction and generate again.")
+        if u.affects_stop and not u.devices:
+            report.error(f"A stop or reset instruction was not understood: \"{text[u.statement]}\"",
+                         "The generated ladder does not include it. Name the device it should stop.")
+    for o in ir.operations:
+        if o.resolution == Resolution.ASSUMED:
+            for note in o.notes:
+                if not any(i.message == f"Assumption: {note}" for i in report.issues):
+                    report.warn(f"Assumption: {note}", f"From: \"{text[o.trace.statements[0]]}\"")
+
+
+def _check_timers_and_counters(ir: ProgramIR, report: IRReport) -> None:
+    for o in ir.operations:
+        timer, counter = ir.timer_of(o), ir.counter_of(o)
+        if timer and timer.preset is None:
+            report.withhold(o.target, "the timer has no duration.", "Specify the duration, e.g. '5 seconds'.")
+        elif timer and (not math.isfinite(timer.preset) or timer.preset <= 0):
+            report.withhold(o.target, "the timer preset must be greater than zero.")
+        if counter and counter.preset is None:
+            report.withhold(o.target, "the counter has no target count.", "Specify the count, e.g. '10 pieces'.")
+        elif counter and counter.preset <= 0:
+            report.withhold(o.target, "the counter preset must be greater than zero.")
+
+
+def _check_device_logic(ir: ProgramIR, report: IRReport) -> None:
+    for d in (d for d in ir.devices if d.role == DeviceRole.OUTPUT):
+        on = ir.operations_on(d.id, ActionType.TURN_ON)
+        off = ir.operations_on(d.id, ActionType.TURN_OFF, ActionType.RESET)
+        inhibit = ir.operations_on(d.id, ActionType.INHIBIT)
+        held = bool((state := ir.on_state(d.id)) and state.held)
+
+        for a in on:
+            for b in off + inhibit:
+                if same_trigger(ir, a, b) and a.trigger:
+                    report.withhold(d.id, f"it is told to do opposite things under the same condition "
+                                          f"({a.trace.normalized}; {b.trace.normalized}).")
+        if on and any(not o.trigger for o in inhibit):
+            report.withhold(d.id, "it is told to start and also told never to start.",
+                            "Remove one of the two instructions, or say when it must not start.")
+        if inhibit and not on:
+            report.withhold(d.id, "it is only told when not to start; nothing starts it.",
+                            f"Add a start condition for {d.id}.")
+        if any(not o.trigger for o in off):
+            if on or held:
+                report.withhold(d.id, "a stop was requested without saying when it applies.",
+                                "Say which button or sensor stops it.")
+            else:
+                report.warn(f"{d.id} is told to stop, but nothing ever starts it, so it needs no rung.")
+        elif off and not on:
+            report.warn(f"{d.id} has a stop condition but no start condition.",
+                        "Its rung only shows when it must be off. Say what starts it.")
+        elif held and not on:
+            report.warn(f"{d.id} is told to keep running, but nothing starts it.", "Say what starts it.")
+
+    driven = {o.target for o in ir.operations if o.action == ActionType.TURN_ON}
+    driven |= {s.subject for s in ir.states if s.held}
+    for c in ir.conditions:
+        device = ir.device(c.source)
+        if device and device.role == DeviceRole.OUTPUT and device.id not in driven:
+            report.warn(f"{device.id} is used as a condition, but no instruction turns it on.",
+                        "Check that it is controlled elsewhere.")
+
+
+def _check_events(ir: ProgramIR, report: IRReport) -> None:
+    for o in ir.operations:
+        for alternative in ir.device_trigger(o):
+            for c in map(ir.condition, alternative):
+                if c.transition and c.state == SignalState.OFF and o.action == ActionType.TURN_ON:
+                    report.warn(
+                        f"{o.target} waits for '{c.text}', but the rung can only test that {c.source} is off, "
+                        f"so it will also start if {c.source} has not run yet.",
+                        "Review the start-up behaviour of this step.")
+
+
+def _check_automatic_restart(ir: ProgramIR, report: IRReport) -> None:
+    """A stop only lasts while its condition is true if whatever started the device is still on."""
+    def stops(device: str):
+        return ir.operations_on(device, ActionType.TURN_OFF, ActionType.RESET)
+
+    for d in (d for d in ir.devices if d.role == DeviceRole.OUTPUT and d.id not in report.withheld):
+        for stop in stops(d.id):
+            for start in ir.operations_on(d.id, ActionType.TURN_ON):
+                sources = [ir.condition(c) for alt in ir.device_trigger(start) for c in alt]
+                if any(ir.device(c.source).role == DeviceRole.INPUT or c.state == SignalState.OFF for c in sources):
+                    continue  # needs a new press or detection
+                if any(same_trigger(ir, stop, o) for c in sources for o in stops(c.source)):
+                    continue  # the same event also stops what started it
+                names = " and ".join(dict.fromkeys(c.source for c in sources))
+                because = f"if {names} is still on" if names else "because nothing else holds it off"
+                report.warn(
+                    f"{d.id} will start again by itself once '{describe_trigger(ir, stop.trigger)}' is no longer "
+                    f"true, {because}.",
+                    "If it must stay off, add a start button or say what may restart it.")
+
+
+def _withhold_dependents(ir: ProgramIR, report: IRReport) -> None:
+    """A rung that waits on a coil nobody drives would never behave as asked."""
+    changed = True
+    while changed:
+        changed = False
+        for o in ir.operations:
+            if o.target in report.withheld or ir.device(o.target) is None:
+                continue
+            state = ir.on_state(o.target)
+            groups = ir.device_trigger(o) + (state.while_conditions if state else [])
+            for c in (ir.condition(cid) for alt in groups for cid in alt):
+                if c.source in report.withheld and c.source != o.target:
+                    report.withhold(o.target, f"it depends on {c.source}, which has no rung.")
+                    changed = True
+                    break

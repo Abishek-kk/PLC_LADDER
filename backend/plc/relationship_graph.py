@@ -84,7 +84,7 @@ class RelationshipGraph:
         adj: dict[str, list[str]] = {n: [] for n in self.nodes}
         latch_edges: set[tuple[str, str]] = set()
         for e in self.edges:
-            if e.rel_type in (RelType.CONCURRENT, RelType.TERMINATION):
+            if e.rel_type in (RelType.CONCURRENT, RelType.TERMINATION) or e.source == e.target:
                 continue
             adj.setdefault(e.source, []).append(e.target)
             if e.rel_type == RelType.DEPENDENCY and e.contact_type == "NO":
@@ -94,7 +94,7 @@ class RelationshipGraph:
         color = {n: WHITE for n in self.nodes}
         path: list[str] = []
 
-        def dfs(u: str) -> bool:
+        def dfs(u: str) -> None:
             color[u] = GRAY
             path.append(u)
             for v in adj.get(u, []):
@@ -107,12 +107,10 @@ class RelationshipGraph:
                             message=f"Circular dependency detected: {' → '.join(cycle + [cycle[0]])}",
                             nodes=list(cycle),
                         ))
-                    return False
-                if color[v] == WHITE:
+                elif color[v] == WHITE:
                     dfs(v)
             path.pop()
             color[u] = BLACK
-            return True
 
         for n in self.nodes:
             if color[n] == WHITE:

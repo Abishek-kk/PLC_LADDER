@@ -1,4 +1,4 @@
-"""Pydantic Intermediate Representation models for PLC logic."""
+"""Rung-level models: the ladder generated from the semantic IR in `program_ir.py`."""
 
 from __future__ import annotations
 
@@ -80,6 +80,10 @@ class Rung(BaseModel):
     outputs: list[PLCComponent] = Field(default_factory=list)
     logic: LogicBlock
     branches: list[list[PLCComponent]] = Field(default_factory=list)
+    # Branches are parallel to inputs[branch_start:]; earlier contacts stay in series with everything.
+    # With no contacts after branch_start, only the branches conduct.
+    branch_start: int = 0
+    operations: list[str] = Field(default_factory=list)  # semantic IR operations this rung implements
 
 
 class ClarificationIssue(BaseModel):

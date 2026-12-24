@@ -1,14 +1,15 @@
-"""End-to-end pipeline: text → preprocessor → parser → IR → validator → ladder diagram."""
+"""End-to-end pipeline: text → preprocessor → parser → context → semantic IR → IR validation → rungs → diagram."""
 
 from __future__ import annotations
 
-import re
-
 from .preprocessor import preprocess
-from .parser import parse_instruction, parse_compound_instruction, ParsedInstruction, ParsedAction, ParsedEntity
-from .ir import LadderProgram, ClarificationIssue
-from .context_engine import enrich_instructions, build_relationship_graph
-from .logic_engine import build_rungs
+from .parser import parse_compound_instruction, ParsedInstruction, ParsedEntity
+from .ir import ClarificationIssue, ComponentType, LadderProgram, PLCComponent, Rung
+from .program_ir import DeviceRole, ProgramIR
+from .context_engine import enrich_instructions
+from .ir_builder import build_ir, relationship_graph
+from .ir_validator import validate_ir
+from .logic_engine import assign_addresses, build_rungs
 from .ladder_generator import generate_diagram
 from .validator import validate
 
@@ -37,72 +38,58 @@ def process_text(text: str) -> dict:
         all_parsed.extend(parsed)
 
     all_parsed = enrich_instructions(all_parsed)
-    rel_graph = build_relationship_graph(all_parsed)
-    all_parsed = _split_mixed_actions(all_parsed)
     all_parsed = _merge_timer_sequences(all_parsed)
-    _materialise_dependencies(all_parsed)
 
-    ambiguous = [p for p in all_parsed if p.is_ambiguous]
-    valid_parsed = [p for p in all_parsed if not p.is_ambiguous]
+    ir = build_ir(all_parsed)
+    report = validate_ir(ir)
+    rungs = build_rungs(ir, set(report.withheld)) if report.structurally_valid else []
 
-    rungs = build_rungs(valid_parsed)
-    _fixup_cross_references(rungs)
-
-    all_inputs = []
-    all_outputs = []
-    seen_in = set()
-    seen_out = set()
-    for rung in rungs:
-        for inp in rung.inputs:
-            if inp.name not in seen_in:
-                all_inputs.append(inp)
-                seen_in.add(inp.name)
-        for branch in rung.branches:
-            for inp in branch:
-                if inp.name not in seen_in:
-                    all_inputs.append(inp)
-                    seen_in.add(inp.name)
-        for out in rung.outputs:
-            if out.name not in seen_out:
-                all_outputs.append(out)
-                seen_out.add(out.name)
-
-    program = LadderProgram(
-        rungs=rungs,
-        all_inputs=all_inputs,
-        all_outputs=all_outputs,
-    )
-
-    issues = validate(program)
-
-    for amb in ambiguous:
-        issues.append(ClarificationIssue(
-            message=f"Could not interpret: \"{amb.original}\"",
-            severity="warning",
-            suggestion=amb.ambiguity_reason,
-        ))
-
-    program.issues = issues
-    diagram = generate_diagram(program)
+    program = LadderProgram(rungs=rungs)
+    program.all_inputs, program.all_outputs = _component_lists(ir, rungs)
+    program.issues = validate(program) + report.issues
 
     parsed_info = []
     for p in all_parsed:
+        reasons = [u.reason for u in ir.unresolved if u.statement in {f"S{order}" for order, _ in p.sources}]
         parsed_info.append({
             "original": p.original,
             "inputs": [{"name": e.canonical, "original": e.original} for e in p.inputs],
             "outputs": [{"name": e.canonical, "original": e.original} for e in p.outputs],
             "actions": [{"type": a.action_type, "original": a.original} for a in p.actions],
             "logic_operators": p.logic_operators,
-            "is_ambiguous": p.is_ambiguous,
-            "ambiguity_reason": p.ambiguity_reason,
+            "is_ambiguous": bool(reasons),
+            "ambiguity_reason": reasons[0] if reasons else "",
         })
 
     return {
         "program": program.model_dump(),
-        "diagram": diagram,
+        "diagram": generate_diagram(program),
         "parsed_sentences": parsed_info,
-        "relationship_graph": rel_graph.to_dict(),
+        "relationship_graph": relationship_graph(ir).to_dict() if report.structurally_valid else {
+            "nodes": [], "edges": [], "issues": []},
+        "ir": ir.model_dump(mode="json"),
+        "ir_validation": {"status": report.status, "withheld": report.withheld},
     }
+
+
+def _component_lists(ir: ProgramIR, rungs: list[Rung]) -> tuple[list[PLCComponent], list[PLCComponent]]:
+    """Components used on rungs, plus identified devices whose rung was withheld."""
+    contacts = [c for r in rungs for c in r.inputs + [x for b in r.branches for x in b]]
+    coils = [c for r in rungs for c in r.outputs]
+    addresses = assign_addresses(ir)
+    operated = {o.target for o in ir.operations} | {s.subject for s in ir.states if s.held}
+    for d in ir.devices:
+        component = PLCComponent(
+            name=d.id, address=addresses[d.id],
+            type=ComponentType.DIGITAL_OUTPUT if d.role == DeviceRole.OUTPUT else ComponentType.DIGITAL_INPUT)
+        if d.role == DeviceRole.INPUT:
+            contacts.append(component)
+        elif d.id in operated:
+            coils.append(component)
+
+    def unique(components: list[PLCComponent]) -> list[PLCComponent]:
+        return list({c.name: c for c in reversed(components)}.values())[::-1]
+    return unique(contacts), unique(coils)
 
 
 def _merge_timer_sequences(instructions: list[ParsedInstruction]) -> list[ParsedInstruction]:
@@ -127,7 +114,7 @@ def _merge_incomplete_timers(instructions: list[ParsedInstruction | None]) -> No
             continue
 
         needs_output = not inst.outputs
-        needs_input = not inst.inputs and not inst.actions
+        needs_input = not inst.inputs and not inst.actions and not inst.depends_on_output
 
         if not needs_output and not needs_input:
             continue
@@ -138,8 +125,12 @@ def _merge_incomplete_timers(instructions: list[ParsedInstruction | None]) -> No
                 continue
 
             if needs_output and neighbor.outputs:
-                _absorb_into(inst, neighbor)
-                instructions[j] = None
+                if inst.inputs and (neighbor.inputs or neighbor.timer):
+                    inst.outputs = list(neighbor.outputs)
+                    inst.is_ambiguous, inst.ambiguity_reason = False, ""
+                else:
+                    _absorb_into(inst, neighbor)
+                    instructions[j] = None
                 needs_output = False
             elif needs_input and (neighbor.inputs or
                                   any(a.action_type == "START" for a in neighbor.actions)):
@@ -190,7 +181,6 @@ def _merge_stop_context(instructions: list[ParsedInstruction | None]) -> None:
                           or any("STOP" in inp.canonical for inp in inst.inputs))
         if not inst.outputs and has_stop_signal and inst.inputs:
             if len(all_outputs) == 1:
-                from .parser import ParsedEntity
                 inst.outputs.append(ParsedEntity(
                     canonical=all_outputs[0],
                     original=all_outputs[0].lower() + " (inferred)",
@@ -227,97 +217,17 @@ def _absorb_into(target: ParsedInstruction, source: ParsedInstruction) -> None:
     if source.latching_requested:
         target.latching_requested = True
 
-    target.original = target.original + ". " + source.original
+    if source.depends_on_output and not target.depends_on_output:
+        target.depends_on_output = source.depends_on_output
+        target.depends_on_contact = source.depends_on_contact
+
+    target.sources = sorted(target.sources + source.sources)
+    target.execution_order = target.sources[0][0]
+    target.original = ". ".join(text for _, text in target.sources)
 
     if target.outputs and (target.inputs or target.actions or target.timer):
         target.is_ambiguous = False
         target.ambiguity_reason = ""
-
-
-def _split_mixed_actions(instructions: list[ParsedInstruction]) -> list[ParsedInstruction]:
-    """Split instructions that have both START and STOP with multiple outputs."""
-    from .dictionary import ACTIONS_START, ACTIONS_STOP
-    result: list[ParsedInstruction] = []
-    for inst in instructions:
-        has_start = any(a.action_type == "START" for a in inst.actions)
-        has_stop = any(a.action_type == "STOP" for a in inst.actions)
-        if not (has_start and has_stop and len(inst.outputs) > 1):
-            result.append(inst)
-            continue
-
-        text = inst.original.lower()
-        stop_outs: list[ParsedEntity] = []
-        start_outs: list[ParsedEntity] = []
-
-        for out in inst.outputs:
-            raw = out.original.split("(")[0].strip().lower()
-            out_pos = text.find(raw)
-            if out_pos < 0:
-                out_pos = text.find(out.canonical.lower().replace("_", " "))
-            if out_pos < 0 and "(resolved:" in out.original:
-                ref_m = re.search(r"\(resolved:\s*(\w+)", out.original)
-                if ref_m:
-                    out_pos = text.find(ref_m.group(1).lower())
-            before = text[:out_pos] if out_pos > 0 else ""
-            last_stop = max((before.rfind(w) for w in ACTIONS_STOP), default=-1)
-            last_start = max((before.rfind(w) for w in ACTIONS_START), default=-1)
-            (stop_outs if last_stop > last_start else start_outs).append(out)
-
-        for outs, action_type in [(stop_outs, "STOP"), (start_outs, "START")]:
-            if not outs:
-                continue
-            new_inst = ParsedInstruction(
-                original=inst.original,
-                inputs=list(inst.inputs),
-                outputs=outs,
-                actions=[a for a in inst.actions if a.action_type == action_type],
-                conditions=list(inst.conditions),
-                logic_operators=list(inst.logic_operators),
-                timer=inst.timer,
-                counter=inst.counter,
-                latching_requested=inst.latching_requested,
-                execution_order=inst.execution_order,
-                depends_on_output=inst.depends_on_output,
-                depends_on_contact=inst.depends_on_contact,
-                is_sequence_step=inst.is_sequence_step,
-            )
-            result.append(new_inst)
-
-    return result
-
-
-def _materialise_dependencies(instructions: list[ParsedInstruction]) -> None:
-    """Convert depends_on_output into an actual input entity so the logic engine uses it."""
-    for inst in instructions:
-        if not inst.depends_on_output:
-            continue
-        already = any(inp.canonical == inst.depends_on_output for inp in inst.inputs)
-        if already:
-            continue
-        inst.inputs.insert(0, ParsedEntity(
-            canonical=inst.depends_on_output,
-            original=f"{inst.depends_on_output.lower()} (sequence)",
-            span=(0, 0),
-            contact_hint=inst.depends_on_contact,
-        ))
-
-
-def _fixup_cross_references(rungs) -> None:
-    """Ensure input contacts that reference output coils share the same address."""
-    output_addresses: dict[str, str] = {}
-    for rung in rungs:
-        for out in rung.outputs:
-            if out.name not in output_addresses:
-                output_addresses[out.name] = out.address
-
-    for rung in rungs:
-        for inp in rung.inputs:
-            if inp.name in output_addresses:
-                inp.address = output_addresses[inp.name]
-        for branch in rung.branches:
-            for inp in branch:
-                if inp.name in output_addresses:
-                    inp.address = output_addresses[inp.name]
 
 
 def _neighbor_indices(i: int, length: int):

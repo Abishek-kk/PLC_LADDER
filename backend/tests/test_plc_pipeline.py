@@ -801,7 +801,7 @@ class TestNumberedLevelSensors:
         assert in_names["LEVEL_HIGH_1"] == "NC"
 
     def test_latching_with_stop_sensor(self):
-        """TEST 12: When Sensor 1 activates, start the motor. Keep it running until Sensor 2 deactivates."""
+        """'Until Sensor 2 deactivates': the motor may only run while Sensor 2 is still active."""
         text = "When Sensor 1 activates, start the motor. Keep it running until Sensor 2 deactivates."
         result = process_text(text)
         rungs = result["program"]["rungs"]
@@ -812,9 +812,15 @@ class TestNumberedLevelSensors:
         assert "SENSOR_1" in in_map
         assert in_map["SENSOR_1"] == "NO"
         assert "SENSOR_2" in in_map
-        assert in_map["SENSOR_2"] == "NC"
+        assert in_map["SENSOR_2"] == "NO"
         seal_names = [c["name"] for br in rung.get("branches", []) for c in br]
         assert "MOTOR" in seal_names
+
+    def test_latching_until_sensor_detects(self):
+        """TEST 12: Start Motor 1 and keep it running until Sensor 2 detects an object."""
+        result = process_text("Start Motor 1 and keep it running until Sensor 2 detects an object.")
+        rung = next(r for r in result["program"]["rungs"] if r["outputs"][0]["name"] == "MOTOR_1")
+        assert [(i["name"], i["contact"]) for i in rung["inputs"]] == [("SENSOR_2", "NC")]
 
 
 # ── PART L: Comprehensive NLU Test Suite ──────────────────────────────
@@ -1287,7 +1293,7 @@ class TestDependencyNCRelationship:
         assert any(e["source"] == "MOTOR_1" and e["target"] == "MOTOR_2" for e in dep)
 
 
-class TestSelectiveStop:
+class TestSelectiveStopGraph:
 
     def test_stop_one_keep_other(self):
         """P3-T9: Stop Motor 2 selectively, Motor 1 keeps running."""
@@ -1300,7 +1306,7 @@ class TestSelectiveStop:
         assert any(e["source"] == "SENSOR_1" and e["target"] == "MOTOR_2" for e in term)
 
 
-class TestMultiStepSequence:
+class TestMultiStepChain:
 
     def test_three_motor_chain(self):
         """P3-T10: Multi-step: M1 → 3s → M2, then 'once M2 stops' → 2s → M3."""

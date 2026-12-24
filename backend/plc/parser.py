@@ -63,6 +63,7 @@ class ParsedInstruction:
     depends_on_output: str = ""
     depends_on_contact: str = "NO"
     is_sequence_step: bool = False
+    sources: list[tuple[int, str]] = field(default_factory=list)  # (order, text) of merged sentences
 
 
 _TIME_UNIT_RE = re.compile(
@@ -212,18 +213,30 @@ def find_counter(text: str) -> ParsedCounter | None:
     return None
 
 
+_UNIT_SECONDS: list[tuple[str, float]] = [
+    (r"milliseconds?|ms", 0.001),
+    (r"seconds?|secs?|s", 1.0),
+    (r"minutes?|mins?|m", 60.0),
+    (r"hours?|hrs?|h", 3600.0),
+]
+_QUANTITY = (r"\d+(?:\.\d+)?[\s-]*(?:" + "|".join(u for u, _ in _UNIT_SECONDS) + r")\b")
+_DURATION_RE = re.compile(r"\b" + _QUANTITY + r"(?:\s*(?:,|and)?\s*" + _QUANTITY + r")*")
+
+
+def find_durations(text: str) -> list[tuple[int, int, float]]:
+    """Return (start, end, seconds) for each duration; '1 minute 30 seconds' is one duration."""
+    found = []
+    for m in _DURATION_RE.finditer(text):
+        total = 0.0
+        for value, unit in re.findall(r"(\d+(?:\.\d+)?)[\s-]*([a-z]+)", m.group()):
+            total += float(value) * next(k for u, k in _UNIT_SECONDS if re.fullmatch(u, unit))
+        found.append((m.start(), m.end(), round(total, 6)))
+    return found
+
+
 def _extract_time_value(text: str) -> float | None:
-    text = _normalize_number_words_for_time(text)
-    m = re.search(r"(\d+(?:\.\d+)?)\s*(?:seconds?|secs?|s\b)", text)
-    if m:
-        return float(m.group(1))
-    m = re.search(r"(\d+(?:\.\d+)?)\s*(?:minutes?|mins?|m\b)", text)
-    if m:
-        return float(m.group(1)) * 60
-    m = re.search(r"(\d+(?:\.\d+)?)\s*(?:milliseconds?|ms\b)", text)
-    if m:
-        return float(m.group(1)) / 1000
-    return None
+    durations = find_durations(_normalize_number_words_for_time(text))
+    return durations[0][2] if durations else None
 
 
 def _extract_count_value(text: str) -> int | None:
@@ -371,66 +384,12 @@ def parse_instruction(sentence: str) -> ParsedInstruction:
     return result
 
 
-_ACTION_SPLIT_RE = re.compile(
-    r"\band\s+(?=(?:start|stop|activate|deactivate|turn|switch|run|enable|disable|halt)\b)",
-    re.IGNORECASE,
-)
-
-
 def parse_compound_instruction(sentence: str) -> list[ParsedInstruction]:
-    """Handle compound sentences with 'but', 'and also', commas, or 'and <action>'."""
+    """Split a sentence at 'but'; commands joined by 'and' or commas are separated in `binding`."""
     parts = re.split(r"\b(?:but|however)\b", sentence, maxsplit=1)
     if len(parts) == 2 and len(parts[1].strip()) > 10:
         results = [parse_instruction(p.strip()) for p in parts if p.strip()]
         if not any(r.is_ambiguous for r in results):
             return results
 
-    parts = re.split(r",\s*(?:and\s+)?(?:also\s+)?", sentence)
-    if len(parts) > 1:
-        clauses = [p.strip() for p in parts if len(p.strip()) > 5]
-        if len(clauses) > 1:
-            merged = _merge_condition_clauses(clauses)
-            results = [parse_instruction(c) for c in merged]
-            if results and not any(r.is_ambiguous for r in results):
-                return results
-
-    parts = _ACTION_SPLIT_RE.split(sentence)
-    if len(parts) > 1:
-        clauses = [p.strip() for p in parts if len(p.strip()) > 3]
-        if len(clauses) > 1:
-            parses = [parse_instruction(c) for c in clauses]
-            has_mixed = (
-                any(any(a.action_type == "START" for a in p.actions) for p in parses)
-                and any(any(a.action_type == "STOP" for a in p.actions) for p in parses)
-            )
-            any_has_inputs = any(p.inputs for p in parses)
-            all_have_outputs = all(p.outputs for p in parses)
-            has_collective = re.search(r'\b(?:both|all)\b', clauses[0], re.IGNORECASE)
-            if has_mixed and any_has_inputs and all_have_outputs and not has_collective:
-                merged = _merge_condition_clauses(clauses)
-                results = [parse_instruction(c) for c in merged]
-                if results and not any(r.is_ambiguous for r in results):
-                    return results
-
     return [parse_instruction(sentence)]
-
-
-def _merge_condition_clauses(clauses: list[str]) -> list[str]:
-    """Merge condition-only clauses (no output) with the following clause."""
-    result: list[str] = []
-    pending: str | None = None
-    for clause in clauses:
-        parsed = parse_instruction(clause)
-        if not parsed.outputs and (parsed.inputs or parsed.conditions):
-            pending = clause
-        else:
-            if pending:
-                clause = pending + ", " + clause
-                pending = None
-            result.append(clause)
-    if pending:
-        if result:
-            result[-1] = result[-1] + ", " + pending
-        else:
-            result.append(pending)
-    return result

@@ -54,15 +54,34 @@ def _layout_rung(rung: Rung, start_y: int) -> dict:
 
     main_line_y = start_y + CELL_H // 2
 
-    for inp in rung.inputs:
-        el = _make_contact(inp, x, start_y)
-        elements.append(el)
+    def place(contacts: list[PLCComponent], left: int, right: int, row_y: int) -> None:
+        for i, comp in enumerate(contacts):
+            elements.append(_make_contact(comp, left + i * CELL_W, row_y))
         elements.append({
             "type": "wire",
-            "x1": x, "y1": main_line_y,
-            "x2": x + CELL_W, "y2": main_line_y,
+            "x1": left, "y1": row_y + CELL_H // 2,
+            "x2": right, "y2": row_y + CELL_H // 2,
         })
-        x += CELL_W
+
+    series = rung.inputs[:rung.branch_start]
+    if series:
+        place(series, x, x + CELL_W * len(series), start_y)
+        x += CELL_W * len(series)
+
+    # Only this section is bridged by the branches; an empty first path would short them out.
+    paths = [p for p in [rung.inputs[rung.branch_start:], *rung.branches] if p]
+    if paths:
+        left, right = x, x + CELL_W * max(len(p) for p in paths)
+        for row, path in enumerate(paths):
+            place(path, left, right, start_y + row * CELL_H)
+            if row:
+                for side in (left, right):
+                    elements.append({
+                        "type": "wire",
+                        "x1": side, "y1": main_line_y,
+                        "x2": side, "y2": main_line_y + row * CELL_H,
+                    })
+        x = right
 
     if rung.logic.timer:
         el = {
@@ -108,45 +127,7 @@ def _layout_rung(rung: Rung, start_y: int) -> dict:
         })
         x += CELL_W
 
-    total_height = CELL_H
-
-    if rung.branches:
-        branch_start_x = RAIL_X + RUNG_LABEL_W
-        after_inputs_x = branch_start_x + CELL_W * len(rung.inputs)
-
-        for b_idx, branch in enumerate(rung.branches):
-            branch_y = start_y + (b_idx + 1) * CELL_H
-            branch_line_y = branch_y + CELL_H // 2
-            bx = branch_start_x
-
-            elements.append({
-                "type": "wire",
-                "x1": branch_start_x, "y1": main_line_y,
-                "x2": branch_start_x, "y2": branch_line_y,
-            })
-
-            for comp in branch:
-                el = _make_contact(comp, bx, branch_y)
-                elements.append(el)
-                elements.append({
-                    "type": "wire",
-                    "x1": bx, "y1": branch_line_y,
-                    "x2": bx + CELL_W, "y2": branch_line_y,
-                })
-                bx += CELL_W
-
-            elements.append({
-                "type": "wire",
-                "x1": bx, "y1": branch_line_y,
-                "x2": after_inputs_x, "y2": branch_line_y,
-            })
-            elements.append({
-                "type": "wire",
-                "x1": after_inputs_x, "y1": main_line_y,
-                "x2": after_inputs_x, "y2": branch_line_y,
-            })
-
-            total_height = max(total_height, (b_idx + 2) * CELL_H)
+    total_height = CELL_H * max(1, len(paths))
 
     return {"elements": elements, "height": total_height}
 

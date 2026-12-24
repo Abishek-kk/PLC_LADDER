@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 from .parser import ParsedInstruction, ParsedEntity, ParsedAction
-from .relationship_graph import RelationshipGraph, RelationshipEdge, RelType
 
 
 _SEQUENTIAL_MARKERS = [
@@ -40,6 +39,7 @@ def enrich_instructions(
 
     for i, inst in enumerate(instructions):
         inst.execution_order = i + 1
+        inst.sources = [(i + 1, inst.original)]
 
     _resolve_references(instructions)
     _resolve_numbered_backrefs(instructions)
@@ -54,68 +54,6 @@ def enrich_instructions(
     _reevaluate_ambiguity(instructions)
 
     return instructions
-
-
-def build_relationship_graph(instructions: list[ParsedInstruction]) -> RelationshipGraph:
-    """Build a relationship graph from enriched instructions."""
-    graph = RelationshipGraph()
-
-    for inst in instructions:
-        for out in inst.outputs:
-            graph.add_node(out.canonical)
-        for inp in inst.inputs:
-            graph.add_node(inp.canonical)
-
-    for inst in instructions:
-        if not inst.outputs:
-            continue
-        primary_out = inst.outputs[0].canonical
-
-        if inst.depends_on_output:
-            rel = RelType.TEMPORAL if inst.timer else RelType.SEQUENTIAL
-            if any(a.action_type == "STOP" for a in inst.actions):
-                rel = RelType.DEPENDENCY
-            graph.add_edge(RelationshipEdge(
-                source=inst.depends_on_output,
-                target=primary_out,
-                rel_type=rel,
-                contact_type=inst.depends_on_contact,
-                timing=inst.timer.preset if inst.timer else None,
-                description=inst.original,
-            ))
-
-        for inp in inst.inputs:
-            if inp.canonical == inst.depends_on_output:
-                continue
-            has_stop = any(a.action_type == "STOP" for a in inst.actions)
-            if has_stop:
-                graph.add_edge(RelationshipEdge(
-                    source=inp.canonical,
-                    target=primary_out,
-                    rel_type=RelType.TERMINATION,
-                    contact_type=inp.contact_hint or "NC",
-                    description=inst.original,
-                ))
-            else:
-                graph.add_edge(RelationshipEdge(
-                    source=inp.canonical,
-                    target=primary_out,
-                    rel_type=RelType.CONDITIONAL,
-                    contact_type=inp.contact_hint or "NO",
-                    description=inst.original,
-                ))
-
-        if inst.latching_requested:
-            graph.add_edge(RelationshipEdge(
-                source=primary_out,
-                target=primary_out,
-                rel_type=RelType.CONCURRENT,
-                contact_type="NO",
-                description=f"Seal-in for {primary_out}",
-            ))
-
-    graph.validate()
-    return graph
 
 
 # ------------------------------------------------------------------
@@ -169,51 +107,22 @@ def _resolve_references(instructions: list[ParsedInstruction]) -> None:
                     continue
                 break
 
-        both_match = re.search(r"\bboth\s+(\w+s?)\b", text)
-        if both_match:
-            type_word = both_match.group(1).rstrip("s").upper()
-            _SKIP_WORDS = {"WHEN", "THE", "ARE", "IF", "MOTOR", "SENSOR", "PUMP",
-                           "CONVEYOR", "BUTTON", "AFTER", "UNTIL", "AT", "AND", "OR"}
-            if type_word in _SKIP_WORDS and type_word not in {
-                "MOTOR", "SENSOR", "PUMP", "CONVEYOR", "BUTTON"
-            }:
-                type_counts: dict[str, int] = {}
-                for c, _ in device_history:
-                    base = c.rstrip("0123456789").rstrip("_")
-                    type_counts[base] = type_counts.get(base, 0) + 1
-                if type_counts:
-                    type_word = max(type_counts, key=type_counts.get)
-
-            matching = list(dict.fromkeys(
-                c for c, _ in device_history if type_word in c
-            ))
-            if not matching:
-                matching = [f"{type_word}_1", f"{type_word}_2"]
-
-            existing_in = [i for i in inst.inputs if type_word in i.canonical]
-            existing_out = [o for o in inst.outputs if type_word in o.canonical]
-            is_input_type = bool(existing_in) and not existing_out
-
-            if is_input_type:
-                for e in existing_in:
-                    inst.inputs.remove(e)
-                for canonical in matching:
-                    if not any(i.canonical == canonical for i in inst.inputs):
-                        inst.inputs.append(ParsedEntity(
-                            canonical=canonical,
-                            original=f"{canonical.lower()} (resolved: both)",
-                            span=(0, 0),
-                        ))
-            else:
-                for e in existing_out:
-                    inst.outputs.remove(e)
-                for canonical in matching:
-                    if not any(o.canonical == canonical for o in inst.outputs):
-                        inst.outputs.append(ParsedEntity(
-                            canonical=canonical,
-                            original=f"{canonical.lower()} (resolved: both)",
-                            span=(0, 0),
-                        ))
+        matching, named = _both_group(inst, text, device_history)
+        if matching:
+            is_input = named in inst.inputs if named else (matching[0], "input") in device_history
+            entities = inst.inputs if is_input else inst.outputs
+            if named:
+                entities.remove(named)
+            for canonical in matching:
+                present = next((e for e in entities if e.canonical == canonical), None)
+                if present:
+                    present.original += " (resolved: both)"
+                else:
+                    entities.append(ParsedEntity(
+                        canonical=canonical,
+                        original=f"{canonical.lower()} (resolved: both)",
+                        span=(0, 0),
+                    ))
 
         all_match = re.search(r"\ball\s+(\w+s?)\b", text)
         if all_match:
@@ -258,7 +167,35 @@ def _resolve_references(instructions: list[ParsedInstruction]) -> None:
                             ))
                         break
 
-        device_history.extend(this_devices)
+        # Record what the references resolved to, not the bare "motor" of "both motors".
+        device_history += [(e.canonical, "output") for e in inst.outputs]
+        device_history += [(e.canonical, "input") for e in inst.inputs]
+
+
+def _both_group(
+    inst: ParsedInstruction, text: str, history: list[tuple[str, str]],
+) -> tuple[list[str], ParsedEntity | None]:
+    """The devices 'both' stands for, and the entity that names their type ('both motors')."""
+    m = re.search(r"\bboth\b(?:\s+of)?(?:\s+the\b)?\s*", text)
+    if not m:
+        return [], None
+    named = next((e for e in inst.inputs + inst.outputs if e.span[0] == m.end() and e.span[1]), None)
+    if named:
+        if not named.original.lower().endswith("s"):
+            return [], None  # "both Motor 3 and Motor 4" already names its devices
+        base = named.canonical
+        known = list(dict.fromkeys(c for c, _ in history if base in c))
+        return known or [f"{base}_1", f"{base}_2"], named
+
+    follows = re.match(r"(when|if|after|until|once|at|and|or|are)\b|[.,]|$", text[m.end():])
+    if not follows:
+        return [], None
+    kind = "input" if follows.group(1) == "are" else "output"
+    known = list(dict.fromkeys(c for c, dtype in history if dtype == kind))
+    if len(known) != 2:
+        bases = [c.rstrip("0123456789").rstrip("_") for c in known]
+        known = [c for c, base in zip(known, bases) if bases.count(base) == 2]
+    return (known if len(known) == 2 else []), None
 
 
 def _resolve_numbered_backrefs(instructions: list[ParsedInstruction]) -> None:
@@ -414,7 +351,7 @@ def _handle_termination_groups(instructions: list[ParsedInstruction]) -> None:
         if not any(a.action_type == "STOP" for a in inst.actions):
             continue
         has_stop_input = any("STOP" in inp.canonical for inp in inst.inputs)
-        if has_stop_input and len(inst.outputs) > 1:
+        if has_stop_input and len({o.canonical for o in inst.outputs}) > 1:
             inst.latching_requested = True
 
 

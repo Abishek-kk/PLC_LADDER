@@ -1,0 +1,203 @@
+"""Semantic IR: what the technician asked for, independent of how rungs realise it.
+
+Operations (commands), conditions (facts that trigger them) and states (what stays
+true afterwards) are separate types. `ir.py` holds the rung-level models built from this.
+"""
+
+from __future__ import annotations
+
+from enum import Enum
+from typing import Literal, Optional
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from .ir import CounterType, TimerType
+from .relationship_graph import RelType
+
+IR_VERSION = "1.0"
+
+# OR of ANDs: [["C1", "C2"], ["C3"]] means (C1 and C2) or C3. Empty means no trigger was given.
+Trigger = list[list[str]]
+
+
+class DeviceRole(str, Enum):
+    INPUT = "INPUT"
+    OUTPUT = "OUTPUT"
+
+
+class ActionType(str, Enum):
+    TURN_ON = "TURN_ON"
+    TURN_OFF = "TURN_OFF"
+    RESET = "RESET"
+    INHIBIT = "INHIBIT"
+
+
+class ConditionKind(str, Enum):
+    DEVICE_STATE = "DEVICE_STATE"
+    TIMER_DONE = "TIMER_DONE"
+    COUNTER_DONE = "COUNTER_DONE"
+
+
+class SignalState(str, Enum):
+    ON = "ON"
+    OFF = "OFF"
+
+
+class StateValue(str, Enum):
+    ON = "ON"
+    OFF = "OFF"
+    RUNNING = "RUNNING"
+    COMPLETED = "COMPLETED"
+
+
+class Resolution(str, Enum):
+    RESOLVED = "RESOLVED"
+    ASSUMED = "ASSUMED"
+    UNRESOLVED = "UNRESOLVED"
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class Statement(_Strict):
+    id: str
+    order: int
+    text: str
+
+
+class Device(_Strict):
+    id: str
+    type: str
+    instance: Optional[int] = None
+    role: DeviceRole
+
+
+class Condition(_Strict):
+    id: str
+    kind: ConditionKind
+    source: str
+    state: SignalState = SignalState.ON
+    # True for events such as "once Motor 1 stops", as opposed to "while Motor 1 is off".
+    transition: bool = False
+    text: str = ""
+
+
+class Timer(_Strict):
+    id: str
+    type: TimerType
+    preset: Optional[float]
+    unit: Literal["s"] = "s"
+    enabled_by: Trigger = Field(default_factory=list)
+    text: str = ""
+
+
+class Counter(_Strict):
+    id: str
+    type: CounterType
+    preset: Optional[int]
+    counts: Trigger = Field(default_factory=list)
+
+
+class Trace(_Strict):
+    statements: list[str]
+    phrase: str
+    normalized: str
+    devices: list[str]
+
+
+class Operation(_Strict):
+    id: str
+    order: int
+    action: ActionType
+    target: str
+    trigger: Trigger = Field(default_factory=list)
+    resolution: Resolution = Resolution.RESOLVED
+    notes: list[str] = Field(default_factory=list)
+    trace: Trace
+
+
+class State(_Strict):
+    id: str
+    subject: str
+    value: StateValue
+    held: bool = False
+    entered_by: list[str] = Field(default_factory=list)
+    exited_by: list[str] = Field(default_factory=list)
+    while_conditions: Trigger = Field(default_factory=list)
+    statements: list[str] = Field(default_factory=list)  # where the state was asked for
+
+
+class Relationship(_Strict):
+    id: str
+    type: RelType
+    source: str  # operation id, or condition id when no operation produces the condition
+    target: str
+    delay: Optional[float] = None
+
+
+class Sequence(_Strict):
+    id: str
+    steps: list[list[str]]
+
+
+class Unresolved(_Strict):
+    statement: str
+    reason: str
+    devices: list[str] = Field(default_factory=list)
+    affects_stop: bool = False
+
+
+class ProgramIR(_Strict):
+    version: str = IR_VERSION
+    statements: list[Statement] = Field(default_factory=list)
+    devices: list[Device] = Field(default_factory=list)
+    conditions: list[Condition] = Field(default_factory=list)
+    timers: list[Timer] = Field(default_factory=list)
+    counters: list[Counter] = Field(default_factory=list)
+    operations: list[Operation] = Field(default_factory=list)
+    states: list[State] = Field(default_factory=list)
+    relationships: list[Relationship] = Field(default_factory=list)
+    sequences: list[Sequence] = Field(default_factory=list)
+    unresolved: list[Unresolved] = Field(default_factory=list)
+
+    def device(self, device_id: str) -> Optional[Device]:
+        return next((d for d in self.devices if d.id == device_id), None)
+
+    def condition(self, condition_id: str) -> Optional[Condition]:
+        return next((c for c in self.conditions if c.id == condition_id), None)
+
+    def timer(self, timer_id: str) -> Optional[Timer]:
+        return next((t for t in self.timers if t.id == timer_id), None)
+
+    def counter(self, counter_id: str) -> Optional[Counter]:
+        return next((c for c in self.counters if c.id == counter_id), None)
+
+    def operations_on(self, target: str, *actions: ActionType) -> list[Operation]:
+        return [o for o in self.operations
+                if o.target == target and (not actions or o.action in actions)]
+
+    def on_state(self, device_id: str) -> Optional[State]:
+        return next((s for s in self.states
+                     if s.subject == device_id and s.value == StateValue.ON), None)
+
+    def timer_of(self, op: Operation) -> Optional[Timer]:
+        return self._gate(op, ConditionKind.TIMER_DONE, self.timer)
+
+    def counter_of(self, op: Operation) -> Optional[Counter]:
+        return self._gate(op, ConditionKind.COUNTER_DONE, self.counter)
+
+    def device_trigger(self, op: Operation) -> Trigger:
+        """The device-level trigger, looking through any timer or counter."""
+        timer, counter = self.timer_of(op), self.counter_of(op)
+        if timer:
+            return timer.enabled_by
+        return counter.counts if counter else op.trigger
+
+    def _gate(self, op: Operation, kind: ConditionKind, lookup):
+        for alternative in op.trigger:
+            for cid in alternative:
+                cond = self.condition(cid)
+                if cond and cond.kind == kind:
+                    return lookup(cond.source)
+        return None

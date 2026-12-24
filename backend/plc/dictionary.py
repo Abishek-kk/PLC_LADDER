@@ -15,6 +15,11 @@ INPUTS: dict[str, list[str]] = {
         "press stop", "push stop", "pressing stop", "pushing stop",
         "hit stop", "hitting stop",
     ],
+    "RESET_BUTTON": [
+        "reset button", "reset switch", "reset push button", "reset pb",
+        "press reset", "push reset", "pressing reset", "pushing reset",
+        "reset is pressed", "reset is pushed",
+    ],
     "PUSH_BUTTON": [
         "push button", "pushbutton", "pb", "momentary button", "momentary switch",
     ],
@@ -113,6 +118,16 @@ ACTIONS_STOP: list[str] = [
     "switch off", "power off", "halt", "shut off", "shut down",
     "disengage",
 ]
+
+# Verbs that only mean "energise" / "de-energise" for one kind of device.
+DEVICE_VERBS: dict[str, tuple[list[str], list[str]]] = {
+    "SOLENOID": (["open"], ["close"]),
+    "CYLINDER": (["extend", "advance"], ["retract"]),
+    "ALARM": (["sound", "ring"], ["silence", "mute"]),
+}
+
+# Inputs that are ON when something is wrong, so "healthy" means OFF.
+FAULT_INPUTS: set[str] = {"OVERLOAD_RELAY", "EMERGENCY_STOP", "SMOKE_SENSOR"}
 
 LOGIC_KEYWORDS: dict[str, list[str]] = {
     "AND": ["and", "also", "as well as", "together with", "along with", "both"],
