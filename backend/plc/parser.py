@@ -69,6 +69,22 @@ _TIME_UNIT_RE = re.compile(
     r"\s*(?:seconds?|secs?|s\b|minutes?|mins?|milliseconds?|ms\b|hours?|hrs?)\b"
 )
 
+_WORD_NUMBERS: dict[str, str] = {
+    "one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
+    "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10",
+}
+_ORDINAL_TO_NUM: dict[str, str] = {
+    "first": "1", "second": "2", "third": "3", "fourth": "4", "fifth": "5",
+    "sixth": "6", "seventh": "7", "eighth": "8", "ninth": "9", "tenth": "10",
+    "1st": "1", "2nd": "2", "3rd": "3", "4th": "4", "5th": "5",
+}
+_ORDINAL_RE = re.compile(
+    r"\b(" + "|".join(re.escape(k) for k in _ORDINAL_TO_NUM) + r")\s+",
+)
+_WORD_NUM_RE = re.compile(
+    r"\s+(" + "|".join(re.escape(k) for k in _WORD_NUMBERS) + r")\b",
+)
+
 
 def find_entities(text: str, lookup: list[tuple[str, str]]) -> list[ParsedEntity]:
     """Find all matching entities in text using longest-match-first."""
@@ -81,15 +97,39 @@ def find_entities(text: str, lookup: list[tuple[str, str]]) -> list[ParsedEntity
             span = (m.start(), m.end())
             if any(s[0] <= span[0] < s[1] or s[0] < span[1] <= s[1] for s in used_spans):
                 continue
+
+            device_num = None
+            new_start, new_end = m.start(), m.end()
             after = text[m.end():]
+
             num_match = re.match(r"\s+(\d+)\b", after)
             if num_match and not _TIME_UNIT_RE.match(after[num_match.end():]):
                 device_num = num_match.group(1)
                 new_end = m.end() + num_match.end()
-                span = (m.start(), new_end)
+
+            if not device_num:
+                wn = _WORD_NUM_RE.match(after)
+                if wn and not _TIME_UNIT_RE.match(after[wn.end():]):
+                    device_num = _WORD_NUMBERS[wn.group(1)]
+                    new_end = m.end() + wn.end()
+
+            if not device_num:
+                before = text[:m.start()]
+                ord_matches = list(_ORDINAL_RE.finditer(before))
+                if ord_matches:
+                    last = ord_matches[-1]
+                    if last.end() == m.start():
+                        device_num = _ORDINAL_TO_NUM[last.group(1)]
+                        new_start = last.start()
+
+            span = (new_start, new_end)
+            if any(s[0] <= span[0] < s[1] or s[0] < span[1] <= s[1] for s in used_spans):
+                continue
+
+            if device_num:
                 found.append(ParsedEntity(
                     canonical=f"{canonical}_{device_num}",
-                    original=text[m.start():new_end].strip(),
+                    original=text[new_start:new_end].strip(),
                     span=span,
                 ))
             else:

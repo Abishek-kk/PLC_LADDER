@@ -997,5 +997,155 @@ class TestAmbiguityDetection:
                 assert timer_rungs[0]["logic"]["timer"]["preset"] is None
 
 
+# ═══════════════════════════════════════════════════════════════════════
+# PART M — Device Identification & Mapping (Problem 2)
+# ═══════════════════════════════════════════════════════════════════════
+
+
+def _all_output_names(result: dict) -> list[str]:
+    return [o["name"] for o in result["program"]["all_outputs"]]
+
+
+def _all_input_names(result: dict) -> list[str]:
+    return [i["name"] for i in result["program"]["all_inputs"]]
+
+
+class TestExplicitNumberedDevices:
+
+    def test_numbered_motors_sequential(self):
+        """P2-T1: Motor 1 and Motor 2 are distinct outputs."""
+        result = process_text("Start Motor 1 and then Motor 2.")
+        outs = _all_output_names(result)
+        assert "MOTOR_1" in outs
+        assert "MOTOR_2" in outs
+
+    def test_three_motors_simultaneous(self):
+        """P2-T2: Three explicitly numbered motors."""
+        result = process_text("Start Motor 1, Motor 2 and Motor 3 simultaneously.")
+        outs = _all_output_names(result)
+        assert "MOTOR_1" in outs
+        assert "MOTOR_2" in outs
+        assert "MOTOR_3" in outs
+
+    def test_numbered_sensors(self):
+        """P2-T3: SENSOR_2 and MOTOR_1 correctly numbered even when SENSOR_1 is ambiguous."""
+        result = process_text("Activate Sensor 1. When Sensor 2 activates, stop Motor 1.")
+        outs = _all_output_names(result)
+        ins = _all_input_names(result)
+        assert "MOTOR_1" in outs
+        assert "SENSOR_2" in ins
+
+
+class TestOrdinalResolution:
+
+    def test_first_second_conveyor(self):
+        """P2-T4: 'first conveyor' → CONVEYOR_1, 'second conveyor' → CONVEYOR_2."""
+        result = process_text("Start the first conveyor and stop the second conveyor.")
+        outs = _all_output_names(result)
+        assert "CONVEYOR_1" in outs
+        assert "CONVEYOR_2" in outs
+
+    def test_first_and_third_motor(self):
+        """P2-T12: 'first motor' and 'third motor' skip MOTOR_2."""
+        result = process_text("Activate the first motor and the third motor.")
+        outs = _all_output_names(result)
+        assert "MOTOR_1" in outs
+        assert "MOTOR_3" in outs
+        assert "MOTOR_2" not in outs
+
+    def test_second_motor_in_stop(self):
+        """P2-T7: 'second motor' → MOTOR_2 in a stop instruction."""
+        result = process_text("Turn OFF the second motor after Sensor 2 detects an object.")
+        outs = _all_output_names(result)
+        ins = _all_input_names(result)
+        assert "MOTOR_2" in outs
+        assert "SENSOR_2" in ins
+
+
+class TestWordNumberResolution:
+
+    def test_motor_one(self):
+        """P2-T6: 'Motor One' → MOTOR_1."""
+        result = process_text("Start Motor One. Keep the first motor running while the second motor operates.")
+        outs = _all_output_names(result)
+        assert "MOTOR_1" in outs
+
+    def test_motor_one_with_condition_device(self):
+        """P2-T6 extended: 'second motor operates' makes MOTOR_2 an input (condition device)."""
+        result = process_text("Start Motor One. Keep the first motor running while the second motor operates.")
+        ins = _all_input_names(result)
+        assert "MOTOR_2" in ins
+
+
+class TestAnotherDeviceResolution:
+
+    def test_another_motor_creates_new(self):
+        """P2-T8: 'another motor' creates MOTOR_2, plain motor upgrades to MOTOR_1."""
+        result = process_text("Start the motor. After 5 seconds, start another motor.")
+        outs = _all_output_names(result)
+        assert "MOTOR_1" in outs
+        assert "MOTOR_2" in outs
+        assert "MOTOR" not in outs
+
+    def test_another_motor_timer_chain(self):
+        """P2-T8 extended: timer dependency chain between MOTOR_1 and MOTOR_2."""
+        result = process_text("Start the motor. After 5 seconds, start another motor.")
+        rungs = result["program"]["rungs"]
+        timer_rungs = [r for r in rungs if r["logic"].get("timer")]
+        assert len(timer_rungs) >= 1
+        assert timer_rungs[0]["logic"]["timer"]["preset"] == 5.0
+
+
+class TestBothResolution:
+
+    def test_both_pumps(self):
+        """P2-T5: 'both pumps' resolves to PUMP_1 and PUMP_2."""
+        result = process_text("Start both pumps and stop Pump 2 when Sensor 1 becomes active.")
+        outs = _all_output_names(result)
+        assert "PUMP_1" in outs
+        assert "PUMP_2" in outs
+
+    def test_both_sensors_as_inputs(self):
+        """P2-T9: 'both sensors' resolves to SENSOR_1 and SENSOR_2 as inputs."""
+        result = process_text("Activate both sensors and turn ON the pump.")
+        ins = _all_input_names(result)
+        assert "SENSOR_1" in ins
+        assert "SENSOR_2" in ins
+
+    def test_stop_both_with_emergency(self):
+        """P2-T11: 'stop both' resolves to both MOTOR_1 and MOTOR_2."""
+        result = process_text("Start Motor 1, then Motor 2. Stop both when the emergency stop is activated.")
+        outs = _all_output_names(result)
+        assert "MOTOR_1" in outs
+        assert "MOTOR_2" in outs
+        ins = _all_input_names(result)
+        assert "EMERGENCY_STOP" in ins
+
+
+class TestCrossInstructionContext:
+
+    def test_it_resolution_with_stop(self):
+        """P2-T10: 'it' resolves to MOTOR_1, MOTOR_2 from separate sentence."""
+        result = process_text("Start Motor 1. Turn it OFF when Sensor 1 activates. Keep Motor 2 running.")
+        outs = _all_output_names(result)
+        assert "MOTOR_1" in outs
+        assert "MOTOR_2" in outs
+
+    def test_sequential_then_creates_rung(self):
+        """P2-T11 extended: 'then Motor 2' in sequential context produces a rung."""
+        result = process_text("Start Motor 1, then Motor 2. Stop both when the emergency stop is activated.")
+        rungs = result["program"]["rungs"]
+        all_rung_outputs = [o["name"] for r in rungs for o in r["outputs"]]
+        assert "MOTOR_2" in all_rung_outputs
+
+    def test_unnumbered_upgrade_across_instructions(self):
+        """Plain device upgrades to _1 when numbered siblings exist in other instructions."""
+        result = process_text("Start the pump. Start Pump 2 when Sensor 1 activates.")
+        outs = _all_output_names(result)
+        assert "PUMP_1" in outs
+        assert "PUMP_2" in outs
+        assert "PUMP" not in outs
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

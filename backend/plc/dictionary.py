@@ -103,12 +103,13 @@ OUTPUTS: dict[str, list[str]] = {
 }
 
 ACTIONS_START: list[str] = [
-    "start", "turn on", "activate", "activates", "enable", "energize", "run",
+    "start", "turn on", "turn it on", "activate", "enable", "energize", "run",
     "switch on", "power on", "begin", "engage",
 ]
 
 ACTIONS_STOP: list[str] = [
-    "stop", "turn off", "deactivate", "deactivates", "disable", "de-energize",
+    "stop", "turn off", "turn it off", "turn them off",
+    "deactivate", "deactivates", "disable", "de-energize",
     "switch off", "power off", "halt", "shut off", "shut down",
     "disengage",
 ]

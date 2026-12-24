@@ -76,9 +76,44 @@ def _resolve_references(instructions: list[ParsedInstruction]) -> None:
                     ))
                     break
 
+        another_match = re.search(r"\banother\s+(\w+)\b", text)
+        if another_match:
+            ref_type = another_match.group(1).upper()
+            existing = [c for c, _ in device_history if ref_type in c]
+            max_num = 0
+            for c in existing:
+                parts = c.rsplit("_", 1)
+                if len(parts) == 2 and parts[1].isdigit():
+                    max_num = max(max_num, int(parts[1]))
+            if max_num == 0:
+                max_num = 1
+            new_canonical = f"{ref_type}_{max_num + 1}"
+            for entity_list in [inst.outputs, inst.inputs]:
+                for e in entity_list:
+                    base = e.canonical.rstrip("0123456789").rstrip("_")
+                    if base == ref_type and "_" not in e.canonical[len(base):].lstrip("_").replace(str(max_num+1),""):
+                        e.canonical = new_canonical
+                        e.original = f"{e.original} (resolved: another → {new_canonical})"
+                        break
+                else:
+                    continue
+                break
+
         both_match = re.search(r"\bboth\s+(\w+s?)\b", text)
         if both_match:
             type_word = both_match.group(1).rstrip("s").upper()
+            _SKIP_WORDS = {"WHEN", "THE", "ARE", "IF", "MOTOR", "SENSOR", "PUMP",
+                           "CONVEYOR", "BUTTON", "AFTER", "UNTIL", "AT", "AND", "OR"}
+            if type_word in _SKIP_WORDS and type_word not in {
+                "MOTOR", "SENSOR", "PUMP", "CONVEYOR", "BUTTON"
+            }:
+                type_counts: dict[str, int] = {}
+                for c, _ in device_history:
+                    base = c.rstrip("0123456789").rstrip("_")
+                    type_counts[base] = type_counts.get(base, 0) + 1
+                if type_counts:
+                    type_word = max(type_counts, key=type_counts.get)
+
             matching = list(dict.fromkeys(
                 c for c, _ in device_history if type_word in c
             ))
@@ -139,22 +174,27 @@ def _resolve_references(instructions: list[ParsedInstruction]) -> None:
 
 
 def _resolve_numbered_backrefs(instructions: list[ParsedInstruction]) -> None:
-    """When 'the tank' follows 'Tank 1', upgrade unnumbered to numbered."""
+    """Upgrade unnumbered devices when numbered instances of the same type exist."""
+    numbered_bases: set[str] = set()
     for inst in instructions:
-        numbered: dict[str, str] = {}
         for entities in [inst.inputs, inst.outputs]:
             for e in entities:
                 parts = e.canonical.rsplit("_", 1)
                 if len(parts) == 2 and parts[1].isdigit():
-                    base = parts[0]
-                    if base not in numbered:
-                        numbered[base] = e.canonical
-        if not numbered:
-            continue
+                    numbered_bases.add(parts[0])
+
+    if not numbered_bases:
+        return
+
+    for inst in instructions:
         for entities in [inst.inputs, inst.outputs]:
             for e in entities:
-                if e.canonical in numbered:
-                    e.canonical = numbered[e.canonical]
+                parts = e.canonical.rsplit("_", 1)
+                is_numbered = len(parts) == 2 and parts[1].isdigit()
+                if not is_numbered and e.canonical in numbered_bases:
+                    e.canonical = f"{e.canonical}_1"
+        if inst.depends_on_output in numbered_bases:
+            inst.depends_on_output = f"{inst.depends_on_output}_1"
 
 
 # ------------------------------------------------------------------
@@ -169,7 +209,8 @@ def _resolve_condition_devices(instructions: list[ParsedInstruction]) -> None:
             continue
         ref = m.group(1).strip()
         for out in list(inst.outputs):
-            if _matches_device_ref(ref, out.canonical):
+            if (_matches_device_ref(ref, out.canonical)
+                    or ref.lower() in out.original.lower()):
                 inst.outputs.remove(out)
                 if not any(i.canonical == out.canonical for i in inst.inputs):
                     out.contact_hint = "NO"
@@ -285,9 +326,13 @@ def _handle_termination_groups(instructions: list[ParsedInstruction]) -> None:
 
 def _mark_sequence_steps(instructions: list[ParsedInstruction]) -> None:
     for inst in instructions:
-        if inst.outputs and not inst.inputs and inst.actions:
+        if inst.outputs and not inst.inputs:
             if inst.depends_on_output or inst.execution_order == 1:
                 inst.is_sequence_step = True
+                if not inst.actions:
+                    inst.actions.append(ParsedAction(
+                        action_type="START", original="(inferred: sequence)",
+                    ))
 
 
 # ------------------------------------------------------------------
@@ -316,6 +361,7 @@ def _reevaluate_ambiguity(instructions: list[ParsedInstruction]) -> None:
     for inst in instructions:
         if inst.is_ambiguous and inst.outputs and (
             inst.inputs or inst.actions or inst.timer or inst.latching_requested
+            or inst.depends_on_output or inst.is_sequence_step
         ):
             inst.is_ambiguous = False
             inst.ambiguity_reason = ""

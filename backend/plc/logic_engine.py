@@ -182,6 +182,9 @@ def _process_single(inst: ParsedInstruction, rung_num: int) -> list[Rung]:
     if inst.is_sequence_step and inst.outputs:
         return _build_sequence_step_rungs(inst, rung_num)
 
+    if inst.latching_requested and inst.outputs:
+        return [_build_basic_start_rung(inst, rung_num)]
+
     return []
 
 
