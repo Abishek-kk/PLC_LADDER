@@ -19,6 +19,7 @@ class ParsedEntity:
     canonical: str
     original: str
     span: tuple[int, int]
+    contact_hint: str = ""
 
 
 @dataclass
@@ -58,6 +59,15 @@ class ParsedInstruction:
     latching_requested: bool = False
     is_ambiguous: bool = False
     ambiguity_reason: str = ""
+    execution_order: int = 0
+    depends_on_output: str = ""
+    depends_on_contact: str = "NO"
+    is_sequence_step: bool = False
+
+
+_TIME_UNIT_RE = re.compile(
+    r"\s*(?:seconds?|secs?|s\b|minutes?|mins?|milliseconds?|ms\b|hours?|hrs?)\b"
+)
 
 
 def find_entities(text: str, lookup: list[tuple[str, str]]) -> list[ParsedEntity]:
@@ -66,11 +76,23 @@ def find_entities(text: str, lookup: list[tuple[str, str]]) -> list[ParsedEntity
     used_spans: list[tuple[int, int]] = []
 
     for synonym, canonical in lookup:
-        for m in re.finditer(re.escape(synonym), text):
+        for m in re.finditer(r"\b" + re.escape(synonym) + r"\b", text):
             span = (m.start(), m.end())
             if any(s[0] <= span[0] < s[1] or s[0] < span[1] <= s[1] for s in used_spans):
                 continue
-            found.append(ParsedEntity(canonical=canonical, original=m.group(), span=span))
+            after = text[m.end():]
+            num_match = re.match(r"\s+(\d+)\b", after)
+            if num_match and not _TIME_UNIT_RE.match(after[num_match.end():]):
+                device_num = num_match.group(1)
+                new_end = m.end() + num_match.end()
+                span = (m.start(), new_end)
+                found.append(ParsedEntity(
+                    canonical=f"{canonical}_{device_num}",
+                    original=text[m.start():new_end].strip(),
+                    span=span,
+                ))
+            else:
+                found.append(ParsedEntity(canonical=canonical, original=m.group(), span=span))
             used_spans.append(span)
 
     return found
@@ -117,17 +139,26 @@ def find_logic_operators(text: str) -> list[str]:
 
 def find_timer(text: str) -> ParsedTimer | None:
     """Detect timer references and extract preset if given."""
+    normalized = _normalize_number_words_for_time(text)
+
     for synonym, canonical in TIMER_LOOKUP:
-        if re.search(r"\b" + re.escape(synonym) + r"\b", text):
-            preset = _extract_time_value(text)
+        if re.search(r"\b" + re.escape(synonym) + r"\b", normalized):
+            preset = _extract_time_value(normalized)
             return ParsedTimer(timer_type=canonical, preset=preset)
-    time_match = re.search(
-        r"(?:after|wait|delay)\s+(?:for\s+)?(\d+(?:\.\d+)?)\s*(?:seconds?|secs?|s\b|minutes?|mins?|m\b)",
-        text,
-    )
-    if time_match:
-        preset = _extract_time_value(text)
-        return ParsedTimer(timer_type="TON", preset=preset)
+
+    preset = _extract_time_value(normalized)
+    if preset is not None:
+        timer_context = re.search(
+            r"\b(?:after|wait|delay|following|before|then|in|within|later|automatically)\b",
+            normalized,
+        )
+        if timer_context:
+            timer_type = _infer_timer_type(normalized)
+            return ParsedTimer(timer_type=timer_type, preset=preset)
+
+    if re.search(r"\b(?:after|wait|delay)\s+(?:for\s+)?(?:some|a\s+while|a\s+moment|a\s+bit)\b", text):
+        return ParsedTimer(timer_type="TON", preset=None)
+
     return None
 
 
@@ -141,6 +172,7 @@ def find_counter(text: str) -> ParsedCounter | None:
 
 
 def _extract_time_value(text: str) -> float | None:
+    text = _normalize_number_words_for_time(text)
     m = re.search(r"(\d+(?:\.\d+)?)\s*(?:seconds?|secs?|s\b)", text)
     if m:
         return float(m.group(1))
@@ -161,6 +193,58 @@ def _extract_count_value(text: str) -> int | None:
     if m:
         return int(m.group(1))
     return None
+
+
+_NUMBER_WORDS: dict[str, int] = {
+    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4,
+    "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+    "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13,
+    "fourteen": 14, "fifteen": 15, "sixteen": 16, "seventeen": 17,
+    "eighteen": 18, "nineteen": 19, "twenty": 20, "thirty": 30,
+    "forty": 40, "fifty": 50, "sixty": 60,
+}
+
+_TIME_UNITS = r"(?:seconds?|secs?|minutes?|mins?|milliseconds?|ms|hours?|hrs?)"
+
+
+def _normalize_number_words_for_time(text: str) -> str:
+    """Convert number words to digits when adjacent to time units."""
+    for ten_word, ten_val in [("twenty", 20), ("thirty", 30), ("forty", 40), ("fifty", 50)]:
+        for unit_word, unit_val in _NUMBER_WORDS.items():
+            if unit_val < 1 or unit_val >= 10:
+                continue
+            pattern = r"\b" + ten_word + r"[\s-]" + unit_word + r"\b"
+            text = re.sub(pattern, str(ten_val + unit_val), text)
+
+    for word, val in sorted(_NUMBER_WORDS.items(), key=lambda x: len(x[0]), reverse=True):
+        text = re.sub(r"\b" + word + r"(?=[\s-]+" + _TIME_UNITS + r")", str(val), text)
+        text = re.sub(r"\b" + word + r"(?=-second\b)", str(val), text)
+
+    return text
+
+
+def _infer_timer_type(text: str) -> str:
+    """Infer timer type from context clues. Default TON."""
+    tof_patterns = [
+        r"\bkeep\b.{0,30}\brunning\b.{0,20}\bfor\b.{0,10}\d+",
+        r"\bcontinue\b.{0,30}\brunning\b.{0,20}\bfor\b.{0,10}\d+",
+        r"\bstay\b.{0,20}\bon\b.{0,20}\bfor\b.{0,10}\d+",
+        r"\bremain\b.{0,20}\bon\b.{0,20}\bfor\b.{0,10}\d+",
+        r"\bfor\b.{0,10}\d+.{0,30}\bbefore\b.{0,20}\b(?:switch|turn|shut)\w*\s+off\b",
+        r"\bfor\b.{0,10}\d+.{0,30}\bbefore\b.{0,20}\b(?:stop|deactivat)\b",
+        r"\bfor\s+(?:another|more)\s+\d+",
+    ]
+    for pat in tof_patterns:
+        if re.search(pat, text):
+            return "TOF"
+    tp_patterns = [
+        r"\bpulse\b.{0,20}\bfor\b.{0,10}\d+",
+        r"\bpulse\s+timer\b",
+    ]
+    for pat in tp_patterns:
+        if re.search(pat, text):
+            return "TP"
+    return "TON"
 
 
 _TRIGGER_VERB = r"(?:press|push|hit|activate|click|pressing|pushing|hitting|activating|clicking|pressed|pushed|activated|triggered|clicked)"
@@ -239,7 +323,7 @@ def parse_instruction(sentence: str) -> ParsedInstruction:
     elif not result.outputs:
         result.is_ambiguous = True
         result.ambiguity_reason = "No output device identified — which device should be controlled?"
-    elif not result.inputs and not result.actions:
+    elif not result.inputs and not result.actions and not result.timer:
         result.is_ambiguous = True
         result.ambiguity_reason = "No input device or action identified — what triggers this output?"
 

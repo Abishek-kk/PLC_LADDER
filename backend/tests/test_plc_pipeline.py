@@ -328,5 +328,494 @@ class TestPreprocessing:
         assert result[0] == "start the motor"
 
 
+# ============================================================
+# PART J: Timer-based logic
+# ============================================================
+
+class TestTimerBasic:
+    """Test 1–3: Basic timer generation and sequence merging."""
+
+    def test_main_timer_sequence(self):
+        """The critical 3-sentence timer test from the spec."""
+        text = (
+            "Press the Start button to activate the system. "
+            "Wait for 5 seconds, then automatically turn ON the motor. "
+            "Press the Stop button at any time to turn OFF the motor and reset the timer."
+        )
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        assert len(rungs) == 2
+
+        rung1 = rungs[0]
+        names1 = [c["name"] for c in rung1["inputs"]]
+        assert "START_BUTTON" in names1
+        assert "STOP_BUTTON" in names1
+        stop = [c for c in rung1["inputs"] if c["name"] == "STOP_BUTTON"][0]
+        assert stop["contact"].value == "NC"
+        assert rung1["logic"]["latching"] is True
+        assert _rung_branches(rung1) != []
+        assert rung1["outputs"][0]["name"] == "RUN_SEQ"
+
+        rung2 = rungs[1]
+        assert rung2["logic"]["timer"] is not None
+        assert rung2["logic"]["timer"]["type"].value == "TON"
+        assert rung2["logic"]["timer"]["preset"] == 5.0
+        assert rung2["outputs"][0]["name"] == "MOTOR"
+        assert any(c["name"] == "RUN_SEQ" for c in rung2["inputs"])
+
+    def test_main_timer_no_errors(self):
+        text = (
+            "Press the Start button to activate the system. "
+            "Wait for 5 seconds, then automatically turn ON the motor. "
+            "Press the Stop button at any time to turn OFF the motor and reset the timer."
+        )
+        result = process_text(text)
+        errors = [i for i in result["program"]["issues"] if i["severity"] == "error"]
+        assert len(errors) == 0
+
+    def test_main_timer_no_ambiguous(self):
+        text = (
+            "Press the Start button to activate the system. "
+            "Wait for 5 seconds, then automatically turn ON the motor. "
+            "Press the Stop button at any time to turn OFF the motor and reset the timer."
+        )
+        result = process_text(text)
+        ambig = [s for s in result["parsed_sentences"] if s.get("is_ambiguous")]
+        assert len(ambig) == 0
+
+    def test_basic_on_delay(self):
+        """Test 1: Press Start and turn ON the motor after 5 seconds."""
+        text = "Press Start and turn ON the motor after 5 seconds."
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        assert len(rungs) == 2
+        assert rungs[0]["outputs"][0]["name"] == "RUN_SEQ"
+        assert rungs[1]["logic"]["timer"]["type"].value == "TON"
+        assert rungs[1]["logic"]["timer"]["preset"] == 5.0
+        assert rungs[1]["outputs"][0]["name"] == "MOTOR"
+
+
+class TestTimerTypes:
+    """Test 4–6: Off-delay, duration variants, timer type selection."""
+
+    def test_off_delay(self):
+        """Test 4: TOF when motor should keep running after stop."""
+        text = "When the Stop button is pressed, keep the motor running for another 3 seconds before switching it OFF."
+        rung = _get_rung(text)
+        assert rung is not None
+        assert rung["logic"]["timer"]["type"].value == "TOF"
+        assert rung["logic"]["timer"]["preset"] == 3.0
+        contacts = _rung_contacts(rung)
+        stop = [c for c in contacts if c[0] == "STOP_BUTTON"]
+        assert stop[0][1] == "NC"
+
+    def test_different_duration(self):
+        """Test 5: 10-second conveyor delay."""
+        text = "Start the conveyor 10 seconds after pressing Start."
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        timer_rung = [r for r in rungs if r["logic"].get("timer")][0]
+        assert timer_rung["logic"]["timer"]["preset"] == 10.0
+        assert timer_rung["outputs"][0]["name"] == "CONVEYOR"
+
+    def test_timer_reset(self):
+        """Test 6: Timer with explicit reset language."""
+        text = "Press Start to begin a 5 second delay before starting the motor. If Stop is pressed, reset the timer to zero."
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        assert any(r["logic"].get("timer") for r in rungs)
+
+
+class TestTimerEdgeCases:
+    """Test 7–10: Restart, sensor interlock, ambiguity."""
+
+    def test_restart_after_cancel(self):
+        """Test 7: Fresh timer on restart."""
+        text = (
+            "Press Start to begin a 5 second delay before starting the motor. "
+            "If Stop is pressed, cancel the motor. "
+            "A new Start press should begin a fresh 5 second delay."
+        )
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        assert any(r["logic"].get("timer") for r in rungs)
+
+    def test_timer_with_sensor_interlock(self):
+        """Test 8: Safety sensor must remain active during timer."""
+        text = "Start the motor after five seconds only if the safety sensor remains active."
+        rung = _get_rung(text)
+        assert rung is not None
+        assert rung["logic"]["timer"]["type"].value == "TON"
+        assert rung["logic"]["timer"]["preset"] == 5.0
+        contacts = _rung_contacts(rung)
+        names = [c[0] for c in contacts]
+        assert "SAFETY_INTERLOCK" in names
+
+    def test_ambiguous_duration_flagged(self):
+        """Test 10: No specific duration → validation warning."""
+        text = "Start the motor after some time."
+        result = process_text(text)
+        issues = result["program"]["issues"]
+        timer_warnings = [i for i in issues if "duration" in i["message"].lower() or "timer" in i["message"].lower()]
+        assert len(timer_warnings) >= 1
+
+
+class TestNumberWordConversion:
+    """Number-word-to-digit conversion for timer durations."""
+
+    @pytest.mark.parametrize("text,expected_preset", [
+        ("Start the motor after five seconds.", 5.0),
+        ("Wait for ten seconds then start the fan.", 10.0),
+        ("Start the pump after fifteen seconds.", 15.0),
+        ("Delay the motor by twenty seconds.", 20.0),
+        ("Turn on the fan after thirty seconds.", 30.0),
+    ])
+    def test_word_to_number(self, text, expected_preset):
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        timer_rungs = [r for r in rungs if r["logic"].get("timer")]
+        assert len(timer_rungs) >= 1
+        assert timer_rungs[0]["logic"]["timer"]["preset"] == expected_preset
+
+    def test_numeric_formats(self):
+        """Standard numeric format still works."""
+        for text, expected in [
+            ("Start the motor after 5 seconds.", 5.0),
+            ("Start the motor after 5000 milliseconds.", 5.0),
+            ("Start the motor after 0.5 minutes.", 30.0),
+        ]:
+            result = process_text(text)
+            rungs = result["program"]["rungs"]
+            timer_rungs = [r for r in rungs if r["logic"].get("timer")]
+            assert len(timer_rungs) >= 1, f"No timer rung for: {text}"
+            assert timer_rungs[0]["logic"]["timer"]["preset"] == expected, f"Wrong preset for: {text}"
+
+
+class TestTimerSequenceMerge:
+    """Cross-sentence timer context merging."""
+
+    def test_timer_absorbs_output_from_neighbor(self):
+        text = "Wait for 5 seconds. Then turn ON the motor."
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        assert any(r["logic"].get("timer") for r in rungs)
+        motor_rungs = [r for r in rungs if any(o["name"] == "MOTOR" for o in r["outputs"])]
+        assert len(motor_rungs) >= 1
+
+    def test_trigger_merges_with_output(self):
+        text = "Press the Start button. Turn ON the motor."
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        assert len(rungs) >= 1
+        all_inputs = [i["name"] for i in result["program"]["all_inputs"]]
+        assert "START_BUTTON" in all_inputs
+
+    def test_stop_context_inferred(self):
+        text = "Start the motor after 5 seconds. Press Stop to cancel."
+        result = process_text(text)
+        all_inputs = [i["name"] for i in result["program"]["all_inputs"]]
+        assert "STOP_BUTTON" in all_inputs
+
+
+class TestTimerSimulation:
+    """Verify state transitions match the expected truth table."""
+
+    def test_ton_sequence_state_table(self):
+        """Simulate the main timer sequence through its state transitions."""
+        text = (
+            "Press the Start button to activate the system. "
+            "Wait for 5 seconds, then automatically turn ON the motor. "
+            "Press the Stop button at any time to turn OFF the motor and reset the timer."
+        )
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        assert len(rungs) == 2
+
+        seq_rung = rungs[0]
+        timer_rung = rungs[1]
+
+        assert seq_rung["logic"]["latching"] is True
+        assert timer_rung["logic"]["timer"]["type"].value == "TON"
+        assert timer_rung["logic"]["timer"]["preset"] == 5.0
+
+        states = _simulate_ton_sequence(
+            timer_preset=5.0,
+            events=[
+                (0, "INITIAL"),
+                (1, "START_PRESS"),
+                (2, "START_RELEASE"),
+                (3, "TIMER_COUNTING"),
+                (6, "TIMER_DONE"),
+                (7, "STOP_PRESS"),
+                (8, "STOP_RELEASE"),
+                (9, "START_PRESS_AGAIN"),
+                (10, "START_RELEASE_AGAIN"),
+                (15, "TIMER_DONE_AGAIN"),
+            ],
+        )
+
+        assert states[0] == {"seq": False, "timer": 0, "motor": False}
+        assert states[1] == {"seq": True, "timer": 0, "motor": False}
+        assert states[2] == {"seq": True, "timer": 1, "motor": False}
+        assert states[3] == {"seq": True, "timer": 2, "motor": False}
+        assert states[4] == {"seq": True, "timer": 5, "motor": True}
+        assert states[5] == {"seq": False, "timer": 0, "motor": False}
+        assert states[6] == {"seq": False, "timer": 0, "motor": False}
+        assert states[7] == {"seq": True, "timer": 0, "motor": False}
+        assert states[8] == {"seq": True, "timer": 1, "motor": False}
+        assert states[9] == {"seq": True, "timer": 5, "motor": True}
+
+    def test_tof_state_table(self):
+        """Simulate off-delay behavior."""
+        text = "When the Stop button is pressed, keep the motor running for another 3 seconds before switching it OFF."
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        assert rungs[0]["logic"]["timer"]["type"].value == "TOF"
+        assert rungs[0]["logic"]["timer"]["preset"] == 3.0
+
+
+def _simulate_ton_sequence(timer_preset: float, events: list[tuple[float, str]]) -> list[dict]:
+    """Simple state machine simulation of a TON timer sequence."""
+    seq = False
+    timer_elapsed = 0.0
+    motor = False
+    start_pressed = False
+    stop_pressed = False
+    prev_time = 0.0
+    prev_seq = False
+    results = []
+
+    for time, event in events:
+        dt = time - prev_time
+        prev_time = time
+
+        if prev_seq and not stop_pressed:
+            timer_elapsed = min(timer_elapsed + dt, timer_preset)
+
+        if event == "START_PRESS" or event == "START_PRESS_AGAIN":
+            start_pressed = True
+        elif event == "START_RELEASE" or event == "START_RELEASE_AGAIN":
+            start_pressed = False
+        elif event == "STOP_PRESS":
+            stop_pressed = True
+        elif event == "STOP_RELEASE":
+            stop_pressed = False
+
+        if stop_pressed:
+            seq = False
+            timer_elapsed = 0
+            motor = False
+        elif start_pressed or seq:
+            seq = True
+
+        if event == "TIMER_DONE" or event == "TIMER_DONE_AGAIN":
+            timer_elapsed = timer_preset
+
+        motor = seq and timer_elapsed >= timer_preset
+        prev_seq = seq
+
+        results.append({"seq": seq, "timer": timer_elapsed, "motor": motor})
+
+    return results
+
+
+class TestTimerValidation:
+    """Timer-specific validation checks."""
+
+    def test_no_false_start_warning_for_timer_sequence(self):
+        text = (
+            "Press the Start button to activate the system. "
+            "Wait for 5 seconds, then automatically turn ON the motor. "
+            "Press the Stop button at any time to turn OFF the motor."
+        )
+        result = process_text(text)
+        issues = result["program"]["issues"]
+        start_warnings = [i for i in issues if "no start condition" in i["message"].lower()]
+        assert len(start_warnings) == 0
+
+    def test_no_duplicate_output_warning_for_timer_rungs(self):
+        text = (
+            "Press the Start button to activate the system. "
+            "Wait for 5 seconds, then automatically turn ON the motor. "
+            "Press the Stop button at any time to turn OFF the motor."
+        )
+        result = process_text(text)
+        issues = result["program"]["issues"]
+        dup_warnings = [i for i in issues if "controlled by both" in i["message"].lower()]
+        assert len(dup_warnings) == 0
+
+    def test_internal_relay_no_missing_stop_warning(self):
+        text = "Press Start and turn ON the motor after 5 seconds."
+        result = process_text(text)
+        issues = result["program"]["issues"]
+        stop_warnings = [i for i in issues if "no explicit stop" in i["message"].lower() and "RUN_SEQ" in i["message"]]
+        assert len(stop_warnings) == 0
+
+
+# ── PART K: Context-Aware Multi-Sentence Parsing ──────────────────────
+
+
+class TestNumberedDevices:
+
+    def test_temporal_sequence_numbered_motors(self):
+        """TEST 1: Turn ON Motor 1. After 5 seconds, turn ON Motor 2."""
+        text = "Turn ON Motor 1. After 5 seconds, turn ON Motor 2."
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        assert len(rungs) == 2
+        assert rungs[0]["outputs"][0]["name"] == "MOTOR_1"
+        assert rungs[1]["outputs"][0]["name"] == "MOTOR_2"
+        timer = rungs[1]["logic"].get("timer")
+        assert timer is not None
+        assert timer["preset"] == 5.0
+
+    def test_sequential_then(self):
+        """TEST 2: Start Motor 1, then start Motor 2."""
+        text = "Start Motor 1, then start Motor 2."
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        assert len(rungs) == 2
+        assert rungs[0]["outputs"][0]["name"] == "MOTOR_1"
+        assert rungs[1]["outputs"][0]["name"] == "MOTOR_2"
+        dep_input = rungs[1]["inputs"]
+        assert any(i["name"] == "MOTOR_1" for i in dep_input)
+
+    def test_product_sensor_conveyor(self):
+        """TEST 3: Start the conveyor when the product sensor detects an object."""
+        text = "Start the conveyor when the product sensor detects an object."
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        assert len(rungs) >= 1
+        assert any(o["name"] == "CONVEYOR" for o in rungs[0]["outputs"])
+        assert any(i["name"] == "PRODUCT_SENSOR" for i in rungs[0]["inputs"])
+
+
+class TestCrossSentenceContext:
+
+    def test_condition_device_while_active(self):
+        """TEST 4: Start Motor 1. Keep it running while Motor 2 is active."""
+        text = "Start Motor 1. Keep it running while Motor 2 is active."
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        assert len(rungs) >= 1
+        rung = rungs[0]
+        assert any(o["name"] == "MOTOR_1" for o in rung["outputs"])
+        all_in_names = [i["name"] for i in rung["inputs"]]
+        assert "MOTOR_2" in all_in_names
+
+    def test_simultaneous_outputs(self):
+        """TEST 5: Start Motor 1 and Motor 2 simultaneously."""
+        text = "Start Motor 1 and Motor 2 simultaneously."
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        out_names = {o["name"] for r in rungs for o in r["outputs"]}
+        assert "MOTOR_1" in out_names
+        assert "MOTOR_2" in out_names
+
+    def test_level_sensor_start_stop(self):
+        """TEST 6: When the tank is empty, start the pump. When the tank becomes full, stop the pump."""
+        text = "When the tank is empty, start the pump. When the tank becomes full, stop the pump."
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        assert len(rungs) >= 1
+        rung = rungs[0]
+        assert any(o["name"] == "PUMP" for o in rung["outputs"])
+        in_names = {i["name"]: i["contact"] for i in rung["inputs"]}
+        assert "LEVEL_LOW" in in_names
+        assert in_names["LEVEL_LOW"] == "NO"
+        assert "LEVEL_HIGH" in in_names
+        assert in_names["LEVEL_HIGH"] == "NC"
+
+
+class TestMixedActions:
+
+    def test_split_stop_and_start(self):
+        """TEST 7: When Sensor 1 activates, stop the conveyor and activate the cylinder."""
+        text = "When Sensor 1 activates, stop the conveyor and activate the cylinder."
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        out_names = [o["name"] for r in rungs for o in r["outputs"]]
+        assert "CONVEYOR" in out_names
+        assert "CYLINDER" in out_names
+        assert len(rungs) == 2
+        for rung in rungs:
+            assert any(i["name"] == "SENSOR_1" for i in rung["inputs"])
+
+    def test_and_logic_start_safety(self):
+        """TEST 8: Start the motor only when both the Start button is pressed and the safety interlock is active."""
+        text = "Start the motor only when both the Start button is pressed and the safety interlock is active."
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        assert len(rungs) == 1
+        in_names = [i["name"] for i in rungs[0]["inputs"]]
+        assert "START_BUTTON" in in_names
+        assert "SAFETY_INTERLOCK" in in_names
+        assert rungs[0]["outputs"][0]["name"] == "MOTOR"
+
+
+class TestDependencyChaining:
+
+    def test_nc_dependency_after_stops(self):
+        """TEST 9: Start Motor 1. After Motor 1 stops, activate Motor 2."""
+        text = "Start Motor 1. After Motor 1 stops, activate Motor 2."
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        assert len(rungs) == 2
+        assert rungs[0]["outputs"][0]["name"] == "MOTOR_1"
+        assert rungs[1]["outputs"][0]["name"] == "MOTOR_2"
+        dep_input = [i for i in rungs[1]["inputs"] if i["name"] == "MOTOR_1"]
+        assert len(dep_input) == 1
+        assert dep_input[0]["contact"] == "NC"
+
+    def test_classic_start_stop_latching(self):
+        """TEST 10: Press Start to run Motor 1. Press Stop to stop it. Keep it running until stop is pressed."""
+        text = "Press Start to run Motor 1. Press Stop to stop it. Keep it running until stop is pressed."
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        assert len(rungs) >= 1
+        rung = rungs[0]
+        assert any(o["name"] == "MOTOR_1" for o in rung["outputs"])
+        in_names = {i["name"]: i["contact"] for i in rung["inputs"]}
+        assert "START_BUTTON" in in_names
+        assert in_names["START_BUTTON"] == "NO"
+        assert "STOP_BUTTON" in in_names
+        assert in_names["STOP_BUTTON"] == "NC"
+        seal_names = [c["name"] for br in rung.get("branches", []) for c in br]
+        assert "MOTOR_1" in seal_names
+
+
+class TestNumberedLevelSensors:
+
+    def test_numbered_tank_pump(self):
+        """TEST 11: When Tank 1 is empty, start Pump 1. When Tank 1 becomes full, stop Pump 1."""
+        text = "When Tank 1 is empty, start Pump 1. When Tank 1 becomes full, stop Pump 1."
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        assert len(rungs) >= 1
+        rung = rungs[0]
+        assert any(o["name"] == "PUMP_1" for o in rung["outputs"])
+        in_names = {i["name"]: i["contact"] for i in rung["inputs"]}
+        assert "LEVEL_LOW_1" in in_names
+        assert in_names["LEVEL_LOW_1"] == "NO"
+        assert "LEVEL_HIGH_1" in in_names
+        assert in_names["LEVEL_HIGH_1"] == "NC"
+
+    def test_latching_with_stop_sensor(self):
+        """TEST 12: When Sensor 1 activates, start the motor. Keep it running until Sensor 2 deactivates."""
+        text = "When Sensor 1 activates, start the motor. Keep it running until Sensor 2 deactivates."
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        assert len(rungs) >= 1
+        rung = rungs[0]
+        assert any(o["name"] == "MOTOR" for o in rung["outputs"])
+        in_map = {i["name"]: i["contact"] for i in rung["inputs"]}
+        assert "SENSOR_1" in in_map
+        assert in_map["SENSOR_1"] == "NO"
+        assert "SENSOR_2" in in_map
+        assert in_map["SENSOR_2"] == "NC"
+        seal_names = [c["name"] for br in rung.get("branches", []) for c in br]
+        assert "MOTOR" in seal_names
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

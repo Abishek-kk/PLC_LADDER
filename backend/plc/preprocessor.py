@@ -49,9 +49,11 @@ def preprocess(text: str) -> list[str]:
 
 def _split_sentences(text: str) -> list[str]:
     """Split text into sentences on period, semicolon, or newline."""
-    parts = re.split(r"[.;!\n]+", text)
+    protected = re.sub(r"(\d)\.(\d)", r"\1DECIMALDOT\2", text)
+    parts = re.split(r"[.;!\n]+", protected)
     result = []
     for part in parts:
+        part = part.replace("DECIMALDOT", ".")
         sub = re.split(r",\s*(?:and\s+)?(?=(?:then|also|next|after that|finally|first|second|third)\b)", part)
         result.extend(sub)
     return result

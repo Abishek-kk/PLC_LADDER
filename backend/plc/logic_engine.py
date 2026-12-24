@@ -9,18 +9,32 @@ from .ir import (
 from .parser import ParsedInstruction
 
 
-_address_counters = {"I": 0, "Q": 0, "T": 0, "C": 0}
+_address_counters = {"I": 0, "Q": 0, "T": 0, "C": 0, "M": 0}
 
 
 def _reset_addresses():
     global _address_counters
-    _address_counters = {"I": 0, "Q": 0, "T": 0, "C": 0}
+    _address_counters = {"I": 0, "Q": 0, "T": 0, "C": 0, "M": 0}
 
 
 def _next_address(prefix: str) -> str:
     idx = _address_counters.get(prefix, 0)
     _address_counters[prefix] = idx + 1
     return f"{prefix}{idx}"
+
+
+def _resolve_contact(entity, has_stop_action: bool = False) -> ContactType:
+    """Determine contact type from entity hints and device naming conventions."""
+    if entity.contact_hint == "NC":
+        return ContactType.NC
+    if entity.contact_hint == "NO":
+        return ContactType.NO
+    is_stop = "STOP" in entity.canonical or "EMERGENCY" in entity.canonical
+    if is_stop and has_stop_action:
+        return ContactType.NC
+    if "LEVEL_HIGH" in entity.canonical:
+        return ContactType.NC
+    return ContactType.NO
 
 
 def _make_input(name: str, contact: ContactType = ContactType.NO, desc: str = "") -> PLCComponent:
@@ -38,6 +52,27 @@ def _make_output(name: str, desc: str = "") -> PLCComponent:
         name=name,
         type=ComponentType.DIGITAL_OUTPUT,
         address=_next_address("Q"),
+        description=desc,
+    )
+
+
+def _make_internal_coil(name: str, desc: str = "") -> PLCComponent:
+    return PLCComponent(
+        name=name,
+        type=ComponentType.DIGITAL_OUTPUT,
+        address=_next_address("M"),
+        description=desc,
+    )
+
+
+def _make_internal_contact(name: str, address: str,
+                           contact: ContactType = ContactType.NO,
+                           desc: str = "") -> PLCComponent:
+    return PLCComponent(
+        name=name,
+        type=ComponentType.DIGITAL_INPUT,
+        contact=contact,
+        address=address,
         description=desc,
     )
 
@@ -107,6 +142,20 @@ def _process_single(inst: ParsedInstruction, rung_num: int) -> list[Rung]:
     has_stop = any(a.action_type == "STOP" for a in inst.actions)
 
     if inst.timer:
+        if has_start and has_stop and inst.inputs and inst.outputs:
+            start_in = [i.canonical for i in inst.inputs if "STOP" not in i.canonical]
+            stop_in = [i.canonical for i in inst.inputs if "STOP" in i.canonical]
+            return _build_timer_start_stop(
+                start_in, stop_in,
+                inst.outputs[0].canonical, inst.timer, rung_num,
+            )
+        if inst.timer.timer_type == "TON":
+            has_momentary = any(
+                "BUTTON" in inp.canonical or "PUSH" in inp.canonical
+                for inp in inst.inputs
+            )
+            if has_momentary and inst.inputs:
+                return _build_timer_with_latch(inst, rung_num)
         return [_build_timer_rung(inst, rung_num)]
 
     if inst.counter:
@@ -130,11 +179,20 @@ def _process_single(inst: ParsedInstruction, rung_num: int) -> list[Rung]:
     if inst.inputs and inst.outputs:
         return [_build_direct_rung(inst, rung_num)]
 
+    if inst.is_sequence_step and inst.outputs:
+        return _build_sequence_step_rungs(inst, rung_num)
+
     return []
 
 
 def _process_start_stop_pair(group: list[ParsedInstruction], start_num: int) -> list[Rung]:
     """Build a rung from a group of instructions sharing an output."""
+    timer = None
+    for inst in group:
+        if inst.timer:
+            timer = inst.timer
+            break
+
     start_inputs: list[str] = []
     stop_inputs: list[str] = []
     output_name = None
@@ -160,6 +218,11 @@ def _process_start_stop_pair(group: list[ParsedInstruction], start_num: int) -> 
     start_inputs = list(dict.fromkeys(start_inputs))
     stop_inputs = list(dict.fromkeys(stop_inputs))
     latching = any(getattr(inst, "latching_requested", False) for inst in group)
+
+    if timer:
+        return _build_timer_start_stop(
+            start_inputs, stop_inputs, output_name, timer, start_num,
+        )
 
     if not stop_inputs and not latching:
         output = _make_output(output_name)
@@ -218,7 +281,8 @@ def _build_basic_start_rung(inst: ParsedInstruction, rung_num: int) -> Rung:
 
     rung_inputs = []
     for inp in inst.inputs:
-        rung_inputs.append(_make_input(inp.canonical, desc=f"Start: {inp.canonical}"))
+        contact = _resolve_contact(inp, False)
+        rung_inputs.append(_make_input(inp.canonical, contact=contact, desc=f"Start: {inp.canonical}"))
 
     if inst.latching_requested:
         seal_in = _make_input(output_name, desc=f"Seal-in for {output_name}")
@@ -367,7 +431,8 @@ def _build_direct_rung(inst: ParsedInstruction, rung_num: int) -> Rung:
 
     rung_inputs = []
     for inp in inst.inputs:
-        rung_inputs.append(_make_input(inp.canonical))
+        contact = _resolve_contact(inp, False)
+        rung_inputs.append(_make_input(inp.canonical, contact=contact))
 
     return Rung(
         number=rung_num,
@@ -381,16 +446,165 @@ def _build_direct_rung(inst: ParsedInstruction, rung_num: int) -> Rung:
     )
 
 
+def _build_timer_start_stop(
+    start_inputs: list[str],
+    stop_inputs: list[str],
+    output_name: str,
+    timer,
+    start_num: int,
+) -> list[Rung]:
+    """Build a multi-rung timer sequence with internal run bit and stop override."""
+    rungs: list[Rung] = []
+    rung_num = start_num
+    timer_type = TimerType(timer.timer_type) if timer else TimerType.TON
+    preset = timer.preset if timer else None
+
+    if start_inputs and stop_inputs:
+        seq_name = "RUN_SEQ"
+        seq_coil = _make_internal_coil(seq_name, "Timer sequence enable")
+
+        rung_inputs: list[PLCComponent] = []
+        for name in stop_inputs:
+            rung_inputs.append(_make_input(name, contact=ContactType.NC, desc=f"Stop: {name}"))
+        for name in start_inputs:
+            rung_inputs.append(_make_input(name, desc=f"Start: {name}"))
+
+        seal_in = _make_internal_contact(seq_name, seq_coil.address, desc="Seal-in for sequence")
+
+        rungs.append(Rung(
+            number=rung_num,
+            description=f"Sequence activation for {output_name}",
+            inputs=rung_inputs,
+            outputs=[seq_coil],
+            logic=LogicBlock(
+                type=LogicType.LATCH,
+                start_conditions=start_inputs,
+                stop_conditions=stop_inputs,
+                latching=True,
+            ),
+            branches=[[seal_in]],
+        ))
+        rung_num += 1
+
+        timer_config = TimerConfig(
+            type=timer_type, preset=preset, name=_next_address("T"),
+        )
+        seq_contact = _make_internal_contact(seq_name, seq_coil.address, desc="Timer enable")
+        output = _make_output(output_name)
+
+        rungs.append(Rung(
+            number=rung_num,
+            description=f"Timer control for {output_name} ({timer_type.value}, {preset}s)",
+            inputs=[seq_contact],
+            outputs=[output],
+            logic=LogicBlock(
+                type=LogicType.TIMER_CONTROL,
+                start_conditions=[seq_name],
+                timer=timer_config,
+            ),
+        ))
+    elif start_inputs:
+        timer_config = TimerConfig(
+            type=timer_type, preset=preset, name=_next_address("T"),
+        )
+        output = _make_output(output_name)
+        rung_inputs = [_make_input(n, desc=f"Start: {n}") for n in start_inputs]
+        rungs.append(Rung(
+            number=rung_num,
+            description=f"Timer control for {output_name} ({timer_type.value}, {preset}s)",
+            inputs=rung_inputs,
+            outputs=[output],
+            logic=LogicBlock(
+                type=LogicType.TIMER_CONTROL,
+                start_conditions=start_inputs,
+                timer=timer_config,
+            ),
+        ))
+    else:
+        timer_config = TimerConfig(
+            type=timer_type, preset=preset, name=_next_address("T"),
+        )
+        output = _make_output(output_name)
+        rung_inputs: list[PLCComponent] = []
+        if stop_inputs:
+            for name in stop_inputs:
+                rung_inputs.append(_make_input(name, contact=ContactType.NC, desc=f"Stop: {name}"))
+        rungs.append(Rung(
+            number=rung_num,
+            description=f"Timer control for {output_name}",
+            inputs=rung_inputs,
+            outputs=[output],
+            logic=LogicBlock(
+                type=LogicType.TIMER_CONTROL,
+                stop_conditions=stop_inputs,
+                timer=timer_config,
+            ),
+        ))
+
+    return rungs
+
+
+def _build_timer_with_latch(inst: ParsedInstruction, rung_num: int) -> list[Rung]:
+    """Timer with momentary button input — needs an internal seal-in to hold timer enable."""
+    output_name = inst.outputs[0].canonical if inst.outputs else "OUTPUT"
+    timer_type = TimerType(inst.timer.timer_type) if inst.timer else TimerType.TON
+    preset = inst.timer.preset if inst.timer else None
+
+    seq_name = "RUN_SEQ"
+    seq_coil = _make_internal_coil(seq_name, "Timer sequence enable")
+
+    rung_inputs: list[PLCComponent] = []
+    for inp in inst.inputs:
+        rung_inputs.append(_make_input(inp.canonical, desc=f"Start: {inp.canonical}"))
+
+    seal_in = _make_internal_contact(seq_name, seq_coil.address, desc="Seal-in for sequence")
+
+    rungs = [Rung(
+        number=rung_num,
+        description=f"Sequence activation for {output_name}",
+        inputs=rung_inputs,
+        outputs=[seq_coil],
+        logic=LogicBlock(
+            type=LogicType.LATCH,
+            start_conditions=[i.canonical for i in inst.inputs],
+            latching=True,
+        ),
+        branches=[[seal_in]],
+    )]
+
+    timer_config = TimerConfig(
+        type=timer_type, preset=preset, name=_next_address("T"),
+    )
+    seq_contact = _make_internal_contact(seq_name, seq_coil.address, desc="Timer enable")
+    output = _make_output(output_name)
+
+    rungs.append(Rung(
+        number=rung_num + 1,
+        description=f"Timer control for {output_name} ({timer_type.value}, {preset}s)",
+        inputs=[seq_contact],
+        outputs=[output],
+        logic=LogicBlock(
+            type=LogicType.TIMER_CONTROL,
+            start_conditions=[seq_name],
+            timer=timer_config,
+        ),
+    ))
+
+    return rungs
+
+
 def _build_timer_rung(inst: ParsedInstruction, rung_num: int) -> Rung:
     output_name = inst.outputs[0].canonical if inst.outputs else "OUTPUT"
     output = _make_output(output_name)
 
+    has_stop_action = any(a.action_type == "STOP" for a in inst.actions)
     rung_inputs = []
     for inp in inst.inputs:
-        rung_inputs.append(_make_input(inp.canonical))
+        contact = _resolve_contact(inp, has_stop_action)
+        rung_inputs.append(_make_input(inp.canonical, contact=contact))
 
     timer_type = TimerType(inst.timer.timer_type) if inst.timer else TimerType.TON
-    preset = inst.timer.preset if inst.timer and inst.timer.preset else 5.0
+    preset = inst.timer.preset if inst.timer else None
 
     return Rung(
         number=rung_num,
@@ -403,6 +617,22 @@ def _build_timer_rung(inst: ParsedInstruction, rung_num: int) -> Rung:
             timer=TimerConfig(type=timer_type, preset=preset, name=_next_address("T")),
         ),
     )
+
+
+def _build_sequence_step_rungs(inst: ParsedInstruction, rung_num: int) -> list[Rung]:
+    """Build rung(s) for a sequence step that has outputs but no explicit input trigger."""
+    rungs: list[Rung] = []
+    for out_entity in inst.outputs:
+        output = _make_output(out_entity.canonical)
+        rungs.append(Rung(
+            number=rung_num,
+            description=f"Sequence step: {out_entity.canonical}",
+            inputs=[],
+            outputs=[output],
+            logic=LogicBlock(type=LogicType.DIRECT_CONTROL),
+        ))
+        rung_num += 1
+    return rungs
 
 
 def _build_counter_rung(inst: ParsedInstruction, rung_num: int) -> Rung:

@@ -35,7 +35,7 @@ INPUTS: dict[str, list[str]] = {
     ],
     "LEVEL_SENSOR": [
         "level sensor", "level switch", "float switch", "level detector",
-        "level transmitter",
+        "level transmitter", "tank level", "tank sensor", "tank",
     ],
     "EMERGENCY_STOP": [
         "emergency stop", "e-stop", "estop", "e stop", "emergency button",
@@ -46,7 +46,7 @@ INPUTS: dict[str, list[str]] = {
     ],
     "SAFETY_INTERLOCK": [
         "safety interlock", "interlock", "interlock switch",
-        "safety gate", "guard switch", "safety relay",
+        "safety gate", "guard switch", "safety relay", "safety sensor",
     ],
     "SAFETY_DOOR": [
         "safety door", "door switch", "guard door", "safety gate switch",
@@ -60,6 +60,14 @@ INPUTS: dict[str, list[str]] = {
     ],
     "FLOW_SENSOR": [
         "flow sensor", "flow switch", "flow detector", "flow transmitter",
+    ],
+    "SENSOR": [
+        "sensor",
+    ],
+    "PRODUCT_SENSOR": [
+        "product sensor", "product detection sensor",
+        "object sensor", "object detection sensor",
+        "part sensor", "part detection sensor",
     ],
 }
 
@@ -89,15 +97,18 @@ OUTPUTS: dict[str, list[str]] = {
     "HEATER": [
         "heater", "heating element", "heat", "furnace",
     ],
+    "CYLINDER": [
+        "cylinder", "pneumatic cylinder", "hydraulic cylinder", "air cylinder",
+    ],
 }
 
 ACTIONS_START: list[str] = [
-    "start", "turn on", "activate", "enable", "energize", "run",
+    "start", "turn on", "activate", "activates", "enable", "energize", "run",
     "switch on", "power on", "begin", "engage",
 ]
 
 ACTIONS_STOP: list[str] = [
-    "stop", "turn off", "deactivate", "disable", "de-energize",
+    "stop", "turn off", "deactivate", "deactivates", "disable", "de-energize",
     "switch off", "power off", "halt", "shut off", "shut down",
     "disengage",
 ]

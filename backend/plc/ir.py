@@ -53,7 +53,7 @@ class PLCComponent(BaseModel):
 
 class TimerConfig(BaseModel):
     type: TimerType = TimerType.TON
-    preset: float = 5.0
+    preset: Optional[float] = None
     name: str = "T0"
 
 

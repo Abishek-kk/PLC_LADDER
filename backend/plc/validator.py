@@ -58,12 +58,19 @@ def _validate_rung(rung: Rung) -> list[ClarificationIssue]:
                 suggestion="A stop button is recommended for safe motor control.",
             ))
 
-    if rung.logic.timer and rung.logic.timer.preset <= 0:
-        issues.append(ClarificationIssue(
-            message=f"Rung {rung.number}: Timer preset must be greater than zero.",
-            severity="error",
-            suggestion="Specify a positive timer value.",
-        ))
+    if rung.logic.timer:
+        if rung.logic.timer.preset is None:
+            issues.append(ClarificationIssue(
+                message=f"Rung {rung.number}: Timer specified but no duration given.",
+                severity="warning",
+                suggestion="Specify the timer duration, e.g. '5 seconds'.",
+            ))
+        elif rung.logic.timer.preset <= 0:
+            issues.append(ClarificationIssue(
+                message=f"Rung {rung.number}: Timer preset must be greater than zero.",
+                severity="error",
+                suggestion="Specify a positive timer value.",
+            ))
 
     if rung.logic.counter and rung.logic.counter.preset <= 0:
         issues.append(ClarificationIssue(
@@ -99,6 +106,8 @@ def _check_missing_stop_conditions(program: LadderProgram) -> list[Clarification
     for rung in program.rungs:
         if rung.logic.latching and not rung.logic.stop_conditions:
             for out in rung.outputs:
+                if out.address.startswith("M"):
+                    continue
                 issues.append(ClarificationIssue(
                     message=f"Output '{out.name}' has a latching circuit but no explicit stop condition.",
                     severity="warning",

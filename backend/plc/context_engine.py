@@ -1,0 +1,287 @@
+"""Context-aware instruction analysis: relationships, references, and sequencing."""
+
+from __future__ import annotations
+
+import re
+from .parser import ParsedInstruction, ParsedEntity, ParsedAction
+
+
+_SEQUENTIAL_MARKERS = [
+    r"\bthen\b", r"\bnext\b", r"\bafter\s+that\b", r"\bfollowing\s+this\b",
+    r"\bsubsequently\b", r"\bfinally\b",
+]
+
+_CONCURRENT_PATTERN = re.compile(
+    r"\bwhile\s+keeping\s+([\w\s]+?)\s+running\b"
+    r"|\bkeeping\s+([\w\s]+?)\s+running\b"
+    r"|\bsimultaneously\b"
+    r"|\bat\s+the\s+same\s+time\b",
+)
+
+_DEPENDENCY_STOP_PATTERN = re.compile(
+    r"\bafter\s+([\w\s]+?)\s+(?:stops?|is\s+(?:off|stopped)|finishes?|completes?)\b"
+)
+
+_CONDITION_DEVICE_PATTERN = re.compile(
+    r"\b(?:while|when|if|until)\s+(?:the\s+)?(.+?)\s+(?:is\s+)?(?:active|running|on|operating|working)\b"
+)
+
+
+def enrich_instructions(instructions: list[ParsedInstruction]) -> list[ParsedInstruction]:
+    if not instructions:
+        return instructions
+
+    for i, inst in enumerate(instructions):
+        inst.execution_order = i + 1
+
+    _resolve_references(instructions)
+    _resolve_numbered_backrefs(instructions)
+    _resolve_condition_devices(instructions)
+    _resolve_level_conditions(instructions)
+    _extract_relationships(instructions)
+    _clean_dependency_outputs(instructions)
+    _handle_termination_groups(instructions)
+    _mark_sequence_steps(instructions)
+    _reevaluate_ambiguity(instructions)
+
+    return instructions
+
+
+# ------------------------------------------------------------------
+# Reference resolution
+# ------------------------------------------------------------------
+
+def _resolve_references(instructions: list[ParsedInstruction]) -> None:
+    """Resolve 'it', 'both motors', 'the second motor' to actual devices."""
+    device_history: list[tuple[str, str]] = []
+
+    for inst in instructions:
+        text = inst.original.lower()
+
+        this_devices: list[tuple[str, str]] = []
+        for out in inst.outputs:
+            this_devices.append((out.canonical, "output"))
+        for inp in inst.inputs:
+            this_devices.append((inp.canonical, "input"))
+
+        if re.search(r"\bit\b", text):
+            prior = [d for d in device_history if d not in this_devices]
+            for canonical, dtype in reversed(prior):
+                if dtype == "output" and not any(o.canonical == canonical for o in inst.outputs):
+                    inst.outputs.append(ParsedEntity(
+                        canonical=canonical,
+                        original=f"{canonical.lower()} (resolved: it)",
+                        span=(0, 0),
+                    ))
+                    break
+
+        both_match = re.search(r"\bboth\s+(\w+s?)\b", text)
+        if both_match:
+            type_word = both_match.group(1).rstrip("s").upper()
+            matching = list(dict.fromkeys(
+                c for c, _ in device_history if type_word in c
+            ))
+            for canonical in matching:
+                if not any(o.canonical == canonical for o in inst.outputs):
+                    inst.outputs.append(ParsedEntity(
+                        canonical=canonical,
+                        original=f"{canonical.lower()} (resolved: both)",
+                        span=(0, 0),
+                    ))
+
+        if not inst.inputs and not inst.outputs:
+            the_match = re.search(r"\bthe\s+(\w+)\b", text)
+            if the_match:
+                ref_word = the_match.group(1).upper()
+                for canonical, dtype in reversed(device_history):
+                    base = canonical.rstrip("0123456789").rstrip("_")
+                    if ref_word in base or base in ref_word:
+                        if dtype == "input" and not any(
+                            i.canonical == canonical for i in inst.inputs
+                        ):
+                            inst.inputs.append(ParsedEntity(
+                                canonical=canonical,
+                                original=f"{canonical.lower()} (resolved: the)",
+                                span=(0, 0),
+                            ))
+                        elif dtype == "output" and not any(
+                            o.canonical == canonical for o in inst.outputs
+                        ):
+                            inst.outputs.append(ParsedEntity(
+                                canonical=canonical,
+                                original=f"{canonical.lower()} (resolved: the)",
+                                span=(0, 0),
+                            ))
+                        break
+
+        device_history.extend(this_devices)
+
+
+def _resolve_numbered_backrefs(instructions: list[ParsedInstruction]) -> None:
+    """When 'the tank' follows 'Tank 1', upgrade unnumbered to numbered."""
+    for inst in instructions:
+        numbered: dict[str, str] = {}
+        for entities in [inst.inputs, inst.outputs]:
+            for e in entities:
+                parts = e.canonical.rsplit("_", 1)
+                if len(parts) == 2 and parts[1].isdigit():
+                    base = parts[0]
+                    if base not in numbered:
+                        numbered[base] = e.canonical
+        if not numbered:
+            continue
+        for entities in [inst.inputs, inst.outputs]:
+            for e in entities:
+                if e.canonical in numbered:
+                    e.canonical = numbered[e.canonical]
+
+
+# ------------------------------------------------------------------
+# Condition devices: "while Motor 2 is active" → input, not output
+# ------------------------------------------------------------------
+
+def _resolve_condition_devices(instructions: list[ParsedInstruction]) -> None:
+    for inst in instructions:
+        text = inst.original.lower()
+        m = _CONDITION_DEVICE_PATTERN.search(text)
+        if not m:
+            continue
+        ref = m.group(1).strip()
+        for out in list(inst.outputs):
+            if _matches_device_ref(ref, out.canonical):
+                inst.outputs.remove(out)
+                if not any(i.canonical == out.canonical for i in inst.inputs):
+                    out.contact_hint = "NO"
+                    inst.inputs.append(out)
+                break
+
+
+# ------------------------------------------------------------------
+# Level sensor conditions (empty / full) — position-aware
+# ------------------------------------------------------------------
+
+def _resolve_level_conditions(instructions: list[ParsedInstruction]) -> None:
+    for inst in instructions:
+        level_inputs = [inp for inp in inst.inputs if "LEVEL_SENSOR" in inp.canonical]
+        if not level_inputs:
+            continue
+        text = inst.original.lower()
+
+        for inp in level_inputs:
+            entity_pos = inp.span[0] if inp.span != (0, 0) else 0
+            if entity_pos == 0 and inp.original:
+                raw = inp.original.split("(")[0].strip().lower()
+                p = text.find(raw)
+                if p >= 0:
+                    entity_pos = p
+            after = text[entity_pos:]
+            em = re.search(r"\b(?:empty|low|drained|below)\b", after)
+            fm = re.search(r"\b(?:full|high|filled|overflow|above)\b", after)
+            if em and (not fm or em.start() < fm.start()):
+                inp.canonical = inp.canonical.replace("LEVEL_SENSOR", "LEVEL_LOW")
+            elif fm:
+                inp.canonical = inp.canonical.replace("LEVEL_SENSOR", "LEVEL_HIGH")
+                inp.contact_hint = "NC"
+
+
+# ------------------------------------------------------------------
+# Relationship extraction
+# ------------------------------------------------------------------
+
+def _extract_relationships(instructions: list[ParsedInstruction]) -> None:
+    output_map: dict[str, int] = {}
+    for i, inst in enumerate(instructions):
+        for out in inst.outputs:
+            output_map[out.canonical] = i
+
+    for i, inst in enumerate(instructions):
+        if i == 0:
+            continue
+
+        text = inst.original.lower()
+
+        dep = _DEPENDENCY_STOP_PATTERN.search(text)
+        if dep:
+            ref = dep.group(1).strip()
+            for canonical in output_map:
+                if _matches_device_ref(ref, canonical):
+                    inst.depends_on_output = canonical
+                    inst.depends_on_contact = "NC"
+                    break
+            if inst.depends_on_output:
+                continue
+
+        is_sequential = any(re.search(p, text) for p in _SEQUENTIAL_MARKERS)
+        has_temporal = inst.timer is not None and not inst.inputs
+
+        if is_sequential or has_temporal:
+            for j in range(i - 1, -1, -1):
+                if instructions[j].outputs:
+                    inst.depends_on_output = instructions[j].outputs[0].canonical
+                    inst.depends_on_contact = "NO"
+                    break
+
+        cm = _CONCURRENT_PATTERN.search(text)
+        if cm:
+            ref = (cm.group(1) or cm.group(2) or "").strip()
+            if ref:
+                for j in range(i):
+                    for out in instructions[j].outputs:
+                        if _matches_device_ref(ref, out.canonical):
+                            instructions[j].latching_requested = True
+                            break
+
+
+def _clean_dependency_outputs(instructions: list[ParsedInstruction]) -> None:
+    """Remove a device from outputs when it appears only as a dependency reference."""
+    for inst in instructions:
+        if not inst.depends_on_output:
+            continue
+        others = [o for o in inst.outputs if o.canonical != inst.depends_on_output]
+        if others:
+            inst.outputs = others
+
+
+# ------------------------------------------------------------------
+# Termination groups
+# ------------------------------------------------------------------
+
+def _handle_termination_groups(instructions: list[ParsedInstruction]) -> None:
+    for inst in instructions:
+        if not any(a.action_type == "STOP" for a in inst.actions):
+            continue
+        has_stop_input = any("STOP" in inp.canonical for inp in inst.inputs)
+        if has_stop_input and len(inst.outputs) > 1:
+            inst.latching_requested = True
+
+
+# ------------------------------------------------------------------
+# Sequence step detection
+# ------------------------------------------------------------------
+
+def _mark_sequence_steps(instructions: list[ParsedInstruction]) -> None:
+    for inst in instructions:
+        if inst.outputs and not inst.inputs and inst.actions:
+            if inst.depends_on_output or inst.execution_order == 1:
+                inst.is_sequence_step = True
+
+
+# ------------------------------------------------------------------
+# Ambiguity re-evaluation after enrichment
+# ------------------------------------------------------------------
+
+def _reevaluate_ambiguity(instructions: list[ParsedInstruction]) -> None:
+    for inst in instructions:
+        if inst.is_ambiguous and inst.outputs and (inst.inputs or inst.actions or inst.timer):
+            inst.is_ambiguous = False
+            inst.ambiguity_reason = ""
+
+
+# ------------------------------------------------------------------
+# Helpers
+# ------------------------------------------------------------------
+
+def _matches_device_ref(text_ref: str, canonical: str) -> bool:
+    norm = re.sub(r"[\s_]+", "_", text_ref.strip()).upper()
+    canon = canonical.upper()
+    return norm == canon or norm in canon or canon.replace("_", "") in norm.replace("_", "")
