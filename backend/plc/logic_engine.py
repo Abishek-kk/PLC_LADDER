@@ -174,7 +174,7 @@ def _process_single(inst: ParsedInstruction, rung_num: int) -> list[Rung]:
         return [_build_basic_start_rung(inst, rung_num)]
 
     if has_stop and not has_start and inst.inputs:
-        return [_build_basic_stop_rung(inst, rung_num)]
+        return _build_basic_stop_rung(inst, rung_num)
 
     if inst.inputs and inst.outputs:
         return [_build_direct_rung(inst, rung_num)]
@@ -312,36 +312,40 @@ def _build_basic_start_rung(inst: ParsedInstruction, rung_num: int) -> Rung:
     )
 
 
-def _build_basic_stop_rung(inst: ParsedInstruction, rung_num: int) -> Rung:
-    output_name = inst.outputs[0].canonical if inst.outputs else "OUTPUT"
-    output = _make_output(output_name)
+def _build_basic_stop_rung(inst: ParsedInstruction, rung_num: int) -> list[Rung]:
+    rungs: list[Rung] = []
+    for out_entity in inst.outputs:
+        output_name = out_entity.canonical
+        output = _make_output(output_name)
 
-    rung_inputs = []
-    for inp in inst.inputs:
-        rung_inputs.append(_make_input(inp.canonical, contact=ContactType.NC, desc=f"Stop: {inp.canonical}"))
+        rung_inputs = []
+        for inp in inst.inputs:
+            rung_inputs.append(_make_input(inp.canonical, contact=ContactType.NC, desc=f"Stop: {inp.canonical}"))
 
-    branches = []
-    if inst.latching_requested:
-        seal_in = _make_input(output_name, desc=f"Seal-in contact for {output_name}")
-        seal_in.address = output.address
-        branches.append([seal_in])
+        branches = []
+        if inst.latching_requested:
+            seal_in = _make_input(output_name, desc=f"Seal-in contact for {output_name}")
+            seal_in.address = output.address
+            branches.append([seal_in])
 
-    desc = f"Stop control for {output_name}"
-    if inst.latching_requested:
-        desc += " with seal-in"
+        desc = f"Stop control for {output_name}"
+        if inst.latching_requested:
+            desc += " with seal-in"
 
-    return Rung(
-        number=rung_num,
-        description=desc,
-        inputs=rung_inputs,
-        outputs=[output],
-        logic=LogicBlock(
-            type=LogicType.LATCH if inst.latching_requested else LogicType.DIRECT_CONTROL,
-            stop_conditions=[i.canonical for i in inst.inputs],
-            latching=inst.latching_requested,
-        ),
-        branches=branches,
-    )
+        rungs.append(Rung(
+            number=rung_num,
+            description=desc,
+            inputs=rung_inputs,
+            outputs=[output],
+            logic=LogicBlock(
+                type=LogicType.LATCH if inst.latching_requested else LogicType.DIRECT_CONTROL,
+                stop_conditions=[i.canonical for i in inst.inputs],
+                latching=inst.latching_requested,
+            ),
+            branches=branches,
+        ))
+        rung_num += 1
+    return rungs
 
 
 def _build_combined_start_stop_rung(inst: ParsedInstruction, rung_num: int) -> list[Rung]:

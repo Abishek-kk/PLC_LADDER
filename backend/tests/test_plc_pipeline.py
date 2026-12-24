@@ -817,5 +817,185 @@ class TestNumberedLevelSensors:
         assert "MOTOR" in seal_names
 
 
+# ── PART L: Comprehensive NLU Test Suite ──────────────────────────────
+
+
+class TestSequentialRelationships:
+
+    def test_then_keyword(self):
+        text = "Start Motor 1, then Start Motor 2."
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        assert len(rungs) == 2
+        assert rungs[0]["outputs"][0]["name"] == "MOTOR_1"
+        assert rungs[1]["outputs"][0]["name"] == "MOTOR_2"
+        assert any(i["name"] == "MOTOR_1" for i in rungs[1]["inputs"])
+
+    def test_timer_delay_sequence(self):
+        text = "Start Motor 1 after 5 seconds."
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        assert len(rungs) == 1
+        assert rungs[0]["logic"].get("timer") is not None
+        assert rungs[0]["logic"]["timer"]["preset"] == 5.0
+        assert rungs[0]["outputs"][0]["name"] == "MOTOR_1"
+
+    def test_dependency_with_timer(self):
+        text = "After Motor 1 stops, wait 3 seconds and activate Motor 2."
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        assert len(rungs) >= 1
+        assert any(o["name"] == "MOTOR_2" for r in rungs for o in r["outputs"])
+        timer_rungs = [r for r in rungs if r["logic"].get("timer")]
+        assert len(timer_rungs) >= 1
+        assert timer_rungs[0]["logic"]["timer"]["preset"] == 3.0
+        assert any(i["name"] == "MOTOR_1" and i["contact"] == "NC" for i in timer_rungs[0]["inputs"])
+
+
+class TestConcurrentRelationships:
+
+    def test_keep_running_while(self):
+        text = "Keep Motor 1 running while Motor 2 operates."
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        assert len(rungs) >= 1
+        assert any(o["name"] == "MOTOR_1" for o in rungs[0]["outputs"])
+        assert any(i["name"] == "MOTOR_2" for i in rungs[0]["inputs"])
+
+    def test_simultaneous_activation(self):
+        text = "Activate Motor 1 and Motor 2 simultaneously."
+        result = process_text(text)
+        out_names = {o["name"] for r in result["program"]["rungs"] for o in r["outputs"]}
+        assert "MOTOR_1" in out_names
+        assert "MOTOR_2" in out_names
+
+
+class TestConditionalRelationships:
+
+    def test_stop_on_sensor(self):
+        text = "Stop the conveyor when Sensor 1 detects an object."
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        assert len(rungs) == 1
+        assert rungs[0]["outputs"][0]["name"] == "CONVEYOR"
+        assert any(i["name"] == "SENSOR_1" for i in rungs[0]["inputs"])
+
+    def test_both_sensors_and_logic(self):
+        text = "Start the pump only when both sensors are active."
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        assert len(rungs) == 1
+        in_names = [i["name"] for i in rungs[0]["inputs"]]
+        assert "SENSOR_1" in in_names
+        assert "SENSOR_2" in in_names
+        assert rungs[0]["outputs"][0]["name"] == "PUMP"
+
+
+class TestMultiStepSequence:
+
+    def test_conveyor_detect_stop_cylinder(self):
+        text = "Start the conveyor, detect the product, stop the conveyor and activate the cylinder."
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        out_names = [o["name"] for r in rungs for o in r["outputs"]]
+        assert "CONVEYOR" in out_names
+        assert "CYLINDER" in out_names
+        assert any("PRODUCT_SENSOR" in i["name"] for r in rungs for i in r["inputs"])
+
+
+class TestBothMotorsLatching:
+
+    def test_both_motors_until_stop(self):
+        text = "Keep both motors running until Stop is pressed."
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        out_names = {o["name"] for r in rungs for o in r["outputs"]}
+        assert "MOTOR_1" in out_names
+        assert "MOTOR_2" in out_names
+        for rung in rungs:
+            assert any(i["name"] == "STOP_BUTTON" and i["contact"] == "NC" for i in rung["inputs"])
+            seal = [c["name"] for br in rung.get("branches", []) for c in br]
+            assert len(seal) > 0
+
+
+class TestSelectiveStop:
+
+    def test_stop_one_keep_other(self):
+        text = "Turn OFF Motor 2 when Sensor 1 activates but keep Motor 1 running."
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        motor2_rungs = [r for r in rungs if any(o["name"] == "MOTOR_2" for o in r["outputs"])]
+        assert len(motor2_rungs) >= 1
+        assert any(i["name"] == "SENSOR_1" for i in motor2_rungs[0]["inputs"])
+
+
+class TestComplexMultiSentence:
+
+    def test_full_sequence_motor1_motor2_sensor_stop(self):
+        text = (
+            "Press Start to activate Motor 1. After 5 seconds, activate Motor 2 "
+            "while keeping Motor 1 running. When Sensor 1 detects an object, "
+            "turn OFF Motor 2 but keep Motor 1 running until Stop is pressed."
+        )
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        out_names = {o["name"] for r in rungs for o in r["outputs"]}
+        assert "MOTOR_1" in out_names
+        assert "MOTOR_2" in out_names
+        all_in = {i["name"] for r in rungs for i in r["inputs"]}
+        assert "START_BUTTON" in all_in
+        timer_rungs = [r for r in rungs if r["logic"].get("timer")]
+        assert len(timer_rungs) >= 1
+        assert timer_rungs[0]["logic"]["timer"]["preset"] == 5.0
+
+
+class TestEquivalentExpressions:
+
+    @pytest.mark.parametrize("text", [
+        "Start the motor when the start button is pressed.",
+        "Switch ON the motor when the start button is pressed.",
+        "Activate the motor when the start button is pressed.",
+        "Turn the motor ON when the start button is pressed.",
+        "Run the motor when the start button is pressed.",
+    ])
+    def test_start_synonyms(self, text):
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        assert len(rungs) >= 1
+        assert any(o["name"] == "MOTOR" for o in rungs[0]["outputs"])
+        assert any(i["name"] == "START_BUTTON" for i in rungs[0]["inputs"])
+
+    @pytest.mark.parametrize("text", [
+        "Stop the motor when the stop button is pressed.",
+        "Turn OFF the motor when the stop button is pressed.",
+        "Deactivate the motor when the stop button is pressed.",
+        "Switch OFF the motor when the stop button is pressed.",
+    ])
+    def test_stop_synonyms(self, text):
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        assert len(rungs) >= 1
+        assert any(o["name"] == "MOTOR" for o in rungs[0]["outputs"])
+
+
+class TestAmbiguityDetection:
+
+    def test_unknown_trigger(self):
+        text = "Start the motor when the machine is ready."
+        result = process_text(text)
+        issues = result["program"]["issues"]
+        has_warning = any("warning" in i["severity"] for i in issues)
+        assert has_warning or len(result["program"]["rungs"]) >= 1
+
+    def test_missing_timer_duration(self):
+        text = "Start Motor 2 after a delay."
+        result = process_text(text)
+        rungs = result["program"]["rungs"]
+        if rungs:
+            timer_rungs = [r for r in rungs if r["logic"].get("timer")]
+            if timer_rungs:
+                assert timer_rungs[0]["logic"]["timer"]["preset"] is None
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

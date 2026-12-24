@@ -120,7 +120,7 @@ LOGIC_KEYWORDS: dict[str, list[str]] = {
 }
 
 CONDITION_KEYWORDS: dict[str, list[str]] = {
-    "WHEN": ["when", "whenever", "once", "as soon as", "upon"],
+    "WHEN": ["when", "whenever", "once", "as soon as", "upon", "detect"],
     "IF": ["if", "in case", "provided that", "given that"],
     "AFTER": ["after", "following", "subsequent to", "once"],
     "UNTIL": ["until", "till", "up to", "before"],

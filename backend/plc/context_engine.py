@@ -23,7 +23,7 @@ _DEPENDENCY_STOP_PATTERN = re.compile(
 )
 
 _CONDITION_DEVICE_PATTERN = re.compile(
-    r"\b(?:while|when|if|until)\s+(?:the\s+)?(.+?)\s+(?:is\s+)?(?:active|running|on|operating|working)\b"
+    r"\b(?:while|when|if|until)\s+(?:the\s+)?(.+?)\s+(?:is\s+)?(?:active|running|on|operat(?:es|ing)|working)\b"
 )
 
 
@@ -38,6 +38,7 @@ def enrich_instructions(instructions: list[ParsedInstruction]) -> list[ParsedIns
     _resolve_numbered_backrefs(instructions)
     _resolve_condition_devices(instructions)
     _resolve_level_conditions(instructions)
+    _infer_detection_sensors(instructions)
     _extract_relationships(instructions)
     _clean_dependency_outputs(instructions)
     _handle_termination_groups(instructions)
@@ -81,13 +82,33 @@ def _resolve_references(instructions: list[ParsedInstruction]) -> None:
             matching = list(dict.fromkeys(
                 c for c, _ in device_history if type_word in c
             ))
-            for canonical in matching:
-                if not any(o.canonical == canonical for o in inst.outputs):
-                    inst.outputs.append(ParsedEntity(
-                        canonical=canonical,
-                        original=f"{canonical.lower()} (resolved: both)",
-                        span=(0, 0),
-                    ))
+            if not matching:
+                matching = [f"{type_word}_1", f"{type_word}_2"]
+
+            existing_in = [i for i in inst.inputs if type_word in i.canonical]
+            existing_out = [o for o in inst.outputs if type_word in o.canonical]
+            is_input_type = bool(existing_in) and not existing_out
+
+            if is_input_type:
+                for e in existing_in:
+                    inst.inputs.remove(e)
+                for canonical in matching:
+                    if not any(i.canonical == canonical for i in inst.inputs):
+                        inst.inputs.append(ParsedEntity(
+                            canonical=canonical,
+                            original=f"{canonical.lower()} (resolved: both)",
+                            span=(0, 0),
+                        ))
+            else:
+                for e in existing_out:
+                    inst.outputs.remove(e)
+                for canonical in matching:
+                    if not any(o.canonical == canonical for o in inst.outputs):
+                        inst.outputs.append(ParsedEntity(
+                            canonical=canonical,
+                            original=f"{canonical.lower()} (resolved: both)",
+                            span=(0, 0),
+                        ))
 
         if not inst.inputs and not inst.outputs:
             the_match = re.search(r"\bthe\s+(\w+)\b", text)
@@ -195,9 +216,6 @@ def _extract_relationships(instructions: list[ParsedInstruction]) -> None:
             output_map[out.canonical] = i
 
     for i, inst in enumerate(instructions):
-        if i == 0:
-            continue
-
         text = inst.original.lower()
 
         dep = _DEPENDENCY_STOP_PATTERN.search(text)
@@ -209,7 +227,13 @@ def _extract_relationships(instructions: list[ParsedInstruction]) -> None:
                     inst.depends_on_contact = "NC"
                     break
             if inst.depends_on_output:
-                continue
+                if i == 0:
+                    continue
+                else:
+                    continue
+
+        if i == 0:
+            continue
 
         is_sequential = any(re.search(p, text) for p in _SEQUENTIAL_MARKERS)
         has_temporal = inst.timer is not None and not inst.inputs
@@ -270,9 +294,29 @@ def _mark_sequence_steps(instructions: list[ParsedInstruction]) -> None:
 # Ambiguity re-evaluation after enrichment
 # ------------------------------------------------------------------
 
+def _infer_detection_sensors(instructions: list[ParsedInstruction]) -> None:
+    """Infer PRODUCT_SENSOR when 'detect' appears with product/object but no sensor input."""
+    _DETECT_RE = re.compile(
+        r"\bdetect(?:s|ed|ing)?\s+(?:the\s+|a\s+)?(?:product|object|part|item|piece)\b"
+    )
+    for inst in instructions:
+        if _DETECT_RE.search(inst.original.lower()):
+            if not any("SENSOR" in i.canonical for i in inst.inputs):
+                inst.inputs.append(ParsedEntity(
+                    canonical="PRODUCT_SENSOR",
+                    original="product sensor (inferred: detect)",
+                    span=(0, 0),
+                ))
+                if inst.is_ambiguous:
+                    inst.is_ambiguous = False
+                    inst.ambiguity_reason = ""
+
+
 def _reevaluate_ambiguity(instructions: list[ParsedInstruction]) -> None:
     for inst in instructions:
-        if inst.is_ambiguous and inst.outputs and (inst.inputs or inst.actions or inst.timer):
+        if inst.is_ambiguous and inst.outputs and (
+            inst.inputs or inst.actions or inst.timer or inst.latching_requested
+        ):
             inst.is_ambiguous = False
             inst.ambiguity_reason = ""
 

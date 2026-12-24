@@ -76,7 +76,8 @@ def find_entities(text: str, lookup: list[tuple[str, str]]) -> list[ParsedEntity
     used_spans: list[tuple[int, int]] = []
 
     for synonym, canonical in lookup:
-        for m in re.finditer(r"\b" + re.escape(synonym) + r"\b", text):
+        pattern = r"\b" + re.escape(synonym) + r"s?\b"
+        for m in re.finditer(pattern, text):
             span = (m.start(), m.end())
             if any(s[0] <= span[0] < s[1] or s[0] < span[1] <= s[1] for s in used_spans):
                 continue
@@ -323,7 +324,7 @@ def parse_instruction(sentence: str) -> ParsedInstruction:
     elif not result.outputs:
         result.is_ambiguous = True
         result.ambiguity_reason = "No output device identified — which device should be controlled?"
-    elif not result.inputs and not result.actions and not result.timer:
+    elif not result.inputs and not result.actions and not result.timer and not result.latching_requested:
         result.is_ambiguous = True
         result.ambiguity_reason = "No input device or action identified — what triggers this output?"
 
@@ -340,12 +341,32 @@ def parse_compound_instruction(sentence: str) -> list[ParsedInstruction]:
 
     parts = re.split(r",\s*(?:and\s+)?(?:also\s+)?", sentence)
     if len(parts) > 1:
-        results = []
-        for part in parts:
-            part = part.strip()
-            if len(part) > 10:
-                results.append(parse_instruction(part))
-        if results and not any(r.is_ambiguous for r in results):
-            return results
+        clauses = [p.strip() for p in parts if len(p.strip()) > 5]
+        if len(clauses) > 1:
+            merged = _merge_condition_clauses(clauses)
+            results = [parse_instruction(c) for c in merged]
+            if results and not any(r.is_ambiguous for r in results):
+                return results
 
     return [parse_instruction(sentence)]
+
+
+def _merge_condition_clauses(clauses: list[str]) -> list[str]:
+    """Merge condition-only clauses (no output) with the following clause."""
+    result: list[str] = []
+    pending: str | None = None
+    for clause in clauses:
+        parsed = parse_instruction(clause)
+        if not parsed.outputs and (parsed.inputs or parsed.conditions):
+            pending = clause
+        else:
+            if pending:
+                clause = pending + ", " + clause
+                pending = None
+            result.append(clause)
+    if pending:
+        if result:
+            result[-1] = result[-1] + ", " + pending
+        else:
+            result.append(pending)
+    return result
