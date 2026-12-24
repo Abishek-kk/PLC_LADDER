@@ -11,6 +11,8 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from . import expressions
+from .expressions import TRUE, CounterDone, Edge, Expression, Not, TimerDone, from_paths, literal
 from .ir import CounterType, TimerType
 from .relationship_graph import RelType
 
@@ -80,6 +82,8 @@ class Condition(_Strict):
     state: SignalState = SignalState.ON
     # True for events ("once Motor 1 stops", "then ..."), False for levels ("while Motor 1 is off").
     transition: bool = False
+    # Set when only the change itself counts ("on the rising edge of ..."); `state` is then the state after it.
+    edge: Optional[Literal["RISING", "FALLING"]] = None
     text: str = ""
 
 
@@ -217,3 +221,21 @@ class ProgramIR(_Strict):
                 if cond and cond.kind == kind:
                     return lookup(cond.source)
         return None
+
+
+def condition_expression(c: Condition) -> Expression:
+    if c.kind == ConditionKind.TIMER_DONE:
+        return TimerDone(id=c.source)
+    if c.kind == ConditionKind.COUNTER_DONE:
+        return CounterDone(id=c.source)
+    if c.edge:
+        return Edge(id=c.source, direction=c.edge)
+    return literal(expressions.Device(id=c.source), c.state == SignalState.ON)
+
+
+def trigger_expression(ir: ProgramIR, trigger: Trigger) -> Expression:
+    """The trigger as an expression. No trigger at all means nothing has to be waited for."""
+    def item(cid: str):
+        e = condition_expression(ir.condition(cid))
+        return (e.arg, False) if isinstance(e, Not) else (e, True)
+    return from_paths([[item(c) for c in alternative] for alternative in trigger]) if trigger else TRUE

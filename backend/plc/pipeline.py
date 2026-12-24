@@ -1,4 +1,4 @@
-"""End-to-end pipeline: text → preprocessor → parser → context → semantic IR → IR validation → rungs → diagram."""
+"""End-to-end pipeline: text → preprocessor → parser → context → semantic IR → validated Boolean equations → rungs → diagram."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from .binding import WHOLE_PROCESS
 from .context_engine import enrich_instructions
 from .ir_builder import build_ir, relationship_graph
 from .ir_validator import validate_ir
-from .logic_engine import assign_addresses, build_rungs
+from .logic_engine import assign_addresses, draw_rungs
 from .ladder_generator import generate_diagram
 from .validator import validate
 
@@ -44,7 +44,7 @@ def process_text(text: str) -> dict:
     ir = build_ir(all_parsed)
     report = validate_ir(ir)
     sequences = report.sequences.plans
-    rungs = build_rungs(ir, set(report.withheld), sequences) if report.structurally_valid else []
+    rungs = draw_rungs(ir, report.equations)
 
     program = LadderProgram(rungs=rungs)
     program.all_inputs, program.all_outputs = _component_lists(ir, rungs)
@@ -72,6 +72,7 @@ def process_text(text: str) -> dict:
         "ir": ir.model_dump(mode="json"),
         "ir_validation": {"status": report.status, "withheld": report.withheld},
         "sequences": [p.model_dump(mode="json") for p in sequences],
+        "logic": [e.model_dump(mode="json") for e in report.equations],
     }
 
 
@@ -222,6 +223,7 @@ def _absorb_into(target: ParsedInstruction, source: ParsedInstruction) -> None:
     if source.counter and not target.counter:
         target.counter = source.counter
     if source.latching_requested:
+        target.latching_assumed = source.latching_assumed and (target.latching_assumed or not target.latching_requested)
         target.latching_requested = True
 
     if source.depends_on_output and not target.depends_on_output:

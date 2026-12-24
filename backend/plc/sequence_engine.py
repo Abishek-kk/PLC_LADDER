@@ -2,7 +2,7 @@
 
 Each group of devices linked by order, time or a shared event becomes one `SequencePlan`:
 which outputs are on in every step, what ends the step, and what Start, Stop and Reset do.
-`logic_engine` turns the plan into rungs. Instructions that do not form a single ordered
+`boolean_engine` turns the plan into equations. Instructions that do not form a single ordered
 chain are left to the per-device logic, or refused when they can never run.
 """
 

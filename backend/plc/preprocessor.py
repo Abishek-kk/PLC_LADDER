@@ -27,6 +27,24 @@ _TECH_NORMALIZATIONS = {
 }
 
 
+# "one of the sensors sensor 1 or sensor 2" → "one of sensor 1 or sensor 2"
+_NOUN_BEFORE_LIST = re.compile(r"\b(?:the )?([a-z]+(?: [a-z]+)?)s ?:? ?(?=\1 \d)")
+# "sensors 1, 2 and 3" → "sensor 1, sensor 2 and sensor 3"
+_NUMBER_LIST = re.compile(
+    r"\b(?P<noun>sensor|(?:limit |float )?switch|button)(?:e?s)?"
+    r" (?P<numbers>\d+(?: ?, ?\d+)*,? (?:and|or) \d+)\b(?![.:]\d)"
+    r"(?! ?-?(?:%|m?s\b|sec|min|hour|times|counts?|pieces?|cycles?|parts?|items?|products?|of\b|more\b|degrees?))")
+# "none of the following is active: A, B" → "none of A, B is active"
+_FOLLOWING_LIST = re.compile(
+    r"\b((?:none|any|all|both|either|neither|(?:at least |at most |exactly |only )?(?:one|two|three|\d+)) of) the following"
+    r"(?: \w+)? (is|are) ((?:not )?\w+) ?: ?([^.;]+)")
+# "until I press stop", "when the operator presses start" → "until press stop", "when press start"
+_WHO_PRESSES = re.compile(
+    r"\b(when(?:ever)?|if|once|until|till|while|after|unless|as (?:long|soon) as)"
+    r" (?:i|you|we|they|he|she|someone|somebody|anyone|(?:the|an?) (?:operator|user|worker|technician|person))"
+    r" (?:(?:has|have) )?(press|push|hit|hold|release|let go of)(?:e?[sd])?\b")
+
+
 def preprocess(text: str) -> list[str]:
     """Return a list of normalized instruction sentences."""
     text = text.lower().strip()
@@ -39,6 +57,12 @@ def preprocess(text: str) -> list[str]:
 
     text = re.sub(r"[""\"']", "", text)
     text = re.sub(r"\s+", " ", text)
+    text = re.sub(r"\bif and only if\b|\biff\b", "if", text)
+    text = re.sub(r" or both\b(?= (?:is|are)\b|[,.;]|$)", "", text)  # "or" already includes both
+    text = _WHO_PRESSES.sub(r"\1 \2", text)
+    text = _NOUN_BEFORE_LIST.sub("", text)
+    text = _NUMBER_LIST.sub(lambda m: re.sub(r"\d+", rf"{m.group('noun')} \g<0>", m.group("numbers")), text)
+    text = _FOLLOWING_LIST.sub(r"\1 \4 \2 \3", text)
 
     sentences = _split_sentences(text)
     sentences = [s.strip().rstrip(".").strip() for s in sentences if s.strip()]
@@ -54,6 +78,6 @@ def _split_sentences(text: str) -> list[str]:
     result = []
     for part in parts:
         part = part.replace("DECIMALDOT", ".")
-        sub = re.split(r",\s*(?:and\s+)?(?=(?:then|also|next|after that|finally|first|second|third)\b)", part)
+        sub = re.split(r",\s*(?:and\s+)?(?=(?:then|also(?! (?:when|if)\b)|next|after that|finally|first|second|third)\b)", part)
         result.extend(sub)
     return result

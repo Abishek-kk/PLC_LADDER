@@ -109,7 +109,7 @@ OUTPUTS: dict[str, list[str]] = {
 
 ACTIONS_START: list[str] = [
     "start", "turn on", "turn it on", "activate", "enable", "energize", "run",
-    "switch on", "power on", "begin", "engage", "restart",
+    "switch on", "power on", "begin", "engage", "restart", "jog", "operate",
 ]
 
 ACTIONS_STOP: list[str] = [
@@ -121,7 +121,7 @@ ACTIONS_STOP: list[str] = [
 
 # Verbs that only mean "energise" / "de-energise" for one kind of device.
 DEVICE_VERBS: dict[str, tuple[list[str], list[str]]] = {
-    "SOLENOID": (["open"], ["close"]),
+    "SOLENOID": (["open"], ["close", "release"]),
     "CYLINDER": (["extend", "advance", "clamp"], ["retract", "release", "unclamp"]),
     "ALARM": (["sound", "ring"], ["silence", "mute"]),
 }
@@ -162,16 +162,19 @@ COUNTER_KEYWORDS: dict[str, list[str]] = {
 }
 
 LATCHING_PATTERNS: list[str] = [
-    r"\bseal[\s-]?in\b",
+    r"\bseal(?:s|ed|ing)?[\s-]?(?:(?:it|them|the\s+\w+|motor\s+\d+)\s+)?in\b",
     r"\bsealed\s+in\b",
     r"\bsealing\b",
     r"\blatch(?:ed|ing)?\b",
     r"\bself[\s-]?(?:maintaining|holding)\b",
     r"\bhold(?:ing)?\s+(?:on|in|circuit)\b",
+    r"\bhold(?:s|ing)?\s+(?:it|them|itself|themselves)\s+in\b",
+    r"\bhold(?:s|ing)?\s+(?:it|them|(?:the\s+)?(?!start|push|button)[a-z]+(?:\s+\d+)?)\s+(?:on|energi[sz]ed|running|open|extended)\b",
     r"\bmaintain(?:ed|ing)?\b.*\b(?:circuit|on|running|active)\b",
     r"\block(?:ed|ing)?\s+in\b",
+    r"\b(?:keep|hold|maintain)\s+(?:it|them)\s+(?:going\s+)?(?:until|till)\b",
     r"\bretentive\b",
-    r"\bkeep\b.{0,30}\b(?:running|on|active|energized)\b",
+    r"\bkeep\b.{0,30}\b(?:running|on|active|energized|open|extended|clamped)\b",
     r"\bcontinue\b.{0,30}\b(?:running|to\s+run|on|active)\b",
     r"\bcontinues?\b.{0,30}\b(?:running|on|active)\b",
     r"\bstay\b.{0,30}\b(?:on|running|active)\b",

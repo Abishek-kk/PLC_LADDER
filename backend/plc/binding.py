@@ -8,12 +8,15 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field, replace
+from itertools import product
 
+from . import condition_grammar as grammar
 from .dictionary import (
     ACTIONS_START, ACTIONS_STOP, DEVICE_VERBS, FAULT_INPUTS, INPUT_LOOKUP, LATCHING_PATTERNS, OUTPUT_LOOKUP,
 )
+from .expressions import Device, FALSE, paths, substitute, to_text
 from .parser import (
-    ParsedInstruction, _normalize_number_words_for_time, find_durations, find_entities, find_timer,
+    ParsedInstruction, _normalize_number_words_for_time, button_words, find_durations, find_entities, find_timer,
 )
 from .program_ir import ActionType, SignalState
 
@@ -26,6 +29,7 @@ class Fact:
     transition: bool = False
     text: str = ""
     completed: bool = False  # "once drilling is completed": the end of the device's own run
+    edge: str | None = None  # "on the rising edge of ...": RISING or FALLING
 
 
 FactTrigger = list[list[Fact]]
@@ -52,6 +56,7 @@ class Command:
     notes: list[str] = field(default_factory=list)
     root: Command | None = None  # "start A, then B": B's command points at A's, which owns the verb
     run_time: bool = False  # "run it for 5 seconds": the stop at the end of the device's own run
+    permissive: str = ""  # "must only run if ...": "run" (needed all the time) or "start" (needed to start)
 
 
 @dataclass(eq=False)
@@ -61,6 +66,7 @@ class Hold:
     targets: list[str] = field(default_factory=list)
     while_trigger: FactTrigger = field(default_factory=list)
     latched: bool = True
+    released: list[str] = field(default_factory=list)  # "after releasing Start": buttons the hold outlasts
 
 
 @dataclass
@@ -69,6 +75,7 @@ class Binding:
     holds: list[Hold] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
     unclaimed: list[str] = field(default_factory=list)  # devices named without a usable command
+    hold_is_condition: bool = False  # "if the sensor remains active": the sensor stays on, not the output
 
 
 @dataclass
@@ -81,16 +88,19 @@ class _Mention:
     clause_start: int = 0
     marker: str = ""
     has_predicate: bool = False
+    base_off: bool = False      # the state word without any 'not' in front of it
+    not_together: bool = False  # "A and B are not both active"
+    edge: str | None = None
 
 
 _ON_WORDS = (
     r"on|active|activated|activates|pressed|pushed|hit|clicked|triggered|triggers|tripped|trips|detected|detects|"
     r"detecting|running|runs|operating|operates|working|works|started|starts|energi[sz]ed|enabled|"
-    r"blocked|held|reached|reaches|made"
+    r"blocked|held|reached|reaches|made|present|true"
 )
 _OFF_WORDS = (
     r"off|inactive|released|releases|deactivated|deactivates|stopped|stops|de-?energi[sz]ed|disabled|"
-    r"clear|cleared|clears|lost|loses|finished|finishes|completed|completes|idle"
+    r"clear|cleared|clears|lost|loses|finished|finishes|completed|completes|idle|absent|missing|false"
 )
 _CONTEXT_WORDS = (  # their meaning depends on the device, see _context_word_is_off
     r"open(?:ed|s)?|close[ds]?|shut|high|full|filled|above|low|empty|drained|below|healthy|normal|ok|okay"
@@ -107,7 +117,7 @@ _AUX = (
 
 def _predicate(on: str, off: str) -> re.Pattern:
     return re.compile(
-        rf"\s+{_AUX}(?P<neg>not\s+|no\s+longer\s+)?(?:(?:being|be|been|yet)\s+)?"
+        rf"\s+{_AUX}(?P<neg>not\s+|no\s+longer\s+)?(?P<jointly>(?:both|all)\s+)?(?:(?:being|be|been|yet)\s+)?"
         rf"(?:(?P<context>{_CONTEXT_WORDS})|(?P<off>{off})|(?P<on>{on}|detect|activate|turn\s+on))\b"
     )
 
@@ -132,8 +142,28 @@ _UNKNOWN_STATE = re.compile(
     r"\s+(?:is|are|was|were|becomes?|gets?|goes|remains?|stays?)\s+(?P<neg>not\s+|no\s+longer\s+)?(?P<word>[a-z]+)\b"
     r"|\s+(?P<verb>(?!is\b|as\b|has\b|this\b|its\b)[a-z]{3,}s)\b")
 
+# "Sensor 1 is active but Sensor 2 is not": the state word of the condition before it still applies.
+_ELLIPSIS = re.compile(r"\s+(?:is|are|does|has)(?P<neg>\s+not)?(?=\s*(?:$|[,.)]|\b(?:and|or|but|when|if|then)\b))")
+
+# "all sensors are active" without saying which sensors there are.
+_SEVERAL = re.compile(r"(?:limit\s+)?(?:sensors|switches)\b(?!\s*\d)")
+
+_PLURAL = re.compile(r"[a-z]+\s+(?:sensors|switches|buttons)\b(?!\s*\d)")
+_LISTED = re.compile(r"\b([a-z]+)\s*(?:,|,?\s+(?:and|or|nor))\s+(?:the\s+)?$")
+
+_UNREAD_STATE = re.compile(r"\s+(?:has|have|had|does|do|did|will|would|cannot|can|may|might)\b")
+
+_EDGE = r"(?P<dir>rising|positive|leading|falling|negative|trailing)(?:[\s-](?:going\s+)?(?:edge|transition))"
+_EDGE_BEFORE = re.compile(
+    rf"\b(?:there\s+is\s+)?(?:(?:the|a|an|each|every)\s+)?{_EDGE}\s+(?:of|on|from|at)\s+(?:the\s+)?(?:signal\s+(?:of|from)\s+)?$")
+_EDGE_AFTER = re.compile(rf"\s+(?:(?:has|gives|sees|shows)\s+)?(?:(?:a|the)\s+)?(?:signal\s+)?{_EDGE}\b")
+_CHANGES = r"\s+(?:signal\s+)?(?:has\s+)?(?:changes?d?|goes|switche[sd]|transitions?(?:ed)?|turns|turned|moves|moved)\s+"
+_LEVEL = r"(?:(?P<{0}on>on|active|high|1|true)|off|inactive|low|0|false)\b"
+_CHANGE = re.compile(rf"{_CHANGES}(?:state\s+)?from\s+{_LEVEL.format('from_')}\s+to\s+{_LEVEL.format('to_')}")
+_VAGUE_CHANGE = re.compile(r"\s+(?:signal\s+)?(?:changes|toggles)\b(?:\s+(?:its\s+)?state)?")
+
 _MARKER = re.compile(
-    r"\b(?:only\s+)?(when(?:ever)?|as\s+soon\s+as|once|provided\s+that|given\s+that|in\s+case|upon|if|"
+    r"\b(?:only\s+)?(when(?:ever)?|as\s+soon\s+as|once(?!\s+to\b)|provided\s+that|given\s+that|in\s+case|upon|if|"
     r"while|during|as\s+long\s+as|until|till|unless|except\s+when|except\s+if|after)\b"
 )
 _UNTIL = {"until", "till"}
@@ -142,16 +172,36 @@ _WHILE = {"while", "during", "as long as"}
 
 _TRIGGER_VERB = r"(?:press|push|hit|click|activate)(?:e?s|ed|ing)?"
 _TRIGGER_WORDS = re.compile(rf"\b(?:{_TRIGGER_VERB}|releas(?:e|es|ed|ing)|wait)\b")
-_LEAD_IN = re.compile(rf"(?:\b{_TRIGGER_VERB}\s+)?(?:\b(?:either|both|the|a|an)\s+)*$")
+_LEAD_IN = re.compile(rf"(?:\b{_TRIGGER_VERB}\s+)?(?:\b(?:the|a|an)\s+|(?<![a-z]){grammar.LEADING})*$")
 _RELEASE = re.compile(r"\breleas(?:e|es|ed|ing)\s+(?:the\s+)?$")
 _AFTER_RELEASE = re.compile(r"\bafter\s+releasing\s+(?:the\s+)?$")
+# "it stays on after Start is released": says that the output is held, not when something happens.
+_STAYS_AFTER = re.compile(r"\b(?:stay|remain|keep|continue|hold|latch|runn?)(?:s|ing|ed)?\b[^.]*"
+                          r"\b(?:(?:even\s+)?(?:after|when|once|if)|although|though)\s+(?:the\s+)?$")
+_OWN_CLAUSE = re.compile(r"\s+(?:then\s+|also\s+)?(?!is\b|has\b|was\b)[a-z]+s\b(?:\s+(?:on|off))?\s+(?:when|if|once|after|as\s+soon\s+as)\b")
+# "it stays on once started"
+_ONCE_ON = re.compile(r"\s+(?:(?:i|you|we|the\s+operator)\s+)?(?:lets?|letting)\s+go\b|\s+(?:it\s+(?:is|has(?:\s+been)?)\s+)?(?:started|running|on|activated|energi[sz]ed)\b\s*(?:$|[,.])")
+_LET_GO = re.compile(r"\s+(?:(?:is|has\s+been|gets)\s+)(?:released|let\s+go|no\s+longer\s+(?:pressed|held))\b")
+# "a product is detected by | Sensor 1", "there is no object at | Sensor 1"
+_DETECTED_BY = re.compile(
+    r"\b(?:there\s+is\s+)?(?P<amount>no|a|an|any)\s+(?!(?:and|or|rising|falling|positive|negative)\b)[a-z-]+\s+"
+    r"(?:is\s+)?(?:(?:present|detected|seen|sensed)\s+)?(?:at|by|in\s+front\s+of)\s+(?:the\s+)?$")
+# "detects | a box", "detects | no product"
+_DETECTED = re.compile(r"\s+(?:(?P<none>no|nothing)|a|an|any|the)\b(?:\s+(?!(?:and|or|but|when|if|then)\b)[a-z-]+"
+                       r"(?:\s+[a-z-]+(?=\s*(?:[,.)]|$|\b(?:and|or|but)\b)))?)?")
+_UNKNOWN_QUANTITY = re.compile(r"\b(?:number|most|some|several|majority|half|many|few)\s+of\b")
+_ONLY_THIS = re.compile(r"\bonly\s+(?:the\s+)?$")  # "when only Sensor 1 is active": which others must be off?
+_NEGATION = re.compile(r"\b(?:not|no|none|neither|nor|never|nothing|without|except|unless)\b")
 _GERUND_FACT = re.compile(
     r"\b(starting|activating|running|turning\s+on|stopping|deactivating|turning\s+off)\s+(?:the\s+)?$")
-_LINK = re.compile(r"\s*,?\s*(?:and|or|nor)?\s*(?:(?:either|both|the|a)\s+)*")
 _NEGATED = re.compile(
     r"(?:\bnot|\bcannot|\bnever|n't)\s+(?:be\s+)?(?:\w+ly\s+)?"
     r"(?:(?:allow|let|permit)(?:ted|ed)?\s+(?:(?!and\b|but\b|then\b)[\w-]+\s+){0,5}?)?$")
 _MODAL = re.compile(r"\s+(?:should|must|will|shall|can|has\s+to|have\s+to|needs?\s+to)\s+(?:to\s+)?(?:then\s+|also\s+|\w+ly\s+)?")
+# "Motor 1 must only run if S", "Motor 1 can start only when S": a requirement, not a command to start.
+_ONLY_IF = re.compile(
+    r"\bonly\s+(?:be\s+)?(?:allowed\s+to\s+)?(?:\w+\s+on|start(?:ed)?|run|operate|work)\b(?=.*?\b(?:if|when|while)\b)"
+    r"|\b(?:start(?:ed)?|run|runs|operate|operates|work|works|turn(?:ed)?\s+on)\s+only\s+(?:if|when|while)\b")
 _THEN = re.compile(r"\b(?:then|next|after\s+that|afterwards|before)\b")
 _ACTIVITY_END = re.compile(
     r"\b(?:once|when|after|as\s+soon\s+as)\s+(?:the\s+)?(?P<activity>[a-z]+ing)\s+"
@@ -162,10 +212,11 @@ _NUMBER = re.compile(r"\b\d+(?:\.\d+)?\b")
 
 _HOLD_BEFORE = re.compile(
     r"\b(?:keep|keeps|keeping|maintain|maintaining|hold|holding)\b(?P<subject>.{0,40}?)"
-    r"\b(?:running|on|active|energi[sz]ed|operating)\b")
+    r"\b(?:running|on|active|energi[sz]ed|operating|open|extended|clamped)\b")
 _HOLD_AFTER = re.compile(
     r"\b(?:continues?|stays?|remains?)\b.{0,20}?\b(?:to\s+run|running|on|active|energi[sz]ed|operating)\b")
 _HOLD_WORDS = re.compile("|".join(LATCHING_PATTERNS[:9] + [r"\bretentive\b"]))
+_LATCH_NOUN = re.compile(r"\b(?:a|an|the|with|using|by|in|self)[\s-]+$")
 _PASSIVE_GAP = re.compile(r"\s+(?:(?:both|also|then|\w+ly)\s+)?")
 
 
@@ -190,6 +241,8 @@ _VERBS = re.compile(
     rf"\b(?:(?P<block>(?:prevent|inhibit|block)(?:s|ing)?\b(?:.{{1,40}}?\bfrom\s+(?:starting|running|turning\s+on))?)"
     rf"|(?P<reset>reset(?:s|ting)?)"
     rf"|(?P<cancel>(?:cancel|abort)(?:s|l?ing)?)"
+    rf"|(?P<latch>latch(?:es)?(?!\s+(?:circuit|logic|relay|contact|rung|function)\b))"
+    rf"|(?P<unlatch>unlatch(?:es|ing)?)"
     rf"|(?P<phrasal_on>(?:turn|switch|power)(?:s|es|ing)?{_OBJECT}on)"
     rf"|(?P<phrasal_off>(?:turn|switch|power|shut)(?:s|es|ing)?{_OBJECT}(?:off|down))"
     rf"|(?P<stop>{_verb_pattern(ACTIONS_STOP)})"
@@ -197,8 +250,8 @@ _VERBS = re.compile(
 )
 _VERB_ACTIONS = {
     "block": ActionType.INHIBIT, "reset": ActionType.RESET, "cancel": ActionType.TURN_OFF,
-    "phrasal_on": ActionType.TURN_ON, "start": ActionType.TURN_ON,
-    "phrasal_off": ActionType.TURN_OFF, "stop": ActionType.TURN_OFF,
+    "phrasal_on": ActionType.TURN_ON, "start": ActionType.TURN_ON, "latch": ActionType.TURN_ON,
+    "phrasal_off": ActionType.TURN_OFF, "stop": ActionType.TURN_OFF, "unlatch": ActionType.TURN_OFF,
 }
 
 
@@ -228,6 +281,12 @@ _UNKNOWN_PURPOSE = re.compile(rf"\bto\s+[a-z]+{_UNKNOWN_OBJECT.pattern}")
 _UNKNOWN_VERB = re.compile(
     r"(?:\band|\bthen|,)\s+(?!(?:and|then|also|both|all|only|with|of|in|on|off|for|to|by|or|from|not|finally|next|"
     r"after|before|when|while|if|once|until|\w+ly)\b)(?P<verb>[a-z]+)\s+(?:the|a|an|it)\b")
+# "... and the door is closed": a condition about something that is not a known device.
+_UNKNOWN_CLAUSE = re.compile(
+    rf"(?:{_MARKER.pattern}|\b(?:and|or|but|nor))\s+(?:(?:if|when|also|only|both|either)\s+)*"
+    r"(?P<clause>there\s+(?:is|are)\s+(?:not\s+)?(?:(?:no|a|an|any|enough)\s+)?[a-z]+|(?:(?:the|a|an)\s+)?(?!(?:it|they|this|that|these|those|which|there|everything|all|both|then|not|"
+    r"nothing|process|sequence|cycle|system|machine|program)\b)[a-z][\w-]*(?:\s+(?!(?:is|are|and|or|when|if|then)\b)[\w-]+){0,2}"
+    r"\s+(?:is|are|was|has\s+been|becomes|gets)\s+(?:not\s+|no\s+longer\s+)?[a-z]+)\b")
 # The same in front of the first verb: "paint the cylinder and start the pump".
 _UNKNOWN_VERB_BEFORE = re.compile(
     r"(?:^|,|\band\b|\bthen\b)\s*(?!(?:and|then|also|both|all|only|with|of|in|on|off|for|to|by|or|from|not|finally|next|"
@@ -287,8 +346,8 @@ class _Binder:
         self.problems: list[str] = []
         self.trailing_delays: set[int] = set()  # ids of delays stated after their command
         self.held_fact: Fact | None = None
-        self.mixed_logic = False
         self.assumed_states: dict[str, str] = {}
+        self.reading_notes: list[str] = []
         self.unclaimed: list[str] = []
 
     def run(self) -> Binding:
@@ -309,8 +368,11 @@ class _Binder:
         self._attach_counter(commands)
         self._check_unread(commands)
         self._note_assumed_states(commands)
+        words = [m for p in LATCHING_PATTERNS for m in re.finditer(p, self.text)]
+        about_condition = bool(words) and all(
+            any(f.start < w.end() and w.start() < f.end for f in self.facts) for w in words)
         return Binding(commands, [h for h in self.holds if h.latched and h.targets],
-                       self.problems, self.unclaimed)
+                       self.problems, self.unclaimed, about_condition)
 
     # -- mentions ------------------------------------------------------
 
@@ -322,16 +384,19 @@ class _Binder:
             o for o in find_entities(self.text, OUTPUT_LOOKUP)
             if not any(i.span[0] <= o.span[0] and o.span[1] <= i.span[1] for i in raw_inputs)
         ]
+        self.raw = [e.span for e in raw_inputs + raw_outputs]
         mentions = [_Mention(*e.span, self._enriched(e, raw_inputs), True) for e in raw_inputs]
         mentions += [_Mention(*e.span, self._enriched(e, raw_outputs), False) for e in raw_outputs]
         mentions += self._inferred_mentions()
         mentions.sort(key=lambda m: m.start)
-        mentions = [m for m in mentions if not _AFTER_RELEASE.search(self.text[:m.start])]
+        self.let_go = [m for m in mentions if _AFTER_RELEASE.search(self.text[:m.start])
+                       or m.is_input and _LET_GO.match(self.text, m.end) and _STAYS_AFTER.search(self.text[:m.start])]
+        mentions = [m for m in mentions if m not in self.let_go]
 
         self._classify_facts(mentions, inputs - outputs)
         self._add_activity_ends(mentions)
         self._add_pronouns(mentions)
-        placed = {d for m in mentions for d in m.devices}
+        placed = {d for m in mentions + self.let_go for d in m.devices}
         for name in [e.canonical for e in self.inst.inputs if e.canonical not in placed]:
             mentions.insert(0, _Mention(0, 0, [name], True, Fact(name, text=name.lower())))
         self.unplaced = [e.canonical for e in self.inst.outputs
@@ -364,17 +429,20 @@ class _Binder:
         for e in self.inst.inputs:
             if "(inferred" not in e.original:
                 continue
-            word = {"START_BUTTON": "start", "STOP_BUTTON": "stop"}.get(e.canonical)
-            pattern = r"\bdetect\w*" if not word else (
-                rf"\b{word}\s+(?:is\s+)?{_TRIGGER_VERB}\b|\b{_TRIGGER_VERB}\s+(?:the\s+)?{word}\b")
-            found += [_Mention(m.start(), m.end(), [e.canonical], True)
-                      for m in re.finditer(pattern, self.text)]
+            word = {"START_BUTTON": "start", "STOP_BUTTON": "stop", "RESET_BUTTON": "reset"}.get(e.canonical)
+            spans = button_words(self.text, word) if word else [
+                m.span() for m in re.finditer(r"\bdetect\w*", self.text)]
+            found += [_Mention(start, end, [e.canonical], True) for start, end in spans]
         return found
 
     def _classify_facts(self, mentions: list[_Mention], input_only: set[str]) -> None:
         """Decide which mentions describe a condition rather than the object of a command."""
         previous: _Mention | None = None
         for m in mentions:
+            self._find_edge(m)
+            detected = None if m.edge or not m.is_input else _DETECTED_BY.search(self.text[:m.start])
+            if detected:
+                m.start = detected.start()
             before = self.text[:m.start]
             lead = _LEAD_IN.search(before)
             m.clause_start = lead.start()
@@ -382,14 +450,16 @@ class _Binder:
             for candidate in _MARKER.finditer(before):
                 marker = candidate
             pattern = _PREDICATE if m.is_input else _OUTPUT_PREDICATE
-            predicate = pattern.match(self.text, m.end)
+            predicate = None if m.edge or detected else pattern.match(self.text, m.end)
             gerund = _GERUND_FACT.search(before)
             governed = bool(marker) and not self.text[marker.end():(gerund or lead).start()].strip()
             linked = bool(previous and previous.fact
-                          and _LINK.fullmatch(self.text[previous.end:m.start]))
+                          and grammar.LINK.fullmatch(self.text[previous.end:m.start]))
             if linked and not m.is_input and previous.has_predicate \
-                    and not re.search(r"\b(?:and|or|nor)\b", self.text[previous.end:m.start]):
+                    and not re.search(r"\b(?:and|or|nor|but|unless)\b", self.text[previous.end:m.start]):
                 linked = False  # "when Sensor 1 activates, the pump starts": a new clause
+            if linked and not m.is_input and predicate and _OWN_CLAUSE.match(self.text, m.end):
+                linked = False  # "..., and Motor 2 starts when Motor 1 stops": a command with its own condition
             if governed:
                 m.clause_start = marker.start()
                 m.marker = re.sub(r"\s+", " ", marker.group(1))
@@ -397,21 +467,27 @@ class _Binder:
                 m.marker = previous.marker
                 m.clause_start = previous.clause_start
 
-            is_fact = m.is_input or m.devices[0] in input_only or (
-                governed and (predicate or gerund or m.marker == "after")) or (linked and predicate)
+            ellipsis = _ELLIPSIS.match(self.text, m.end) if linked and previous.has_predicate and not predicate else None
+            is_fact = m.is_input or m.edge or m.devices[0] in input_only or (
+                governed and (predicate or gerund or m.marker == "after")) or (linked and (predicate or ellipsis))
             if m.is_input and predicate and self._commands_something(mentions, predicate):
                 predicate = None
             if not is_fact and (governed or linked):
                 is_fact = self._shares_later_predicate(mentions, m)
             if is_fact:
-                self._set_fact(m, predicate, gerund if governed else None)
+                self._set_fact(m, predicate, gerund if governed else None, previous if linked else None, ellipsis)
+                if detected:
+                    m.has_predicate = True
+                    if detected.group("amount") == "no":
+                        m.fact = replace(m.fact, state=SignalState.OFF)
                 previous = m
 
         for i in range(len(mentions) - 2, -1, -1):
             a, b = mentions[i], mentions[i + 1]
             if a.fact and b.fact and not a.has_predicate \
-                    and _LINK.fullmatch(self.text[a.end:b.start]):
+                    and grammar.LINK.fullmatch(self.text[a.end:b.start]):
                 a.fact = replace(a.fact, state=b.fact.state, transition=b.fact.transition)
+                a.base_off = b.base_off
 
         for m in [m for m in mentions if m.fact and len(m.devices) > 1]:
             others = [replace(m, devices=[d], fact=replace(m.fact, device=d)) for d in m.devices[1:]]
@@ -434,27 +510,77 @@ class _Binder:
     def _shares_later_predicate(self, mentions: list[_Mention], m: _Mention) -> bool:
         end = m.end
         for other in mentions[mentions.index(m) + 1:]:
-            if not _LINK.fullmatch(self.text[end:other.start]):
+            if not grammar.LINK.fullmatch(self.text[end:other.start]):
                 return False
             if _OUTPUT_PREDICATE.match(self.text, other.end):
                 return True
             end = other.end
         return False
 
-    def _set_fact(self, m: _Mention, predicate, gerund) -> None:
+    @staticmethod
+    def _within(span: tuple[int, int], other: tuple[int, int]) -> bool:
+        return span[0] < other[1] and other[0] < span[1]
+
+    def _find_edge(self, m: _Mention) -> None:
+        """'on the rising edge of Sensor 1', 'Sensor 1 changes from off to on'."""
+        found = _EDGE_BEFORE.search(self.text[:m.start])
+        after = None if found else _EDGE_AFTER.match(self.text, m.end) or _CHANGE.match(self.text, m.end)
+        if found:
+            m.start = found.start()
+        elif after:
+            m.end = after.end()
+        elif vague := _VAGUE_CHANGE.match(self.text, m.end):
+            m.end = vague.end()
+            m.has_predicate = True
+            self.problems.append(f"'{self.text[m.start:m.end]}' does not say whether it switches on or off.")
+            return
+        else:
+            return
+        words = (found or after).groupdict()
+        if "dir" in words:
+            rising = words["dir"] in ("rising", "positive", "leading")
+        else:
+            rising = bool(words["to_on"])
+            if rising == bool(words["from_on"]):
+                self.problems.append(f"'{self.text[m.start:m.end]}' names no change.")
+        m.edge = "RISING" if rising else "FALLING"
+        m.has_predicate = True
+
+    def _set_fact(self, m: _Mention, predicate, gerund, previous: _Mention | None = None, ellipsis=None) -> None:
         off = bool(_RELEASE.search(self.text[:m.start]))
         completed = False
         event = not m.is_input and m.marker == "after"
         text = self.text[m.start:m.end]
-        if predicate:
+        if not (m.has_predicate or predicate or gerund or ellipsis) and previous and previous.edge:
+            m.edge = previous.edge  # "on the rising edge of Sensor 1 or Sensor 2"
+        if m.edge:
+            # An output's change is already an event in the IR; for an input the edge itself has to be kept.
+            off, event = m.edge == "FALLING", not m.is_input
+        elif predicate:
             word = predicate.group("context") or predicate.group("off") or predicate.group("on")
             off = _context_word_is_off(word, m.devices[0], m.is_input) if predicate.group("context") \
                 else bool(predicate.group("off"))
-            off = off != bool(predicate.group("neg"))
+            if re.search(r"\b(?:goes|gone|go|going)\s+off\b", predicate.group()) \
+                    and re.sub(r"_\d+$", "", m.devices[0]) in FAULT_INPUTS:
+                self.problems.append(f"'{self.text[m.start:predicate.end()]}' can mean that it reports a fault or that it is "
+                                     "off. Say 'is active' or 'is not active'.")
+            m.base_off = off
+            m.not_together = bool(predicate.group("neg") and predicate.group("jointly"))
+            off = off != (bool(predicate.group("neg")) and not m.not_together)
             event = not m.is_input and (word in _EVENT_WORDS or bool(_BECOMES.search(predicate.group())))
             completed = not m.is_input and word in _COMPLETED_WORDS and not predicate.group("neg")
             m.has_predicate = True
             m.end = predicate.end()
+            detected = _DETECTED.match(self.text, m.end) if word.startswith("detect") else None
+            if detected and not any(self._within(o, detected.span()) for o in self.raw):
+                m.end = detected.end()
+                off = off != bool(detected.group("none"))
+            text = self.text[m.start:m.end]
+        elif ellipsis:
+            m.base_off = previous.base_off
+            off = m.base_off != bool(ellipsis.group("neg"))
+            m.has_predicate = True
+            m.end = ellipsis.end()
             text = self.text[m.start:m.end]
         elif gerund:
             off = gerund.group(1).startswith(("stop", "deactiv")) or gerund.group(1).endswith("off")
@@ -462,9 +588,8 @@ class _Binder:
             m.start = gerund.start()
         elif m.marker and not off:
             off = self._read_unknown_state(m)
-        if m.marker in _UNLESS:
-            off = not off
-        m.fact = Fact(m.devices[0], SignalState.OFF if off else SignalState.ON, event, text, completed)
+        m.fact = Fact(m.devices[0], SignalState.OFF if off else SignalState.ON, event, text, completed,
+                      m.edge if m.is_input else None)
 
     def _add_activity_ends(self, mentions: list[_Mention]) -> None:
         for m in _ACTIVITY_END.finditer(self.text):
@@ -477,6 +602,12 @@ class _Binder:
     def _read_unknown_state(self, m: _Mention) -> bool:
         """A state word outside the vocabulary: read as ON (OFF if negated), and say so."""
         unknown = _UNKNOWN_STATE.match(self.text, m.end)
+        if grammar.COMPARISON.match(self.text, m.end) or grammar.compares(self.text, m.end):
+            return False
+        if not unknown and _UNREAD_STATE.match(self.text, m.end):
+            clause = re.match(r"[^,.]*", self.text[m.start:]).group()
+            self.problems.append(f"The state in '{clause}' was not understood. Say 'is active' or 'is not active'.")
+            return False
         if not unknown or _VERBS.match(self.text, unknown.start(unknown.lastgroup)):
             return False
         off = bool(unknown.group("neg"))
@@ -532,11 +663,16 @@ class _Binder:
             found.append(Hold(m.start(), m.end(), subject[-1].devices if subject else [], latched=latched))
         if latched and not found and _HOLD_WORDS.search(self.text):
             m = _HOLD_WORDS.search(self.text)
-            found.append(Hold(m.start(), m.end()))
+            # "latch Motor 1 on" also starts it, so the word stays available as a verb.
+            found.append(Hold(m.start(), m.start() if self._is_latch_verb(m) else m.end()))
         return sorted(found, key=lambda h: h.start)
 
+    def _is_latch_verb(self, m: re.Match) -> bool:
+        return m.group() in ("latch", "latches") and not _LATCH_NOUN.search(self.text[:m.start()])
+
     def _find_verbs(self) -> list[Command]:
-        found = [(m.start(), m.end(), _VERB_ACTIONS[m.lastgroup]) for m in _VERBS.finditer(self.text)]
+        found = [(m.start(), m.end(), _VERB_ACTIONS[m.lastgroup]) for m in _VERBS.finditer(self.text)
+                 if m.lastgroup != "latch" or self._is_latch_verb(m)]
         for o in self.objects:
             found += [v for v in _device_verbs(self.text, o) if v not in found]
         commands = []
@@ -550,9 +686,17 @@ class _Binder:
                     continue
                 action = ActionType.INHIBIT
             driven_by_input = any(self._drives(f, start) for f in self.facts)
-            if phrase.split()[0].endswith("s") and not driven_by_input and not self._subject_of(start):
+            # "Motor 1 starts when S1 is on and stops when S2 is on": the second verb has the same subject.
+            continues = bool(commands) and re.search(r"\b(?:and|then|but)\s+(?:(?:then|also|it)\s+)*$", self.text[:start])
+            if phrase.split()[0].endswith("s") and not (driven_by_input or continues or self._subject_of(start)):
+                if re.match(r"\s+(?:when|if|once|after|until)\b", self.text[end:]):
+                    self.problems.append(f"It is not clear what '{phrase}' refers to.")
                 continue
             commands.append(Command(action, phrase, start, end))
+        for m in _ONLY_IF.finditer(self.text):
+            for c in commands:
+                if c.action == ActionType.TURN_ON and c.start < m.end() and m.start() < c.end:
+                    c.permissive = "run" if re.search(r"\b(?:run|operate|work)", m.group()) else "start"
         return commands
 
     def _subject_of(self, verb_start: int) -> _Mention | None:
@@ -596,7 +740,15 @@ class _Binder:
                 self.problems.append(f"'{leading.group('verb')}' is not a known command for {', '.join(o.devices)}.")
                 self.unclaimed += o.devices
                 continue
-            if isinstance(owner, Command) and owner.targets and last.get(id(owner)) is not None \
+            between = self.text[last[id(owner)].end:o.start] if last.get(id(owner)) else ""
+            if isinstance(owner, Command) and owner.targets and re.search(r"\band\s+(?:the\s+)?$", between) \
+                    and re.match(r"\s+(?:when|if|once|while)\b", self.text[o.end:]) \
+                    and any(last[id(owner)].end <= f.start < o.start for f in self.facts):
+                # "start A when S1 is active and B when S2 is active": the verb is only said once.
+                owner = Command(owner.action, owner.phrase, o.start, o.start)
+                self.verbs.append(owner)
+                self.verbs.sort(key=lambda v: v.start)
+            elif isinstance(owner, Command) and owner.targets and last.get(id(owner)) is not None \
                     and _THEN.search(self.text[last[id(owner)].end:o.start]):
                 # "start A and then B": B is a later step of the same verb.
                 root = owner.root or owner
@@ -648,7 +800,7 @@ class _Binder:
                 second.root = first.root or first  # "start A before starting B when S": S starts A
         for h in self.holds:
             if not h.targets:
-                earlier = [v for v in kept if v.start < h.start and v.targets]
+                earlier = [v for v in kept if v.start <= h.start and v.targets]
                 h.targets = list(earlier[-1].targets) if earlier else [e.canonical for e in self.inst.outputs]
 
     # -- conditions ----------------------------------------------------
@@ -656,7 +808,7 @@ class _Binder:
     def _assign_facts(self) -> dict:
         """Return {owner: {"when"|"until"|"while": trigger}}; owner None holds leading conditions."""
         owned: dict = {}
-        previous: tuple | None = None
+        phrases: list[tuple] = []  # (owner, kind, conditions that follow one another)
         for f in self.facts:
             actors = sorted(self.verbs + [h for h in self.holds if h.targets], key=lambda a: a.start)
             before = [a for a in actors if a.start < f.start]
@@ -686,20 +838,56 @@ class _Binder:
             if isinstance(owner, Command) and owner.root and kind != "until":
                 # "start A and then B when S": S starts the whole chain.
                 owner = owner.root
-            trigger = owned.setdefault(owner, {}).setdefault(kind, [])
-            fact = f.fact
-            if previous and previous[:2] == (owner, kind) and trigger:
-                gap = self.text[previous[2].end:f.start]
-                if re.search(r"\bor\b", gap):
-                    trigger.append([fact])
-                elif not any(x.device == fact.device and x.state == fact.state for x in trigger[-1]):
-                    trigger[-1].append(fact)
-                if len(trigger) > 1 and any(len(alt) > 1 for alt in trigger):
-                    self.mixed_logic = True
+            last = phrases[-1] if phrases else None
+            if last and last[:2] == (owner, kind) and last[2][-1].end and "." not in self.text[last[2][-1].end:f.start]:
+                last[2].append(f)
             else:
-                trigger.append([fact]) if not trigger else trigger[-1].append(fact)
-            previous = (owner, kind, f)
+                phrases.append((owner, kind, [f]))
+        for owner, kind, facts in phrases:
+            triggers = owned.setdefault(owner, {})
+            triggers[kind] = _conjoin(triggers.get(kind, []), self._read_condition(facts))
         return owned
+
+    def _read_condition(self, facts: list[_Mention]) -> FactTrigger:
+        """The AND/OR structure of one condition phrase, as an OR of ANDs."""
+        start = min(facts[0].clause_start, facts[0].start)
+        following = [x.start for x in [*self.facts, *self.objects, *self.verbs] if x.start >= facts[-1].end]
+        end = min([*following, len(self.text)])
+        items = [grammar.Item(str(i), f.start, f.end, f.has_predicate, f.not_together) for i, f in enumerate(facts)]
+        reading = grammar.read(self.text, start, items, end)
+        phrase = self.text[facts[0].start:facts[-1].end]
+        # A negation that no rule has read would silently turn the condition into its opposite.
+        before = max([x.end for x in [*self.facts, *self.objects, *self.verbs, *self.holds] if x.end <= start], default=0)
+        unread = _NEGATION.search(self.text, before, start) or _ONLY_THIS.search(self.text[before:facts[0].start])
+        for a, b in zip([None, *facts], facts):
+            rest = grammar.leftover(self.text[a.end if a else before:b.start])
+            unread = unread or _UNKNOWN_QUANTITY.search(rest) or a and (
+                _NEGATION.search(rest) or _ONLY_THIS.search(self.text[a.end:b.start]))
+        if unread and facts[0].end:
+            self.problems.append(f"It is not clear what '{unread.group().strip()}' means in "
+                                 f"'{self.text[before:facts[-1].end].strip(' ,')}'.")
+        if reading.others:
+            names = {str(i): Device(id=f"{f.fact.device} {f.fact.edge or f.fact.state.value}")
+                     for i, f in enumerate(facts)}
+            meanings = " or as ".join(f"'{to_text(substitute(e, names))}'" for e in [reading.expression, *reading.others])
+            self.problems.append(f"'{phrase}' can be read as {meanings}. Say 'either ... or ...', or use brackets.")
+        self.reading_notes += reading.notes
+        if "OR" in grammar.tokens(self.text[facts[-1].end:end]):
+            self.problems.append(f"After '{phrase}', an alternative follows that could not be read.")
+        alternatives = paths(reading.expression)
+        if reading.expression == FALSE or not alternatives:
+            self.problems.append(f"The condition '{phrase}' can never be true.")
+        trigger = []
+        for path in alternatives:
+            conditions = [self._negated(facts[int(s.id)].fact) if not on else facts[int(s.id)].fact for s, on in path]
+            trigger.append(list({(f.device, f.state, f.edge): f for f in reversed(conditions)}.values())[::-1])
+        return trigger
+
+    def _negated(self, fact: Fact) -> Fact:
+        if fact.edge or fact.completed:
+            self.problems.append(f"'{fact.text}' is an event, so it cannot be used as something that must not be so.")
+        return replace(fact, transition=False,
+                       state=SignalState.ON if fact.state == SignalState.OFF else SignalState.OFF)
 
     def _drives(self, f: _Mention, verb_start: int) -> bool:
         """'the stop button stops ...': the input is the subject of the verb."""
@@ -723,8 +911,15 @@ class _Binder:
             intro = self.text[:start].rstrip()
             waits = re.search(r"\b(?:wait|waits|waiting|delay)(?:\s+(?:for|of|by))?(?:\s+an?)?$", intro)
             # "after motor 1 has been running for 10 seconds": a delay counted from the device's start.
-            from_fact = any(not f.is_input and f.marker not in _WHILE | _UNTIL and re.fullmatch(
-                r"\s*for(?:\s+at\s+least)?\s*", self.text[f.end:start]) for f in self.facts)
+            measured = next((f for f in self.facts if f.marker not in _WHILE | _UNTIL and re.fullmatch(
+                r"\s*for(?:\s+(?:at\s+least|longer\s+than|more\s+than|over))?\s*", self.text[f.end:start])), None)
+            from_fact = bool(measured) and (not measured.is_input or bool(
+                re.search(r"\b(?:been|stays?|remains?|held)\b", self.text[measured.start:measured.end])
+                or self.text[measured.end:start].strip() != "for"))
+            if measured and not from_fact:
+                self.problems.append(f"'for {words}' can mean how long '{self.text[measured.start:measured.end]}' must "
+                                     "last, or how long the output runs. Say 'has been active for' or 'run it for'.")
+                continue
             waits = waits or from_fact
             runs_for = re.search(r"\bfor(?:\s+(?:another|about))?$", intro) and not waits
             if runs_for and self._run_time(start, seconds, words):
@@ -776,12 +971,12 @@ class _Binder:
 
     def _resolve_triggers(self, owned: dict, delays: dict) -> list[Command]:
         leading = owned.get(None, {})
-        lead = leading.get("when", []) or leading.get("while", [])
+        lead = _conjoin(leading.get("while", []), leading.get("when", []))
         previous: Command | None = None
         result: list[Command] = []
         for i, v in enumerate(self.verbs):
             own = owned.get(v, {})
-            conditions = own.get("when", []) or own.get("while", [])
+            conditions = _conjoin(own.get("while", []), own.get("when", []))
             v.delay = delays.get(v)
             if previous is None:
                 v.trigger = _conjoin(lead, conditions) if conditions else [list(a) for a in lead]
@@ -789,6 +984,8 @@ class _Binder:
                     v.trigger = self._shared_trailing_trigger(i, owned)
             elif conditions:
                 v.trigger = conditions
+            elif re.search(r"\b(?:otherwise|else)\b", self.text[previous.end:v.start]):
+                v.trigger = self._otherwise(previous)
             else:
                 gap = self.text[previous.end:v.start]
                 if v.delay or _THEN.search(gap):
@@ -820,7 +1017,15 @@ class _Binder:
             result.append(Command(ActionType.TURN_OFF, f"for {delay.text}", 0, 0, targets, delay=delay, run_time=True))
         for h in self.holds:
             h.while_trigger = owned.get(h, {}).get("while", [])
+            h.released = [d for m in self.let_go for d in m.devices]
         return result
+
+    def _otherwise(self, previous: Command) -> FactTrigger:
+        """'If S, run A, otherwise run B': B runs whenever the condition of A does not hold."""
+        if previous.delay or not previous.trigger:
+            self.problems.append("It is not clear which condition 'otherwise' refers to.")
+            return []
+        return [list(dict.fromkeys(map(self._negated, choice))) for choice in product(*previous.trigger)]
 
     def _shared_trailing_trigger(self, i: int, owned: dict) -> FactTrigger:
         """'Stop A and start B when S': S governs both, unless that contradicts itself."""
@@ -863,6 +1068,8 @@ class _Binder:
         words = self._words_outside_mentions()
         action = {"": ActionType.TURN_ON, "on": ActionType.TURN_ON, "off": ActionType.TURN_OFF}.get(
             next((w for w in words if w in ("on", "off")), " ".join(words)))
+        if any(_RELEASE.search(self.text[:o.start]) for o in self.objects):
+            action = None  # "release it": not a known command for this device, and surely not a start
         if orphans and not self.verbs and action:
             trigger = leading.get("when", []) or leading.get("while", [])
             commands.append(Command(action, "(no verb)", 0, 0, orphans, trigger=trigger, delay=delays.get(None),
@@ -912,7 +1119,7 @@ class _Binder:
 
     def _check_unread(self, commands: list[Command]) -> None:
         """Report numbers and condition clauses that no part of the result accounts for."""
-        read = [(m.start, m.end) for m in self.facts + self.objects] + [(s, e) for s, e, _ in self.durations]
+        read = [(m.start, m.end) for m in self.facts + self.objects + self.let_go] + [(s, e) for s, e, _ in self.durations]
         count = self.inst.counter.preset if self.inst.counter else None
         for m in _NUMBER.finditer(self.text):
             inside = any(s <= m.start() < e for s, e in read)
@@ -923,10 +1130,36 @@ class _Binder:
             if not self._leads_to_device(m.start(), m.end()):
                 self.problems.append(f"'{m.group()[3:].strip()}' does not name a known device.")
 
+        for m in self.facts + self.objects:
+            words = re.search(r"\b(?:(no|any|every|each)|(only))\s+(?:the\s+)?$", self.text[:m.start])
+            unnumbered = not re.search(r"\d", self.text[m.start:m.end]) and re.search(r"_\d+$", m.devices[0])
+            if words and (words.group(1) and unnumbered or words.group(2) and not m.fact):
+                self.problems.append(f"'{words.group().strip()} {self.text[m.start:m.end]}' does not name the devices. "
+                                     "Name each of them.")
+            elif m.is_input and len(m.devices) == 1 and _SEVERAL.match(self.text, m.start) \
+                    and not re.search(r"(?:\b(?:and|or|nor|both)|,)\s+(?:the\s+)?$", self.text[:m.start]):
+                self.problems.append(f"It is not clear which devices '{_SEVERAL.match(self.text, m.start).group()}' "
+                                     "refers to. Name each of them.")
+            # "the pressure and temperature sensors": the first word names a device of its own.
+            listed = _LISTED.search(self.text[:m.start]) if m.is_input and len(m.devices) == 1 \
+                and _PLURAL.match(self.text, m.start) else None
+            if listed and not any(s <= listed.start(1) < e for s, e in read):
+                self.problems.append(f"'{listed.group(1)}' was not matched to a device. Give each device its full name, "
+                                     f"such as '{listed.group(1)} sensor'.")
+
+        if re.match(r"\s*(?:otherwise|else)\b", self.text):
+            self.problems.append("It is not clear which condition 'otherwise' refers to. Repeat the condition.")
+
         for m in _BUTTON_PRESS.finditer(self.text):
-            if not any(f.clause_start < m.end() and m.start() < f.end for f in self.facts) \
+            if not any(f.clause_start < m.end() and m.start() <= f.end + 1 for f in self.facts) \
                     and not any(o.start <= m.start() < o.end for o in self.objects):
                 self.problems.append(f"'{m.group()}' does not name a known button.")
+
+        spans = read + [(a.start, a.end) for a in self.verbs + self.holds]
+        for m in _UNKNOWN_CLAUSE.finditer(self.text):
+            clause = m.group("clause")
+            if not any(s < m.end() and m.start("clause") < e for s, e in spans) and not _ACTIVITY_END.search(m.group()):
+                self.problems.append(f"The condition '{clause}' does not refer to a known device.")
 
         for m in re.finditer(r"\bbefore\b", self.text):
             timed = any(end <= m.start() and re.fullmatch(r"\s*(?:delay\s*)?", self.text[end:m.start()])
@@ -946,6 +1179,8 @@ class _Binder:
             known = any(m.end() <= f.start < stop or f.clause_start == m.start() for f in self.facts)
             known = known or any(m.end() <= s < stop for s, _, _ in self.durations)
             known = known or any(m.end() <= h.start < stop + 1 for h in self.holds)
+            known = known or (self.holds and _ONCE_ON.match(rest))
+            known = known or any(m.end() <= x.start < stop + 1 for x in self.let_go)
             known = known or (self.implicit and self.inst.depends_on_contact == "NC")
             if not known and word == "during" and commands and re.match(rf"\s+{_DELAY_NOUN}", rest) and all(
                     c.action in (ActionType.TURN_OFF, ActionType.RESET) for c in commands):
@@ -954,10 +1189,11 @@ class _Binder:
                 known = True
             if not known:
                 clause = self.text[m.start():stop].strip(" ,")
-                self.problems.append(f"The condition '{clause}' does not refer to a known device.")
-        if self.mixed_logic:
-            for c in commands:
-                c.notes.append("Mixed AND/OR conditions were read with AND binding first.")
+                problem = f"The condition '{clause}' does not refer to a known device."
+                if not any(re.search(r"does not refer to a known", p) and p.split("'")[1] in clause for p in self.problems):
+                    self.problems.append(problem)
+        for c in commands:
+            c.notes += [n for n in self.reading_notes if n not in c.notes]
 
 
 def _conjoin(a: FactTrigger, b: FactTrigger) -> FactTrigger:

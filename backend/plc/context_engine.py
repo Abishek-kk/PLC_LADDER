@@ -27,7 +27,7 @@ _NEGATION_PATTERN = re.compile(
 )
 
 _CONDITION_DEVICE_PATTERN = re.compile(
-    r"\b(?:while|when|if|until)\s+(?:the\s+)?([^,;.]+?)\s+(?:is\s+)?(?:active|running|on|operat(?:es|ing)|working)\b"
+    r"\b(?:while|when|if|until)\s+(?:the\s+)?((?:(?!\b(?:turn|switch|power|shut)\b)[^,;.])+?)\s+(?:is\s+)?(?:active|running|on|operat(?:es|ing)|working)\b"
 )
 
 
@@ -357,6 +357,7 @@ def _handle_termination_groups(instructions: list[ParsedInstruction]) -> None:
             continue
         has_stop_input = any("STOP" in inp.canonical for inp in inst.inputs)
         if has_stop_input and len({o.canonical for o in inst.outputs}) > 1:
+            inst.latching_assumed = not inst.latching_requested
             inst.latching_requested = True
 
 

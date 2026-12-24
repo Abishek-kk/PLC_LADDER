@@ -57,6 +57,7 @@ class ParsedInstruction:
     timer: ParsedTimer | None = None
     counter: ParsedCounter | None = None
     latching_requested: bool = False
+    latching_assumed: bool = False  # not said, only concluded from one Stop for several devices
     is_ambiguous: bool = False
     ambiguity_reason: str = ""
     execution_order: int = 0
@@ -306,37 +307,29 @@ def _infer_timer_type(text: str) -> str:
 _TRIGGER_VERB = r"(?:press|push|hit|activate|click|pressing|pushing|hitting|activating|clicking|pressed|pushed|activated|triggered|clicked)"
 
 
+def button_words(text: str, word: str) -> list[tuple[int, int]]:
+    """Where 'start' or 'stop' stands for the button: 'press start', 'stop is not pressed', 'if stop or ...'."""
+    button = rf"(?<!emergency )(?P<at>{word})"
+    clause = r"\b(?:when|if|once|until|unless|while)\b"
+    patterns = (
+        rf"\b(?P<at>{_TRIGGER_VERB}\s+(?:the\s+)?{word})\b",
+        rf"\b{button}\s+(?:(?:is|are|has|have|not|being|been)\s+)*{_TRIGGER_VERB}\b",
+        rf"\b{button}\s+(?:is|are)\s+(?:(?:not|being|both)\s+)*(?:held|released|active)\b",
+        rf"(?:{clause}|\b(?:either|both|neither|of))\s+(?:the\s+)?{button}(?=\s*(?:,|\b(?:or|and|nor)\b))",
+        rf"{clause}[^.,]*?\b(?:or|nor)\s+(?:the\s+)?{button}(?=\s*(?:$|[,.)]))",
+        rf"\b(?:or|nor|and)\s+(?:the\s+)?{button}(?=\s+(?:is|are)\b)",
+        rf"\bwith\s+(?:the\s+)?{button}(?=\s*(?:$|[,.)]|\b(?:and|or)\b))",
+    )
+    return sorted({m.span("at") for p in patterns for m in re.finditer(p, text)})
+
+
 def _infer_implicit_inputs(text: str, result: ParsedInstruction) -> None:
     """When action + trigger verb present but no matching input, infer the button."""
-    existing = {e.canonical for e in result.inputs}
-    has_start_device = any("START" in c for c in existing)
-    has_stop_device = any("STOP" in c or "EMERGENCY" in c for c in existing)
-
-    for action in result.actions:
-        if action.action_type == "START" and not has_start_device:
-            patterns = [
-                _TRIGGER_VERB + r"\s+(?:the\s+)?start\b",
-                r"\bstart\s+(?:is\s+)?" + _TRIGGER_VERB,
-            ]
-            for pat in patterns:
-                if re.search(pat, text):
-                    result.inputs.append(ParsedEntity(
-                        canonical="START_BUTTON", original="start (inferred)", span=(0, 0),
-                    ))
-                    has_start_device = True
-                    break
-        elif action.action_type == "STOP" and not has_stop_device:
-            patterns = [
-                _TRIGGER_VERB + r"\s+(?:the\s+)?stop\b",
-                r"\bstop\s+(?:is\s+)?" + _TRIGGER_VERB,
-            ]
-            for pat in patterns:
-                if re.search(pat, text):
-                    result.inputs.append(ParsedEntity(
-                        canonical="STOP_BUTTON", original="stop (inferred)", span=(0, 0),
-                    ))
-                    has_stop_device = True
-                    break
+    for word in ("start", "stop", "reset"):
+        canonical = f"{word.upper()}_BUTTON"
+        if (word == "reset" or any(a.action_type == word.upper() for a in result.actions)) \
+                and not any(e.canonical.startswith(canonical) for e in result.inputs) and button_words(text, word):
+            result.inputs.append(ParsedEntity(canonical=canonical, original=f"{word} (inferred)", span=(0, 0)))
 
 
 def _detect_latching(text: str) -> bool:
@@ -387,9 +380,12 @@ def parse_instruction(sentence: str) -> ParsedInstruction:
 
 
 def parse_compound_instruction(sentence: str) -> list[ParsedInstruction]:
-    """Split a sentence at 'but'; commands joined by 'and' or commas are separated in `binding`."""
+    """Split a sentence at 'but'; commands joined by 'and' or commas are separated in `binding`.
+
+    'when S1 is active but S2 is not' continues the condition, so both halves need a command of their own.
+    """
     parts = re.split(r"\b(?:but|however)\b", sentence, maxsplit=1)
-    if len(parts) == 2 and len(parts[1].strip()) > 10:
+    if len(parts) == 2 and all(find_actions(p) or _detect_latching(p) for p in parts):
         results = [parse_instruction(p.strip()) for p in parts if p.strip()]
         if not any(r.is_ambiguous for r in results):
             return results

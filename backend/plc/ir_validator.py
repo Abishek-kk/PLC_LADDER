@@ -6,10 +6,11 @@ import math
 from collections import Counter as Tally
 from dataclasses import dataclass, field
 
+from .boolean_engine import Equation, build_equations, unsupported_devices
+from .boolean_validator import check_equations, impossible
 from .ir import ClarificationIssue
 from .ir_builder import describe_trigger, device_role, is_abort, relationship_graph, same_trigger
-from .logic_engine import unsupported_devices
-from .sequence_engine import SequenceReport, plan_sequences
+from .sequence_engine import Implementation, SequenceReport, plan_sequences
 from .program_ir import (
     ActionType, Condition, ConditionKind, DeviceRole, Operation, ProgramIR, Resolution, SignalState,
 )
@@ -22,6 +23,7 @@ class IRReport:
     structurally_valid: bool = True
     has_unresolved: bool = False
     sequences: SequenceReport = field(default_factory=SequenceReport)
+    equations: list[Equation] = field(default_factory=list)  # checked; the only ones rungs may be drawn from
 
     @property
     def status(self) -> str:
@@ -59,6 +61,7 @@ def validate_ir(ir: ProgramIR) -> IRReport:
     _check_events(ir, report)
     _check_automatic_restart(ir, report)
     _withhold_dependents(ir, report)
+    _check_logic(ir, report)
     for issue in relationship_graph(ir).issues:
         if issue.message.startswith("Circular") and not set(issue.nodes) <= report.sequences.managed:
             report.warn(issue.message, "Give at least one of these devices an independent start condition.")
@@ -185,6 +188,10 @@ def _check_device_logic(ir: ProgramIR, report: IRReport) -> None:
         inhibit = ir.operations_on(d.id, ActionType.INHIBIT)
         held = bool((state := ir.on_state(d.id)) and state.held)
 
+        for o in on + off + inhibit:
+            if impossible(ir, ir.device_trigger(o)):
+                report.withhold(d.id, f"the condition of '{o.trace.normalized}' can never be true: it needs the same "
+                                      "device to be on and off at once.", "Correct the condition.")
         for a in on:
             for b in off + inhibit:
                 if same_trigger(ir, a, b) and a.trigger:
@@ -236,6 +243,8 @@ def _check_automatic_restart(ir: ProgramIR, report: IRReport) -> None:
 
     def needs_new_event(start: Condition, stop: Operation) -> bool:
         """A button must be pressed again. A sensor may simply still be in the state that started the device."""
+        if start.edge:
+            return True
         if ir.device(start.source).role != DeviceRole.INPUT:
             return start.state == SignalState.OFF
         if "BUTTON" in start.source:
@@ -260,11 +269,31 @@ def _check_automatic_restart(ir: ProgramIR, report: IRReport) -> None:
                     "If it must stay off, add a start button or say what may restart it.")
 
 
+def _check_logic(ir: ProgramIR, report: IRReport) -> None:
+    """Generate the equations and withhold every output whose equations fail a check, until all that is left passes."""
+    while True:
+        equations = build_equations(ir, report.withheld, report.sequences.plans)
+        logic = check_equations(ir, equations, report.sequences.plans)
+        for device, (reason, suggestion) in logic.failures.items():
+            report.withhold(device, reason, suggestion)
+        if not logic.failures:
+            break
+        _withhold_dependents(ir, report)
+    report.equations = equations
+    for message, suggestion in logic.warnings:
+        report.warn(message, suggestion)
+
+
 def _withhold_dependents(ir: ProgramIR, report: IRReport) -> None:
     """A rung that waits on a coil nobody drives would never behave as asked."""
     changed = True
     while changed:
         changed = False
+        for plan in [p for p in report.sequences.plans if p.implementation == Implementation.STEP_BITS]:
+            lost = [d for d in plan.outputs if d in report.withheld]
+            for device in [d for d in plan.outputs if lost and d not in report.withheld]:
+                report.withhold(device, f"it belongs to a sequence with {lost[0]}, which has no rung.")
+                changed = True
         for o in ir.operations:
             if o.target in report.withheld or ir.device(o.target) is None:
                 continue

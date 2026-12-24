@@ -6,12 +6,13 @@ import re
 
 from .binding import Command, Delay, Fact, FactTrigger, bind
 from .dictionary import ABORT_INPUTS, INPUTS, OUTPUTS
+from .expressions import paths
 from .ir import CounterType, TimerType
 from .parser import ParsedInstruction
 from .program_ir import (
     ActionType, Condition, ConditionKind, ControlKind, Counter, Device, DeviceRole, Operation, ProgramIR,
     Relationship, Resolution, Sequence, SequenceControl, SignalState, State, StateValue, Statement, Timer, Trace,
-    Trigger, Unresolved,
+    Trigger, Unresolved, trigger_expression,
 )
 from .relationship_graph import RelationshipEdge, RelationshipGraph, RelType
 
@@ -30,6 +31,11 @@ _REPEAT = re.compile(
     r"|\bfor\s+(?:each|every|the\s+next)\s+(?:product|part|object|item|piece|cycle)\b"
     r"|\bkeep\s+(?:alternating|repeating|cycling)\b"
     r"|\bwait\s+for\s+the\s+next\b|\bcontinuous\s+cycle\b|\bcycle\s+continuously\b")
+_LAMP_COLOUR = re.compile(
+    r"\b(red|green|yellow|amber|orange|blue|white)\s+(?:(?:indicator|signal|pilot|warning)\s+)?(?:light|lamp|led|indicator)\b(?!\s*\d)")
+# An instruction that continues the one before it: "then ...", "after 5 seconds, ...".
+_NEXT_STEP = re.compile(r"\s*(?:and\s+)?(?:then|next|after\s+(?:that|this)|afterwards?|finally|lastly"
+                        r"|(?:after|for|wait)\s+(?:another\s+)?[\d.]+\s*(?:s|m|h|seconds?|minutes?|hours?|ms|milliseconds?))\b", re.I)
 _ACTIVITY = re.compile(r"\b([a-z]+ing)\s+$")
 
 
@@ -66,10 +72,12 @@ class _Builder:
         self.concurrent: list[tuple[str, str]] = []
         self.delays: dict[tuple, str] = {}
         self.activities: dict[str, str] = {}  # "drilling" -> the device described that way
+        self.permissives: dict[str, str] = {}  # operation id -> "run" or "start", see Command.permissive
 
     def build(self, instructions: list[ParsedInstruction]) -> ProgramIR:
         explicit_holds: set[str] = set()
         inferred_holds: list[ParsedInstruction] = []
+        unread = ""  # the previous step, if it could not be read at all
         for inst in instructions:
             ids = self._statements(inst)
             self._learn_activities(inst)
@@ -80,11 +88,16 @@ class _Builder:
                 continue
             if inst.is_ambiguous and not usable:
                 self._unresolved(inst, ids, inst.ambiguity_reason, [])
+                unread = inst.original
                 continue
 
             reported = len(self.ir.unresolved)
             created = [op for c in usable for op in self._operations(c, inst, ids)]
-            for problem in binding.problems:
+            problems = list(binding.problems)
+            if unread and created and _NEXT_STEP.match(inst.original):
+                problems.append(f"it comes after '{unread.strip()}', which could not be read.")
+            unread = "" if created or binding.holds else inst.original
+            for problem in problems:
                 devices = list(dict.fromkeys(
                     [o.target for o in created if self.ir.device(o.target)]
                     + [d for d in [*(d for h in binding.holds for d in h.targets), *binding.unclaimed]
@@ -98,21 +111,37 @@ class _Builder:
             for hold in binding.holds:
                 self.holds.append((hold, created, ids))
                 explicit_holds |= set(hold.targets)
-            if inst.latching_requested and not binding.holds:
+            if inst.latching_requested and not binding.holds and not binding.hold_is_condition:
                 inferred_holds.append(inst)
 
+        self._check_lamp_colours()
         self._apply_holds()
         for inst in inferred_holds:
             targets = [e.canonical for e in inst.outputs]
             if not explicit_holds & set(targets):
                 for t in targets:
+                    if inst.latching_assumed and not self._assume_hold(t):
+                        continue
                     self.held.setdefault(t, [])
                     self.held_by.setdefault(t, []).extend(f"S{order}" for order, _ in inst.sources)
         self._resolve_placeholders()
+        self._apply_permissives()
+        self._hold_after_edges()
         self._build_states()
         self._build_relationships()
         self._build_sequences()
         return self.ir
+
+    def _check_lamp_colours(self) -> None:
+        """'the green light' and 'the red light' are two devices, but have one name unless they are numbered."""
+        found: dict[str, str] = {}
+        for s in self.ir.statements:
+            for m in _LAMP_COLOUR.finditer(s.text.lower()):
+                found.setdefault(m.group(1), s.id)
+        if len(found) > 1 and self.ir.device("INDICATOR_LAMP"):
+            self.ir.unresolved.append(Unresolved(
+                statement=list(found.values())[1], devices=["INDICATOR_LAMP"],
+                reason=f"The {' and the '.join(found)} light cannot be told apart. Call them Lamp 1 and Lamp 2."))
 
     # -- the process as a whole ----------------------------------------
 
@@ -172,13 +201,13 @@ class _Builder:
         return True
 
     def _condition(self, kind: ConditionKind, source: str, state=SignalState.ON,
-                   transition: bool = False, text: str = "") -> str:
+                   transition: bool = False, text: str = "", edge: str | None = None) -> str:
         for c in self.ir.conditions:
-            if (c.kind, c.source, c.state, c.transition) == (kind, source, state, transition):
+            if (c.kind, c.source, c.state, c.transition, c.edge) == (kind, source, state, transition, edge):
                 return c.id
         cid = f"C{len(self.ir.conditions) + 1}"
         self.ir.conditions.append(Condition(
-            id=cid, kind=kind, source=source, state=state, transition=transition, text=text))
+            id=cid, kind=kind, source=source, state=state, transition=transition, edge=edge, text=text))
         return cid
 
     def _trigger(self, facts: FactTrigger) -> Trigger:
@@ -188,7 +217,7 @@ class _Builder:
             for f in alternative:
                 if self._device(f.device):
                     ids.append(self._condition(ConditionKind.DEVICE_STATE, f.device, f.state,
-                                               f.transition, f.text))
+                                               f.transition, f.text, f.edge))
             if ids and ids not in trigger:
                 trigger.append(ids)
         return trigger
@@ -262,6 +291,8 @@ class _Builder:
             self._describe(op)
             self.ir.operations.append(op)
             created.append(op)
+            if command.permissive:
+                self.permissives[op.id] = command.permissive
         for a, b in zip(created, created[1:]):
             if a.id != b.id:
                 self.concurrent.append((a.id, b.id))
@@ -329,6 +360,54 @@ class _Builder:
         op.trace.devices = sources
         op.trace.normalized = describe_operation(self.ir, op)
 
+    def _apply_permissives(self) -> None:
+        """'Motor 1 must only run if S' next to another start command: S is required, but does not start it."""
+        def required(o: Operation) -> str:
+            return self.permissives.get(o.id, "") if o.trigger else ""
+
+        for op in [o for o in self.ir.operations if required(o)]:
+            starts = [o for o in self.ir.operations_on(op.target, ActionType.TURN_ON) if not required(o)]
+            conditions = {c for alternative in op.trigger for c in map(self.ir.condition, alternative)
+                          if c.kind != ConditionKind.DEVICE_STATE or c.edge} if starts else set()
+            if not starts:
+                continue
+            if conditions:
+                self.ir.unresolved.append(Unresolved(
+                    statement=op.trace.statements[0], devices=[op.target],
+                    reason="A requirement for running must be a state, not an event, a delay or a count."))
+                continue
+            if required(op) == "start" and not any(self.ir.timer_of(o) or self.ir.counter_of(o) for o in starts):
+                for o in starts:
+                    o.trigger = [list(dict.fromkeys(a + b)) for a in o.trigger or [[]] for b in op.trigger]
+                    o.trace.statements += [s for s in op.trace.statements if s not in o.trace.statements]
+                    self._describe(o)
+                self.ir.operations.remove(op)
+                self.concurrent = [pair for pair in self.concurrent if op.id not in pair]
+                continue
+            op.action = ActionType.INHIBIT
+            unmet = paths(trigger_expression(self.ir, op.trigger), False)
+            op.trigger = [[self._condition(ConditionKind.DEVICE_STATE, s.id, SignalState.ON if on else SignalState.OFF)
+                           for s, on in path] for path in unmet]
+            self._describe(op)
+
+    def _hold_after_edges(self) -> None:
+        """An edge lasts one scan. If something is said to stop the device, it must stay on until then."""
+        for device in [d.id for d in self.ir.devices if d.role == DeviceRole.OUTPUT and d.id not in self.held]:
+            starts = [o for o in self.ir.operations_on(device, ActionType.TURN_ON) if any(
+                self.ir.condition(c).edge for alternative in self.ir.device_trigger(o) for c in alternative)]
+            if not starts or any(self.ir.timer_of(o) or self.ir.counter_of(o) for o in starts):
+                continue
+            if self.ir.operations_on(device, *_ENDS_ON):
+                self.held[device] = []
+                note = f"{device} keeps running after the {starts[0].trace.normalized.split(' WHEN ')[1]} edge until it is stopped."
+                starts[0].notes.append(note)
+                starts[0].resolution = Resolution.ASSUMED
+            else:
+                self.ir.unresolved.append(Unresolved(
+                    statement=starts[0].trace.statements[0], devices=[device],
+                    reason=f"An edge lasts a single PLC scan, and nothing says how long {device} should then stay on. "
+                           "Say what stops it or how long it runs."))
+
     def _resolve_placeholders(self) -> None:
         """Point 'the timer', 'all timers', 'the counter' and 'the sequence' at what they mean."""
         replaced: dict[str, str] = {}
@@ -375,23 +454,43 @@ class _Builder:
         """A hold with a level condition and no other start is itself the command to run."""
         for hold, created, ids in self.holds:
             level = self._trigger(hold.while_trigger)
+            # "keep it running after releasing Start", with no other start command: Start is what starts it.
+            pressed = [] if level else self._trigger([[Fact(d)] for d in hold.released])
             for target in hold.targets:
                 if not self._device(target):
                     continue
                 starts = self.ir.operations_on(target, ActionType.TURN_ON)
-                if level and not starts:
+                if (level or pressed) and not starts:
                     op = Operation(
                         id=f"OP{len(self.ir.operations) + 1}", action=ActionType.TURN_ON, target=target,
-                        order=int(ids[0][1:]), trigger=level,
-                        trace=Trace(statements=list(ids), phrase="keep running while", normalized="", devices=[]))
+                        order=int(ids[0][1:]), trigger=level or pressed,
+                        trace=Trace(statements=list(ids), phrase="keep running while" if level else "keep running",
+                                    normalized="", devices=[]))
                     self._describe(op)
                     self.ir.operations.append(op)
-                    continue
+                    if level:
+                        continue
                 self.held[target] = self.held.get(target) or level
                 self.held_by.setdefault(target, []).extend(ids)
                 for op in created:
                     if starts and op.target != target and op.action == ActionType.TURN_ON:
                         self.concurrent.append((starts[-1].id, op.id))
+
+    def _assume_hold(self, device: str) -> bool:
+        """'Stop both motors when Stop is pressed' suggests that a press started them and they kept running.
+
+        A sensor that starts the device already says how long it runs, so nothing is assumed then.
+        """
+        starts = self.ir.operations_on(device, ActionType.TURN_ON)
+        sources = {c.source for o in starts for a in self.ir.device_trigger(o) for c in map(self.ir.condition, a)}
+        if starts and sources and not any(
+                "BUTTON" in s or self.ir.device(s).role == DeviceRole.OUTPUT for s in sources):
+            return False
+        for o in starts if any("BUTTON" in s for s in sources) else []:
+            o.notes.append(f"{device} keeps running after {' and '.join(sorted(sources))} until it is stopped.")
+            if o.resolution == Resolution.RESOLVED:
+                o.resolution = Resolution.ASSUMED
+        return True
 
     def _build_states(self) -> None:
         for device in [d for d in self.ir.devices if d.role == DeviceRole.OUTPUT]:
@@ -495,7 +594,7 @@ def trigger_signature(ir: ProgramIR, trigger: Trigger):
         if c.kind == ConditionKind.COUNTER_DONE:
             k = ir.counter(c.source)
             return ("K", k.type.value, k.preset, trigger_signature(ir, k.counts))
-        return ("D", c.source, c.state.value)
+        return ("D", c.source, c.edge or c.state.value)
     return frozenset(frozenset(leaf(c) for c in alt) for alt in trigger)
 
 
@@ -517,7 +616,7 @@ def describe_trigger(ir: ProgramIR, trigger: Trigger) -> str:
         if c.kind == ConditionKind.COUNTER_DONE:
             k = ir.counter(c.source)
             return f"{c.source} done ({k.preset} x {describe_trigger(ir, k.counts)})"
-        return f"{c.source} {c.state.value}"
+        return f"{c.source} {c.edge or c.state.value}"
     return " OR ".join(" AND ".join(leaf(c) for c in alt) for alt in trigger)
 
 
