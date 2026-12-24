@@ -1,0 +1,157 @@
+import { useState, useCallback, useRef } from 'react';
+import { Copy, Check, Download, RotateCcw, Pencil, Languages, Clock, Cpu } from 'lucide-react';
+
+interface Segment {
+  start: number;
+  end: number;
+  text: string;
+}
+
+interface TranscriptionData {
+  text: string;
+  segments: Segment[];
+  language: string;
+  duration: number;
+  model: string;
+}
+
+interface Props {
+  data: TranscriptionData;
+  onReset: () => void;
+}
+
+export default function TranscriptionResult({ data, onReset }: Props) {
+  const [editedText, setEditedText] = useState(data.text);
+  const [isEditing, setIsEditing] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  const handleCopy = useCallback(async () => {
+    try {
+      await navigator.clipboard.writeText(editedText);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = editedText;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    }
+  }, [editedText]);
+
+  const handleDownload = useCallback(() => {
+    const blob = new Blob([editedText], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `transcript-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.txt`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }, [editedText]);
+
+  const toggleEdit = useCallback(() => {
+    setIsEditing((v) => {
+      if (!v) setTimeout(() => textareaRef.current?.focus(), 50);
+      return !v;
+    });
+  }, []);
+
+  const langName = new Intl.DisplayNames(['en'], { type: 'language' });
+  let detectedLang: string;
+  try {
+    detectedLang = langName.of(data.language) || data.language;
+  } catch {
+    detectedLang = data.language;
+  }
+
+  return (
+    <div className="space-y-4">
+      {/* Meta bar */}
+      <div className="flex flex-wrap items-center gap-4 text-xs text-muted">
+        <span className="inline-flex items-center gap-1.5">
+          <Languages className="h-3.5 w-3.5" />
+          {detectedLang}
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <Clock className="h-3.5 w-3.5" />
+          {data.duration}s processing
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <Cpu className="h-3.5 w-3.5" />
+          {data.model}
+        </span>
+      </div>
+
+      {/* Transcript card */}
+      <div className="card">
+        <div className="flex items-center justify-between border-b border-border px-5 py-3">
+          <h2 className="text-sm font-semibold text-ink">Transcription Result</h2>
+          <div className="flex items-center gap-1">
+            <button onClick={toggleEdit} className="rounded-lg p-2 text-muted transition hover:bg-bg hover:text-ink" title={isEditing ? 'Stop editing' : 'Edit text'}>
+              <Pencil className="h-4 w-4" />
+            </button>
+            <button onClick={handleCopy} className="rounded-lg p-2 text-muted transition hover:bg-bg hover:text-ink" title="Copy to clipboard">
+              {copied ? <Check className="h-4 w-4 text-success" /> : <Copy className="h-4 w-4" />}
+            </button>
+            <button onClick={handleDownload} className="rounded-lg p-2 text-muted transition hover:bg-bg hover:text-ink" title="Download as TXT">
+              <Download className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        <div className="p-5">
+          {isEditing ? (
+            <textarea
+              ref={textareaRef}
+              value={editedText}
+              onChange={(e) => setEditedText(e.target.value)}
+              className="w-full min-h-[160px] resize-y rounded-lg border border-border bg-bg p-4 text-sm text-ink leading-relaxed focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20 font-sans"
+              spellCheck
+            />
+          ) : (
+            <div className="text-sm text-ink leading-relaxed whitespace-pre-wrap">
+              {editedText}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Segments */}
+      {data.segments.length > 1 && (
+        <details className="card">
+          <summary className="cursor-pointer select-none px-5 py-3 text-sm font-medium text-muted hover:text-ink transition">
+            Timed segments ({data.segments.length})
+          </summary>
+          <div className="border-t border-border divide-y divide-border max-h-64 overflow-y-auto">
+            {data.segments.map((seg, i) => (
+              <div key={i} className="flex gap-4 px-5 py-2.5 text-sm">
+                <span className="shrink-0 font-mono text-xs text-muted tabular-nums w-24">
+                  {formatTimestamp(seg.start)} → {formatTimestamp(seg.end)}
+                </span>
+                <span className="text-ink">{seg.text}</span>
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
+
+      {/* Actions */}
+      <div className="flex justify-center pt-2">
+        <button onClick={onReset} className="btn-secondary">
+          <RotateCcw className="h-4 w-4" />
+          Transcribe Another
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function formatTimestamp(seconds: number): string {
+  const m = Math.floor(seconds / 60);
+  const s = Math.floor(seconds % 60);
+  return `${m}:${s.toString().padStart(2, '0')}`;
+}
