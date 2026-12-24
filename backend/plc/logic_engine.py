@@ -112,14 +112,14 @@ def _process_single(inst: ParsedInstruction, rung_num: int) -> list[Rung]:
     if inst.counter:
         return [_build_counter_rung(inst, rung_num)]
 
+    if has_start and has_stop and inst.inputs and inst.outputs:
+        return _build_combined_start_stop_rung(inst, rung_num)
+
     if "OR" in inst.logic_operators and len(inst.inputs) >= 2:
         return [_build_or_rung(inst, rung_num)]
 
     if "AND" in inst.logic_operators and len(inst.inputs) >= 2:
         return [_build_and_rung(inst, rung_num)]
-
-    if has_start and has_stop and inst.inputs and inst.outputs:
-        return _build_combined_start_stop_rung(inst, rung_num)
 
     if has_start and not has_stop and inst.inputs:
         return [_build_basic_start_rung(inst, rung_num)]
@@ -134,9 +134,9 @@ def _process_single(inst: ParsedInstruction, rung_num: int) -> list[Rung]:
 
 
 def _process_start_stop_pair(group: list[ParsedInstruction], start_num: int) -> list[Rung]:
-    """Build a motor start/stop rung with seal-in from a pair of instructions."""
-    start_inputs = []
-    stop_inputs = []
+    """Build a rung from a group of instructions sharing an output."""
+    start_inputs: list[str] = []
+    stop_inputs: list[str] = []
     output_name = None
 
     for inst in group:
@@ -157,7 +157,23 @@ def _process_start_stop_pair(group: list[ParsedInstruction], start_num: int) -> 
     if not output_name:
         return []
 
+    start_inputs = list(dict.fromkeys(start_inputs))
+    stop_inputs = list(dict.fromkeys(stop_inputs))
     latching = any(getattr(inst, "latching_requested", False) for inst in group)
+
+    if not stop_inputs and not latching:
+        output = _make_output(output_name)
+        rung_inputs = [_make_input(n, desc=f"Start: {n}") for n in start_inputs]
+        return [Rung(
+            number=start_num,
+            description=f"Start {output_name}",
+            inputs=rung_inputs,
+            outputs=[output],
+            logic=LogicBlock(
+                type=LogicType.DIRECT_CONTROL,
+                start_conditions=start_inputs,
+            ),
+        )]
 
     output = _make_output(output_name)
     rung_inputs = []
@@ -171,10 +187,10 @@ def _process_start_stop_pair(group: list[ParsedInstruction], start_num: int) -> 
         seal_in.address = output.address
         branches.append([seal_in])
 
-    stop_components = []
-    for name in stop_inputs:
-        stop_components.append(_make_input(name, contact=ContactType.NC, desc=f"Stop: {name}"))
-
+    stop_components = [
+        _make_input(name, contact=ContactType.NC, desc=f"Stop: {name}")
+        for name in stop_inputs
+    ]
     rung_inputs = stop_components + rung_inputs
 
     desc = f"Start/Stop control for {output_name}"
@@ -240,15 +256,27 @@ def _build_basic_stop_rung(inst: ParsedInstruction, rung_num: int) -> Rung:
     for inp in inst.inputs:
         rung_inputs.append(_make_input(inp.canonical, contact=ContactType.NC, desc=f"Stop: {inp.canonical}"))
 
+    branches = []
+    if inst.latching_requested:
+        seal_in = _make_input(output_name, desc=f"Seal-in contact for {output_name}")
+        seal_in.address = output.address
+        branches.append([seal_in])
+
+    desc = f"Stop control for {output_name}"
+    if inst.latching_requested:
+        desc += " with seal-in"
+
     return Rung(
         number=rung_num,
-        description=f"Stop {output_name}",
+        description=desc,
         inputs=rung_inputs,
         outputs=[output],
         logic=LogicBlock(
-            type=LogicType.DIRECT_CONTROL,
+            type=LogicType.LATCH if inst.latching_requested else LogicType.DIRECT_CONTROL,
             stop_conditions=[i.canonical for i in inst.inputs],
+            latching=inst.latching_requested,
         ),
+        branches=branches,
     )
 
 

@@ -10,7 +10,7 @@ from .dictionary import (
     ACTION_START_SORTED, ACTION_STOP_SORTED,
     TIMER_LOOKUP, COUNTER_LOOKUP,
     CONDITION_KEYWORDS, LOGIC_KEYWORDS,
-    LATCHING_KEYWORDS,
+    LATCHING_PATTERNS, MOMENTARY_PATTERNS,
 )
 
 
@@ -167,12 +167,13 @@ _TRIGGER_VERB = r"(?:press|push|hit|activate|click|pressing|pushing|hitting|acti
 
 
 def _infer_implicit_inputs(text: str, result: ParsedInstruction) -> None:
-    """When no input found but action + trigger verb present, infer the button."""
-    if result.inputs:
-        return
+    """When action + trigger verb present but no matching input, infer the button."""
+    existing = {e.canonical for e in result.inputs}
+    has_start_device = any("START" in c for c in existing)
+    has_stop_device = any("STOP" in c or "EMERGENCY" in c for c in existing)
 
     for action in result.actions:
-        if action.action_type == "START":
+        if action.action_type == "START" and not has_start_device:
             patterns = [
                 _TRIGGER_VERB + r"\s+(?:the\s+)?start\b",
                 r"\bstart\s+(?:is\s+)?" + _TRIGGER_VERB,
@@ -182,8 +183,9 @@ def _infer_implicit_inputs(text: str, result: ParsedInstruction) -> None:
                     result.inputs.append(ParsedEntity(
                         canonical="START_BUTTON", original="start (inferred)", span=(0, 0),
                     ))
-                    return
-        elif action.action_type == "STOP":
+                    has_start_device = True
+                    break
+        elif action.action_type == "STOP" and not has_stop_device:
             patterns = [
                 _TRIGGER_VERB + r"\s+(?:the\s+)?stop\b",
                 r"\bstop\s+(?:is\s+)?" + _TRIGGER_VERB,
@@ -193,13 +195,24 @@ def _infer_implicit_inputs(text: str, result: ParsedInstruction) -> None:
                     result.inputs.append(ParsedEntity(
                         canonical="STOP_BUTTON", original="stop (inferred)", span=(0, 0),
                     ))
-                    return
+                    has_stop_device = True
+                    break
 
 
 def _detect_latching(text: str) -> bool:
     """Check if the user explicitly requested a latching/seal-in circuit."""
-    for kw in LATCHING_KEYWORDS:
-        if re.search(r"\b" + re.escape(kw) + r"\b", text):
+    if _detect_momentary(text):
+        return False
+    for pat in LATCHING_PATTERNS:
+        if re.search(pat, text):
+            return True
+    return False
+
+
+def _detect_momentary(text: str) -> bool:
+    """Check if 'only while pressed' or similar momentary language is used."""
+    for pat in MOMENTARY_PATTERNS:
+        if re.search(pat, text):
             return True
     return False
 

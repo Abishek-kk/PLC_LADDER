@@ -44,6 +44,23 @@ INPUTS: dict[str, list[str]] = {
     "SELECTOR_SWITCH": [
         "selector switch", "selector", "mode switch", "hand off auto",
     ],
+    "SAFETY_INTERLOCK": [
+        "safety interlock", "interlock", "interlock switch",
+        "safety gate", "guard switch", "safety relay",
+    ],
+    "SAFETY_DOOR": [
+        "safety door", "door switch", "guard door", "safety gate switch",
+    ],
+    "OVERLOAD_RELAY": [
+        "overload", "overload relay", "overload condition", "overload contact",
+        "thermal overload", "motor overload",
+    ],
+    "SMOKE_SENSOR": [
+        "smoke sensor", "smoke detector",
+    ],
+    "FLOW_SENSOR": [
+        "flow sensor", "flow switch", "flow detector", "flow transmitter",
+    ],
 }
 
 OUTPUTS: dict[str, list[str]] = {
@@ -112,14 +129,33 @@ COUNTER_KEYWORDS: dict[str, list[str]] = {
     "CTD": ["count down", "ctd", "decrement"],
 }
 
-LATCHING_KEYWORDS: list[str] = [
-    "seal-in", "seal in", "sealed in", "sealing",
-    "latch", "latched", "latching",
-    "self-maintaining", "self maintaining",
-    "hold on", "holding on", "hold in", "holding circuit",
-    "maintain", "maintained", "maintaining circuit",
-    "lock in", "locked in", "locking",
-    "retentive",
+LATCHING_PATTERNS: list[str] = [
+    r"\bseal[\s-]?in\b",
+    r"\bsealed\s+in\b",
+    r"\bsealing\b",
+    r"\blatch(?:ed|ing)?\b",
+    r"\bself[\s-]?(?:maintaining|holding)\b",
+    r"\bhold(?:ing)?\s+(?:on|in|circuit)\b",
+    r"\bmaintain(?:ed|ing)?\b.*\b(?:circuit|on|running|active)\b",
+    r"\block(?:ed|ing)?\s+in\b",
+    r"\bretentive\b",
+    r"\bkeep\b.{0,30}\b(?:running|on|active|energized)\b",
+    r"\bcontinue\b.{0,30}\b(?:running|to\s+run|on|active)\b",
+    r"\bcontinues?\b.{0,30}\b(?:running|on|active)\b",
+    r"\bstay\b.{0,30}\b(?:on|running|active)\b",
+    r"\bstays?\b.{0,30}\b(?:on|running|active)\b",
+    r"\bremain\b.{0,30}\b(?:on|running|active)\b",
+    r"\bremains?\b.{0,30}\b(?:on|running|active)\b",
+    r"\bafter\s+releasing\b",
+]
+
+MOMENTARY_PATTERNS: list[str] = [
+    r"\bonly\s+while\b",
+    r"\bonly\s+when\b.{0,20}\bpressed\b",
+    r"\bonly\s+as\s+long\s+as\b",
+    r"\bwhile\b.{0,20}\b(?:is\s+)?(?:being\s+)?pressed\b",
+    r"\bwhile\b.{0,20}\b(?:is\s+)?held\b",
+    r"\bonly\s+during\b",
 ]
 
 CONTACT_TYPE_KEYWORDS: dict[str, list[str]] = {

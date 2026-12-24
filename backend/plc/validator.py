@@ -51,9 +51,9 @@ def _validate_rung(rung: Rung) -> list[ClarificationIssue]:
                 severity="warning",
                 suggestion="Specify a start button or start condition.",
             ))
-        if not rung.logic.stop_conditions:
+        if rung.logic.latching and not rung.logic.stop_conditions:
             issues.append(ClarificationIssue(
-                message=f"Rung {rung.number}: Motor start/stop circuit has no stop condition.",
+                message=f"Rung {rung.number}: Latching circuit has no stop condition.",
                 severity="warning",
                 suggestion="A stop button is recommended for safe motor control.",
             ))
@@ -97,8 +97,7 @@ def _check_missing_stop_conditions(program: LadderProgram) -> list[Clarification
     issues: list[ClarificationIssue] = []
 
     for rung in program.rungs:
-        is_motor_or_latch = rung.logic.type in (LogicType.MOTOR_START_STOP, LogicType.LATCH)
-        if is_motor_or_latch and not rung.logic.stop_conditions:
+        if rung.logic.latching and not rung.logic.stop_conditions:
             for out in rung.outputs:
                 issues.append(ClarificationIssue(
                     message=f"Output '{out.name}' has a latching circuit but no explicit stop condition.",
