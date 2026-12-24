@@ -1,5 +1,5 @@
 import { useState, useCallback, useRef } from 'react';
-import { Copy, Check, Download, RotateCcw, Pencil, Languages, Clock, Cpu } from 'lucide-react';
+import { Copy, Check, Download, RotateCcw, Pencil, Languages, Clock, Cpu, Zap } from 'lucide-react';
 
 interface Segment {
   start: number;
@@ -18,9 +18,11 @@ interface TranscriptionData {
 interface Props {
   data: TranscriptionData;
   onReset: () => void;
+  onGenerateLadder: (text: string) => void;
+  isGenerating: boolean;
 }
 
-export default function TranscriptionResult({ data, onReset }: Props) {
+export default function TranscriptionResult({ data, onReset, onGenerateLadder, isGenerating }: Props) {
   const [editedText, setEditedText] = useState(data.text);
   const [isEditing, setIsEditing] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -139,11 +141,31 @@ export default function TranscriptionResult({ data, onReset }: Props) {
         </details>
       )}
 
-      {/* Actions */}
-      <div className="flex justify-center pt-2">
+      {/* Generate Ladder Logic + Transcribe Another */}
+      <div className="flex flex-wrap justify-center gap-3 pt-2">
         <button onClick={onReset} className="btn-secondary">
           <RotateCcw className="h-4 w-4" />
           Transcribe Another
+        </button>
+        <button
+          onClick={() => onGenerateLadder(editedText)}
+          disabled={!editedText.trim() || isGenerating}
+          className="btn-primary"
+        >
+          {isGenerating ? (
+            <>
+              <svg className="h-4 w-4 animate-spin" viewBox="0 0 24 24" fill="none">
+                <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+                <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+              </svg>
+              Generating...
+            </>
+          ) : (
+            <>
+              <Zap className="h-4 w-4" />
+              Generate Ladder Logic
+            </>
+          )}
         </button>
       </div>
     </div>

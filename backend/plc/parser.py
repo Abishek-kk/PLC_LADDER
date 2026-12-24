@@ -1,0 +1,254 @@
+"""Rule-based instruction parser: extracts PLC entities and relationships from text."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+from .dictionary import (
+    INPUT_LOOKUP, OUTPUT_LOOKUP,
+    ACTION_START_SORTED, ACTION_STOP_SORTED,
+    TIMER_LOOKUP, COUNTER_LOOKUP,
+    CONDITION_KEYWORDS, LOGIC_KEYWORDS,
+    LATCHING_KEYWORDS,
+)
+
+
+@dataclass
+class ParsedEntity:
+    canonical: str
+    original: str
+    span: tuple[int, int]
+
+
+@dataclass
+class ParsedAction:
+    action_type: str  # "START" | "STOP"
+    original: str
+
+
+@dataclass
+class ParsedCondition:
+    condition_type: str  # WHEN, IF, AFTER, UNTIL, WHILE, BUT
+    text: str
+
+
+@dataclass
+class ParsedTimer:
+    timer_type: str  # TON, TOF, TP
+    preset: float | None = None
+
+
+@dataclass
+class ParsedCounter:
+    counter_type: str  # CTU, CTD
+    preset: int | None = None
+
+
+@dataclass
+class ParsedInstruction:
+    original: str
+    inputs: list[ParsedEntity] = field(default_factory=list)
+    outputs: list[ParsedEntity] = field(default_factory=list)
+    actions: list[ParsedAction] = field(default_factory=list)
+    conditions: list[ParsedCondition] = field(default_factory=list)
+    logic_operators: list[str] = field(default_factory=list)
+    timer: ParsedTimer | None = None
+    counter: ParsedCounter | None = None
+    latching_requested: bool = False
+    is_ambiguous: bool = False
+    ambiguity_reason: str = ""
+
+
+def find_entities(text: str, lookup: list[tuple[str, str]]) -> list[ParsedEntity]:
+    """Find all matching entities in text using longest-match-first."""
+    found: list[ParsedEntity] = []
+    used_spans: list[tuple[int, int]] = []
+
+    for synonym, canonical in lookup:
+        for m in re.finditer(re.escape(synonym), text):
+            span = (m.start(), m.end())
+            if any(s[0] <= span[0] < s[1] or s[0] < span[1] <= s[1] for s in used_spans):
+                continue
+            found.append(ParsedEntity(canonical=canonical, original=m.group(), span=span))
+            used_spans.append(span)
+
+    return found
+
+
+def find_actions(text: str) -> list[ParsedAction]:
+    """Detect start/stop actions in text."""
+    actions: list[ParsedAction] = []
+
+    for phrase in ACTION_START_SORTED:
+        if re.search(r"\b" + re.escape(phrase) + r"\b", text):
+            actions.append(ParsedAction(action_type="START", original=phrase))
+            break
+
+    for phrase in ACTION_STOP_SORTED:
+        if re.search(r"\b" + re.escape(phrase) + r"\b", text):
+            actions.append(ParsedAction(action_type="STOP", original=phrase))
+            break
+
+    return actions
+
+
+def find_conditions(text: str) -> list[ParsedCondition]:
+    """Detect condition keywords."""
+    conditions: list[ParsedCondition] = []
+    for cond_type, keywords in CONDITION_KEYWORDS.items():
+        for kw in keywords:
+            if re.search(r"\b" + re.escape(kw) + r"\b", text):
+                conditions.append(ParsedCondition(condition_type=cond_type, text=kw))
+                break
+    return conditions
+
+
+def find_logic_operators(text: str) -> list[str]:
+    """Detect AND/OR/NOT logic operators."""
+    ops: list[str] = []
+    for op_type, keywords in LOGIC_KEYWORDS.items():
+        for kw in keywords:
+            if re.search(r"\b" + re.escape(kw) + r"\b", text):
+                ops.append(op_type)
+                break
+    return ops
+
+
+def find_timer(text: str) -> ParsedTimer | None:
+    """Detect timer references and extract preset if given."""
+    for synonym, canonical in TIMER_LOOKUP:
+        if re.search(r"\b" + re.escape(synonym) + r"\b", text):
+            preset = _extract_time_value(text)
+            return ParsedTimer(timer_type=canonical, preset=preset)
+    time_match = re.search(
+        r"(?:after|wait|delay)\s+(?:for\s+)?(\d+(?:\.\d+)?)\s*(?:seconds?|secs?|s\b|minutes?|mins?|m\b)",
+        text,
+    )
+    if time_match:
+        preset = _extract_time_value(text)
+        return ParsedTimer(timer_type="TON", preset=preset)
+    return None
+
+
+def find_counter(text: str) -> ParsedCounter | None:
+    """Detect counter references and extract preset if given."""
+    for synonym, canonical in COUNTER_LOOKUP:
+        if re.search(r"\b" + re.escape(synonym) + r"\b", text):
+            preset = _extract_count_value(text)
+            return ParsedCounter(counter_type=canonical, preset=preset)
+    return None
+
+
+def _extract_time_value(text: str) -> float | None:
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(?:seconds?|secs?|s\b)", text)
+    if m:
+        return float(m.group(1))
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(?:minutes?|mins?|m\b)", text)
+    if m:
+        return float(m.group(1)) * 60
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(?:milliseconds?|ms\b)", text)
+    if m:
+        return float(m.group(1)) / 1000
+    return None
+
+
+def _extract_count_value(text: str) -> int | None:
+    m = re.search(r"(\d+)\s*(?:times?|counts?|cycles?|pieces?|items?)", text)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"(?:to|reach|reaches|preset)\s+(\d+)", text)
+    if m:
+        return int(m.group(1))
+    return None
+
+
+_TRIGGER_VERB = r"(?:press|push|hit|activate|click|pressing|pushing|hitting|activating|clicking|pressed|pushed|activated|triggered|clicked)"
+
+
+def _infer_implicit_inputs(text: str, result: ParsedInstruction) -> None:
+    """When no input found but action + trigger verb present, infer the button."""
+    if result.inputs:
+        return
+
+    for action in result.actions:
+        if action.action_type == "START":
+            patterns = [
+                _TRIGGER_VERB + r"\s+(?:the\s+)?start\b",
+                r"\bstart\s+(?:is\s+)?" + _TRIGGER_VERB,
+            ]
+            for pat in patterns:
+                if re.search(pat, text):
+                    result.inputs.append(ParsedEntity(
+                        canonical="START_BUTTON", original="start (inferred)", span=(0, 0),
+                    ))
+                    return
+        elif action.action_type == "STOP":
+            patterns = [
+                _TRIGGER_VERB + r"\s+(?:the\s+)?stop\b",
+                r"\bstop\s+(?:is\s+)?" + _TRIGGER_VERB,
+            ]
+            for pat in patterns:
+                if re.search(pat, text):
+                    result.inputs.append(ParsedEntity(
+                        canonical="STOP_BUTTON", original="stop (inferred)", span=(0, 0),
+                    ))
+                    return
+
+
+def _detect_latching(text: str) -> bool:
+    """Check if the user explicitly requested a latching/seal-in circuit."""
+    for kw in LATCHING_KEYWORDS:
+        if re.search(r"\b" + re.escape(kw) + r"\b", text):
+            return True
+    return False
+
+
+def parse_instruction(sentence: str) -> ParsedInstruction:
+    """Parse a single preprocessed sentence into structured PLC entities."""
+    text = sentence.lower().strip()
+    result = ParsedInstruction(original=sentence)
+
+    result.inputs = find_entities(text, INPUT_LOOKUP)
+    result.outputs = find_entities(text, OUTPUT_LOOKUP)
+    result.actions = find_actions(text)
+    result.conditions = find_conditions(text)
+    result.logic_operators = find_logic_operators(text)
+    result.timer = find_timer(text)
+    result.counter = find_counter(text)
+    result.latching_requested = _detect_latching(text)
+
+    _infer_implicit_inputs(text, result)
+
+    if not result.outputs and not result.inputs:
+        result.is_ambiguous = True
+        result.ambiguity_reason = "No PLC components recognized in this instruction"
+    elif not result.outputs:
+        result.is_ambiguous = True
+        result.ambiguity_reason = "No output device identified — which device should be controlled?"
+    elif not result.inputs and not result.actions:
+        result.is_ambiguous = True
+        result.ambiguity_reason = "No input device or action identified — what triggers this output?"
+
+    return result
+
+
+def parse_compound_instruction(sentence: str) -> list[ParsedInstruction]:
+    """Handle compound sentences with 'but', 'and also', or commas separating clauses."""
+    parts = re.split(r"\b(?:but|however)\b", sentence, maxsplit=1)
+    if len(parts) == 2 and len(parts[1].strip()) > 10:
+        results = [parse_instruction(p.strip()) for p in parts if p.strip()]
+        if not any(r.is_ambiguous for r in results):
+            return results
+
+    parts = re.split(r",\s*(?:and\s+)?(?:also\s+)?", sentence)
+    if len(parts) > 1:
+        results = []
+        for part in parts:
+            part = part.strip()
+            if len(part) > 10:
+                results.append(parse_instruction(part))
+        if results and not any(r.is_ambiguous for r in results):
+            return results
+
+    return [parse_instruction(sentence)]

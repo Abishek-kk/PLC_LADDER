@@ -4,6 +4,7 @@
   "private": true,
   "description": "Voice-to-Text conversion powered by Whisper Large-v3",
   "scripts": {
+    "dev": "node dev.js",
     "dev:client": "npm run dev --prefix client",
     "build": "npm run build --prefix client",
     "typecheck": "npm run typecheck --prefix client"

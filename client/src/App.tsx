@@ -1,8 +1,11 @@
 import { useState, useCallback } from 'react';
-import { Waves, Cpu } from 'lucide-react';
+import { Waves, Cpu, Zap } from 'lucide-react';
 import AudioUpload from './components/AudioUpload';
 import VoiceRecorder from './components/VoiceRecorder';
 import TranscriptionResult from './components/TranscriptionResult';
+import LadderDiagram from './components/LadderDiagram';
+import ComponentsPanel from './components/ComponentsPanel';
+import ValidationPanel from './components/ValidationPanel';
 
 type InputMode = 'upload' | 'record';
 
@@ -14,21 +17,62 @@ interface TranscriptionData {
   model: string;
 }
 
+interface LadderResult {
+  program: {
+    title: string;
+    rungs: unknown[];
+    all_inputs: { name: string; type: string; contact: string; address: string; description: string }[];
+    all_outputs: { name: string; type: string; contact: string; address: string; description: string }[];
+    issues: { message: string; severity: string; suggestion: string }[];
+  };
+  diagram: {
+    elements: unknown[];
+    rungs: { number: number; y: number; height: number }[];
+    width: number;
+    height: number;
+    railX: number;
+    rightRailX: number;
+  };
+  parsed_sentences: {
+    original: string;
+    inputs: { name: string; original: string }[];
+    outputs: { name: string; original: string }[];
+    actions: { type: string; original: string }[];
+    logic_operators: string[];
+    is_ambiguous: boolean;
+    ambiguity_reason: string;
+  }[];
+}
+
+const PIPELINE_STEPS = [
+  'Preprocessing text...',
+  'Recognizing components...',
+  'Parsing instructions...',
+  'Extracting logic conditions...',
+  'Building intermediate representation...',
+  'Validating logic...',
+  'Generating ladder diagram...',
+];
+
 export default function App() {
   const [mode, setMode] = useState<InputMode>('upload');
   const [audioFile, setAudioFile] = useState<File | null>(null);
   const [recordedBlob, setRecordedBlob] = useState<Blob | null>(null);
   const [transcription, setTranscription] = useState<TranscriptionData | null>(null);
-  const [isProcessing, setIsProcessing] = useState(false);
+  const [isTranscribing, setIsTranscribing] = useState(false);
+  const [ladderResult, setLadderResult] = useState<LadderResult | null>(null);
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [pipelineStep, setPipelineStep] = useState(0);
   const [error, setError] = useState<string | null>(null);
 
   const handleTranscribe = useCallback(async () => {
     const source = mode === 'upload' ? audioFile : recordedBlob;
     if (!source) return;
 
-    setIsProcessing(true);
+    setIsTranscribing(true);
     setError(null);
     setTranscription(null);
+    setLadderResult(null);
 
     const formData = new FormData();
     if (source instanceof File) {
@@ -51,12 +95,43 @@ export default function App() {
     } catch (e) {
       setError(e instanceof Error ? e.message : 'An unexpected error occurred');
     } finally {
-      setIsProcessing(false);
+      setIsTranscribing(false);
     }
   }, [mode, audioFile, recordedBlob]);
 
+  const handleGenerateLadder = useCallback(async (text: string) => {
+    setIsGenerating(true);
+    setError(null);
+    setLadderResult(null);
+    setPipelineStep(0);
+
+    const stepInterval = setInterval(() => {
+      setPipelineStep((s) => Math.min(s + 1, PIPELINE_STEPS.length - 1));
+    }, 400);
+
+    try {
+      const res = await fetch('/api/generate-ladder', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text }),
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => null);
+        throw new Error(body?.detail || `Server error (${res.status})`);
+      }
+      const data: LadderResult = await res.json();
+      setLadderResult(data);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Ladder generation failed');
+    } finally {
+      clearInterval(stepInterval);
+      setIsGenerating(false);
+    }
+  }, []);
+
   const handleReset = useCallback(() => {
     setTranscription(null);
+    setLadderResult(null);
     setError(null);
   }, []);
 
@@ -66,27 +141,33 @@ export default function App() {
     <div className="min-h-screen bg-bg">
       {/* Header */}
       <header className="border-b border-border bg-surface/80 backdrop-blur-sm sticky top-0 z-50">
-        <div className="mx-auto max-w-4xl px-4 sm:px-6 lg:px-8">
+        <div className="mx-auto max-w-5xl px-4 sm:px-6 lg:px-8">
           <div className="flex h-16 items-center gap-3">
             <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-primary text-white">
               <Waves className="h-5 w-5" />
             </div>
             <div>
-              <h1 className="text-lg font-bold tracking-tight text-ink">Voice to Text</h1>
-              <p className="text-xs text-muted">Powered by Whisper Large-v3</p>
+              <h1 className="text-lg font-bold tracking-tight text-ink">PLC Voice Logic</h1>
+              <p className="text-xs text-muted">Voice → Text → Ladder Logic</p>
             </div>
-            <div className="ml-auto flex items-center gap-2 text-xs text-muted">
-              <Cpu className="h-3.5 w-3.5" />
-              <span>Local Processing</span>
+            <div className="ml-auto flex items-center gap-4 text-xs text-muted">
+              <span className="hidden sm:inline-flex items-center gap-1.5">
+                <Cpu className="h-3.5 w-3.5" />
+                Whisper STT
+              </span>
+              <span className="hidden sm:inline-flex items-center gap-1.5">
+                <Zap className="h-3.5 w-3.5" />
+                Rule-Based Engine
+              </span>
             </div>
           </div>
         </div>
       </header>
 
       {/* Main */}
-      <main className="mx-auto max-w-4xl px-4 sm:px-6 lg:px-8 py-8">
+      <main className="mx-auto max-w-5xl px-4 sm:px-6 lg:px-8 py-8 space-y-8">
         {/* Mode Selector */}
-        <div className="flex justify-center mb-8">
+        <div className="flex justify-center">
           <div className="inline-flex rounded-lg border border-border bg-surface p-1 shadow-card">
             <button
               onClick={() => { setMode('upload'); setError(null); }}
@@ -111,8 +192,8 @@ export default function App() {
           </div>
         </div>
 
-        {/* Input Area */}
-        <div className="mb-8">
+        {/* Audio Input */}
+        <div>
           {mode === 'upload' ? (
             <AudioUpload file={audioFile} onFileChange={setAudioFile} />
           ) : (
@@ -122,20 +203,20 @@ export default function App() {
 
         {/* Error */}
         {error && (
-          <div className="mb-6 rounded-lg border border-error/20 bg-error/5 px-4 py-3 text-sm text-error">
+          <div className="rounded-lg border border-error/20 bg-error/5 px-4 py-3 text-sm text-error">
             {error}
           </div>
         )}
 
         {/* Transcribe Button */}
         {!transcription && (
-          <div className="flex justify-center mb-8">
+          <div className="flex justify-center">
             <button
               onClick={handleTranscribe}
-              disabled={!hasAudio || isProcessing}
+              disabled={!hasAudio || isTranscribing}
               className="btn-primary text-base px-8 py-3"
             >
-              {isProcessing ? (
+              {isTranscribing ? (
                 <>
                   <svg className="h-5 w-5 animate-spin" viewBox="0 0 24 24" fill="none">
                     <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
@@ -150,43 +231,83 @@ export default function App() {
           </div>
         )}
 
-        {/* Processing Indicator */}
-        {isProcessing && (
-          <div className="mb-8 card p-6">
+        {/* Transcribing indicator */}
+        {isTranscribing && (
+          <div className="card p-6">
             <div className="flex flex-col items-center gap-4">
               <div className="flex items-center gap-1.5">
                 {Array.from({ length: 5 }).map((_, i) => (
                   <div
                     key={i}
                     className="w-1 rounded-full bg-primary"
-                    style={{
-                      animation: `waveform 1.2s ease-in-out ${i * 0.15}s infinite`,
-                      height: '8px',
-                    }}
+                    style={{ animation: `waveform 1.2s ease-in-out ${i * 0.15}s infinite`, height: '8px' }}
                   />
                 ))}
               </div>
-              <div className="text-center">
-                <p className="text-sm font-medium text-ink">Transcribing audio...</p>
-                <p className="text-xs text-muted mt-1">
-                  This may take a moment depending on the audio length
-                </p>
-              </div>
+              <p className="text-sm font-medium text-ink">Transcribing audio...</p>
             </div>
           </div>
         )}
 
-        {/* Result */}
+        {/* Transcription Result */}
         {transcription && (
-          <TranscriptionResult data={transcription} onReset={handleReset} />
+          <TranscriptionResult
+            data={transcription}
+            onReset={handleReset}
+            onGenerateLadder={handleGenerateLadder}
+            isGenerating={isGenerating}
+          />
+        )}
+
+        {/* Pipeline Processing Status */}
+        {isGenerating && (
+          <div className="card p-6">
+            <h3 className="text-sm font-semibold text-ink mb-4">Processing Pipeline</h3>
+            <div className="space-y-2">
+              {PIPELINE_STEPS.map((step, i) => (
+                <div key={i} className="flex items-center gap-3">
+                  <div className={`h-2 w-2 rounded-full transition-colors ${
+                    i < pipelineStep ? 'bg-success' : i === pipelineStep ? 'bg-primary animate-pulse' : 'bg-border'
+                  }`} />
+                  <span className={`text-xs transition-colors ${
+                    i <= pipelineStep ? 'text-ink' : 'text-muted'
+                  }`}>
+                    {step}
+                  </span>
+                  {i < pipelineStep && <span className="text-[10px] text-success font-medium">Done</span>}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Ladder Result */}
+        {ladderResult && (
+          <div className="space-y-6">
+            {/* Validation */}
+            <ValidationPanel
+              issues={ladderResult.program.issues}
+              rungCount={ladderResult.program.rungs.length}
+            />
+
+            {/* Components */}
+            <ComponentsPanel
+              inputs={ladderResult.program.all_inputs}
+              outputs={ladderResult.program.all_outputs}
+              parsedSentences={ladderResult.parsed_sentences}
+            />
+
+            {/* Diagram */}
+            <LadderDiagram diagram={ladderResult.diagram as never} />
+          </div>
         )}
       </main>
 
       {/* Footer */}
-      <footer className="border-t border-border bg-surface mt-auto">
-        <div className="mx-auto max-w-4xl px-4 sm:px-6 lg:px-8 py-6">
+      <footer className="border-t border-border bg-surface mt-8">
+        <div className="mx-auto max-w-5xl px-4 sm:px-6 lg:px-8 py-6">
           <p className="text-center text-xs text-muted">
-            All audio processing is performed locally using OpenAI Whisper Large-v3. No data is sent to external services.
+            All processing is performed locally. Speech recognition: Whisper. Logic generation: deterministic rule-based engine. Generated logic must be reviewed by qualified personnel before deployment.
           </p>
         </div>
       </footer>

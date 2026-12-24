@@ -8,6 +8,9 @@ import whisper
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+
+from plc import process_text
 
 app = FastAPI(title="Voice-to-Text API", version="1.0.0")
 
@@ -24,13 +27,15 @@ UPLOAD_DIR = Path(__file__).parent / "uploads"
 UPLOAD_DIR.mkdir(exist_ok=True)
 
 model = None
-MODEL_NAME = "large-v3"
+MODEL_NAME = os.environ.get("WHISPER_MODEL", "base")
 
 
 def get_model():
     global model
     if model is None:
+        print(f"Loading Whisper '{MODEL_NAME}' model... (first run downloads it)")
         model = whisper.load_model(MODEL_NAME)
+        print(f"Whisper '{MODEL_NAME}' model loaded and ready.")
     return model
 
 
@@ -133,7 +138,23 @@ async def transcribe(audio: UploadFile = File(...)):
             os.unlink(wav_path)
 
 
+class GenerateRequest(BaseModel):
+    text: str
+
+
+@app.post("/api/generate-ladder")
+async def generate_ladder(req: GenerateRequest):
+    if not req.text or not req.text.strip():
+        raise HTTPException(status_code=400, detail="No text provided")
+
+    try:
+        result = process_text(req.text)
+        return JSONResponse(result)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Ladder generation failed: {str(e)}")
+
+
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run("main:app", host="0.0.0.0", port=8000)
