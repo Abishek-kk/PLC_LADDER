@@ -298,6 +298,16 @@ class TestValidation:
         ambig = [s for s in result["parsed_sentences"] if s.get("is_ambiguous")]
         assert len(ambig) == 0
 
+    @pytest.mark.parametrize("device, advised", [
+        ("the motor", True), ("Motor 1", True), ("Motor 12", True), ("Pump 2", True), ("Conveyor 1", True), ("Fan 3", True),
+        ("Lamp 1", False), ("the lamp", False)])
+    def test_emergency_stop_advice_does_not_depend_on_a_number(self, device, advised):
+        text = f"Turn on {device} when Start is pressed. Turn off {device} when Stop is pressed"
+        def warned(t):
+            return any("no emergency stop circuit" in i["message"] for i in process_text(t)["program"]["issues"])
+        assert warned(text + ".") == advised
+        assert not warned(text + " or the emergency stop is pressed.")
+
     def test_safety_warning_is_advisory_only(self):
         result = process_text("Start the motor when I press Start.")
         prog = result["program"]

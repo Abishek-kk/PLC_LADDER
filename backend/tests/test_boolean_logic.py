@@ -10,7 +10,7 @@ import pytest
 from plc import ir_validator
 from plc.boolean_engine import BlockKind, build_equations
 from plc.boolean_validator import check_equations
-from plc.expressions import (And, Constant, Device, Edge, Equal, Not, NotEqual, Or, TimerDone, all_of, any_of,
+from plc.expressions import (And, Constant, Device, Edge, Equal, Memory, Not, NotEqual, Or, StepActive, TimerDone, all_of, any_of,
                              satisfying_values, equivalent, evaluate, from_paths, negate, paths, to_text, variables)
 from plc.ir_validator import validate_ir
 from plc.pipeline import process_text
@@ -453,6 +453,8 @@ def on_target(target, **new):
 D = {n: Device(id=n) for n in ("START_BUTTON", "STOP_BUTTON", "SENSOR_1", "SENSOR_2", "SENSOR_9", "MOTOR_1")}
 LATCHED = "Start Motor 1 when Start is pressed or Sensor 1 is active and keep it running until Stop is pressed."
 BOTH = "Start Motor 1 when Sensor 1 and Sensor 2 are active."
+DELAYED_SECOND = ("Press Start to run Motor 1. After 5 seconds, start Motor 2. When Sensor 1 detects an object, stop Motor 2. When "
+                  "Sensor 2 is active, turn on the lamp. Press Stop to stop both motors.")
 FAULTS = {
     "missing stop": (LATCHED, on_target("MOTOR_1", blocks=()),
         "does not switch it off in every branch"),
@@ -498,6 +500,14 @@ FAULTS = {
     "output outside its step": (SEQUENCE, on_target("FAN", start=lambda e: any_of([
         e.start, all_of([D["SENSOR_2"], Not(arg=D["STOP_BUTTON"]), Not(arg=Device(id="RESET_BUTTON"))])])),
         "FAN could be on outside its own steps"),
+    "stop signal that acts one scan late": (DELAYED_SECOND, on_target("MOTOR_2", start=StepActive(id="SEQ1_STEP2")),
+        "MOTOR_2 could be on in step 2 although its stop signal is already there"),
+    "output kept off by the wrong signal": (DELAYED_SECOND, on_target(
+        "MOTOR_2", start=And(args=(StepActive(id="SEQ1_STEP2"), Not(arg=D["SENSOR_1"]), Not(arg=D["SENSOR_2"])))),
+        "the change from step 1 to step 2 does not happen as planned"),
+    "no new start after the last step": (DELAYED_SECOND, on_target("SEQ1_START", start=lambda e: all_of([
+        e.start, Not(arg=Memory(id="SEQ1_RUN"))])),
+        "the change from step 3 to step 1 does not happen as planned"),
 }
 
 

@@ -19,7 +19,9 @@ from .expressions import (
     evaluate_partly, literal, negate, paths, signals, substitute, to_text,
 )
 from .ir import CounterType, TimerType
-from .program_ir import ActionType, Counter, ProgramIR, Timer, trigger_expression
+from .program_ir import (
+    ActionType, ConditionKind, Counter, DeviceRole, ProgramIR, SignalState, Timer, condition_expression, trigger_expression,
+)
 from .sequence_engine import Implementation, SequencePlan
 
 
@@ -50,6 +52,7 @@ def check_equations(ir: ProgramIR, equations: list[Equation], sequences: Iterabl
         _check_device(ir, scan, device, report)
         _check_meaning(ir, device, report)
         _check_reachable(scan, device, managed, report)
+    _check_activation(ir, scan, report)
     return report
 
 
@@ -378,6 +381,67 @@ def _check_run_on(scan: Scan, device: str, asked: _Asked, late: str | None, repo
             return
 
 
+# ── Outputs that follow on from an earlier step ──
+
+def _steps_before(ir: ProgramIR, alternative: list[str]) -> list[str]:
+    """The outputs that must run, or must have run, for this alternative of a trigger."""
+    return list(dict.fromkeys(
+        c.source for c in map(ir.condition, alternative) if c.kind == ConditionKind.DEVICE_STATE
+        and ir.device(c.source).role == DeviceRole.OUTPUT and (c.transition or c.state == SignalState.ON)))
+
+
+def _signal_behind(ir: ProgramIR, alternative: list[str]) -> Expression:
+    """The devices that have to do something for this. A count stays reached, so then only what is counted is looked at."""
+    conditions = [ir.condition(c) for c in alternative]
+    counter = next((ir.counter(c.source) for c in conditions if c.kind == ConditionKind.COUNTER_DONE and c.state == SignalState.ON), None)
+    if counter:
+        return trigger_expression(ir, counter.counts)
+    return all_of(trigger_expression(ir, ir.timer(c.source).enabled_by) if c.kind == ConditionKind.LASTED else condition_expression(c)
+                  for c in conditions)
+
+
+def _begins_with(ir: ProgramIR, device: str, seen: tuple[str, ...] = ()) -> list[Expression] | None:
+    """The signals that start the first step before the device. None if the instructions do not say what they are."""
+    found: list[Expression] = []
+    for alternative in [a for o in ir.operations_on(device, ActionType.TURN_ON) for a in ir.signal_trigger(o) or [[]]]:
+        steps = _steps_before(ir, alternative)
+        if not steps:
+            found.append(_signal_behind(ir, alternative))
+        for step in [s for s in steps if s not in (device, *seen)]:
+            earlier = _begins_with(ir, step, (*seen, device))
+            if earlier is None:
+                return None
+            found += earlier
+    return found or None
+
+
+def _check_activation(ir: ProgramIR, scan: Scan, report: LogicReport) -> None:
+    """A timer or a sensor cannot replace the start of the first step.
+
+    Beginning with everything off, this collects what could ever come on although no start signal is given, whatever the other
+    signals do and however much time passes. An output that follows on from an earlier step must not be among it.
+    """
+    for device in [d for d in output_targets(ir) if d in scan.equations and d not in report.failures]:
+        triggers = [a for o in ir.operations_on(device, ActionType.TURN_ON) for a in ir.signal_trigger(o)]
+        begins = _begins_with(ir, device) if any(_steps_before(ir, a) for a in triggers) else None
+        if not begins or TRUE in begins:
+            continue  # it has no earlier step, or the first step begins by itself
+        not_started = negate(scan.ever(any_of(begins)))
+        possible: set[str] = set()
+        while device not in possible:
+            never = [e for t, e in scan.equations.items() if t not in possible]
+            # What a timer or a counter puts out needs that its input has been on at least once.
+            given = {before(e.target): False for e in never} | {f"{e.target} elapsed": False for e in never if e.timer or e.counter}
+            new = {e.target for e in never if scan.find(all_of(
+                [Memory(id=enabled(e.target) if e.timer or e.counter else e.target), not_started]), given) is not None}
+            if not new:
+                break
+            possible |= new
+        if device in possible:
+            report.fail([device], f"it could switch on although {to_text(any_of(begins))} has never been true.",
+                        f"Say which step {device} comes after and what ends that step.")
+
+
 def _check_reachable(scan: Scan, device: str, managed: set[str], report: LogicReport) -> None:
     """An output whose condition also rules it out through other outputs would never switch on."""
     involved, new = set(), {device}
@@ -488,6 +552,18 @@ def _check_sequence(ir: ProgramIR, scan: Scan, plan: SequencePlan, report: Logic
     undisturbed = all_of(negate(scan.ever(when)) for when in [w for _, w in halts] + sum(inhibits.values(), []))
     everything = any_of([bit(run), *(bit(s.id) for s in plan.steps), *map(bit, plan.outputs)])
 
+    def over(step, device: str) -> list[Expression]:
+        """The signals that switch the device off at the end of the step, as far as they can be there before the step begins."""
+        used = [negate(bit(f"{step.id}_USED"))] if f"{step.id}_USED" in scan.equations else []
+        found = []
+        for t in [t for t in step.transitions if not t.timer]:
+            ending = set(step.active_outputs) - set(plan.step(t.to).active_outputs)
+            for when in [trigger_expression(ir, [alternative]) for alternative in t.trigger] if device in ending else []:
+                named = {s.id for s in signals(when)}
+                if not any(isinstance(s, (Edge, CounterDone)) for s in signals(when)) and not named & ending and named - set(plan.outputs):
+                    found.append(all_of([when, *used]))
+        return found
+
     for current in [None, *plan.steps]:
         where = f"step {current.number}" if current else "idle"
         given = {before(run): current is not None, **{before(s.id): s is current for s in plan.steps}}
@@ -504,6 +580,12 @@ def _check_sequence(ir: ProgramIR, scan: Scan, plan: SequencePlan, report: Logic
             if broken:
                 return fail(f"{device} could be on while it must not run", broken)
 
+        for step, device in [(s, d) for s in plan.steps for d in s.active_outputs]:
+            for when in over(step, device):
+                broken = scan.find(all_of([bit(step.id), bit(device), scan.always(when)]), given)
+                if broken:
+                    return fail(f"{device} could be on in step {step.number} although its stop signal is already there", broken)
+
         # What may follow, and what must be true for it.
         following: list[tuple[str, Expression]] = []
         if not current or current is plan.steps[-1] and plan.restart_when_completed and not current.transitions:
@@ -518,7 +600,8 @@ def _check_sequence(ir: ProgramIR, scan: Scan, plan: SequencePlan, report: Logic
 
         def reaches(step_id: str) -> Expression:
             others = [negate(bit(s.id)) for s in plan.steps if s.id != step_id]
-            return all_of([bit(step_id), *others, *map(bit, plan.step(step_id).active_outputs)])
+            step = plan.step(step_id)
+            return all_of([bit(step_id), *others, *(any_of([bit(d), *map(scan.ever, over(step, d))]) for d in step.active_outputs)])
 
         fresh = {before(plan.bit("START_SEEN")): False, **({before(f"{current.id}_USED"): False} if current else {})}
         for to, when in following:

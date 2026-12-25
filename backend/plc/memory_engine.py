@@ -341,7 +341,7 @@ def check_first_scan(equations: list[Equation]) -> dict[str, str]:
 def memory_map(ir: ProgramIR, equations: list[Equation], sequences: Iterable[SequencePlan], rungs: list[Rung],
                power_up: PowerUp = PowerUp.INITIAL_VALUES) -> MemoryMap:
     plans = _built(equations, sequences)
-    readers, followers = _readers(equations), _followers(equations)
+    readers, followers, bits = _readers(equations), _followers(equations), done_bits(equations)
     addresses = {c.name: c.address for r in rungs for c in r.outputs}
     statements = {o.id: o.trace.statements for o in ir.operations}
     elements: list[MemoryElement] = []
@@ -354,8 +354,8 @@ def memory_map(ir: ProgramIR, equations: list[Equation], sequences: Iterable[Seq
         def element(kind: MemoryKind, purpose: str, **parts) -> None:
             elements.append(MemoryElement(**{
                 "id": e.target, "address": addresses.get(e.target, ""), "kind": kind, "owner": owner, "purpose": purpose,
-                "lifetime": Lifetime.LATCHED if e.held else Lifetime.FOLLOWS, "set_when": _set_when(e),
-                "reset_when": _reset_when(e), "retain": e.retain and not e.counter, "read_by": readers[e.target],
+                "lifetime": Lifetime.LATCHED if e.held else Lifetime.FOLLOWS, "set_when": _set_when(e.as_drawn(bits)),
+                "reset_when": _reset_when(e.as_drawn(bits)), "retain": e.retain and not e.counter, "read_by": readers[e.target],
                 "rungs": [r.number for r in own], "operations": list(e.operations), "instructions": list(used), **parts}))
 
         if e.role == Role.MEMORY or e.held:

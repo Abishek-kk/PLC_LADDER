@@ -16,10 +16,12 @@ from typing import Iterable, Optional
 from pydantic import Field
 
 from .binding import looks_like_command
+from .expressions import CounterDone, Edge, signals
 from .ir import ClarificationIssue, CounterType, TimerType
 from .ir_builder import describe_trigger, is_abort, split_device_id, trigger_signature
 from .program_ir import (
     ActionType, Condition, ConditionKind, ControlKind, DeviceRole, Operation, ProgramIR, SignalState, Timer, Trigger, _Strict,
+    trigger_expression,
 )
 
 _ENDS_ON = (ActionType.TURN_OFF, ActionType.RESET)
@@ -64,6 +66,8 @@ class Transition(_Strict):
     timer: Optional[str] = None
     timed_from: list[str] = Field(default_factory=list)  # steps during which the timer runs
     needs_new_signal: bool = False  # in a repeating cycle, last cycle's detection must have cleared first
+    # The part of `trigger` that can already be true when the step begins. Outputs that end with the step stay off then.
+    standing: Trigger = Field(default_factory=list)
     operations: list[str] = Field(default_factory=list)
 
 
@@ -152,6 +156,12 @@ class _Event:
     refs: list[Condition] = field(default_factory=list)    # states of devices in this sequence
     inputs: list[Condition] = field(default_factory=list)  # everything else
     after: _Event | None = None  # the event its timer counts from, when both share one signal
+    before: _Event | None = None  # "after 5 seconds, start A if S": the end of the delay, S only counts after it
+
+    @property
+    def timed(self) -> _Event:
+        """The event that has the delay, if there is one."""
+        return self.before or self
 
     @property
     def starts(self) -> list[str]:
@@ -221,15 +231,30 @@ class _Planner:
         return not ends and any(waits_for_stop(o) for o in self.ir.operations if o.action == ActionType.TURN_ON)
 
     def _conditions(self, op: Operation) -> list[Condition]:
-        ids = dict.fromkeys(c for alternative in self.ir.signal_trigger(op) for c in alternative)
+        ids = dict.fromkeys(c for alternative in self.ir.signal_trigger(op) + self.ir.gate_of(op) for c in alternative)
         return [self.ir.condition(c) for c in ids]
 
     def _links(self, op: Operation) -> list[str]:
         """Outputs this operation follows on from, as opposed to merely running alongside."""
         if (timer := self.ir.timer_of(op)) and timer.type != TimerType.TON:
             return []  # an off-delay or a pulse needs nothing but its own signal
-        return [c.source for c in self._conditions(op)
-                if c.source in self.outputs and (c.transition or self.ir.timer_of(op))]
+        gate = {c for alternative in self.ir.gate_of(op) for c in alternative}
+        found = [c.source for c in self._conditions(op)
+                 if c.source in self.outputs and (c.transition or self.ir.timer_of(op) and c.id not in gate)]
+        if gate or self._own_requirements(op):
+            # "Motor 1 runs while S2 is active": Motor 1 goes on following S2. It begins the steps of the next output, but is none itself.
+            found = [d for d in found if not self._repeats_signals(d)]
+        return found
+
+    def _own_requirements(self, op: Operation) -> bool:
+        """Whether the statement that starts the output also says what must be so while it runs."""
+        return op.action == ActionType.TURN_ON and any(
+            set(o.trace.statements) & set(op.trace.statements) for o in self.ir.operations_on(op.target, ActionType.INHIBIT))
+
+    def _repeats_signals(self, device: str) -> bool:
+        operations = self.ir.operations_on(device)
+        return all(o.action == ActionType.TURN_ON and not self.ir.timer_of(o) for o in operations) and self.ir.lasts_by_itself(
+            [a for o in operations for a in o.trigger], {s.subject for s in self.ir.states if s.held}, (device,))
 
     def groups(self) -> list[list[str]]:
         parent = {o.target: o.target for o in self.process}
@@ -262,19 +287,25 @@ class _Planner:
         return trigger_signature(self.ir, timer.enabled_by) if timer else None
 
     def _events(self, devices: list[str]) -> list[_Event]:
+        def event_of(trigger: Trigger, timer: Timer | None) -> _Event:
+            conditions = [self.ir.condition(c) for c in dict.fromkeys(c for a in trigger for c in a)]
+            return _Event([], trigger, timer, [c for c in conditions if c.source in devices],
+                          [c for c in conditions if c.source not in devices])
+
         events: dict[object, _Event] = {}
         for op in [o for o in self.process if o.target in devices]:
-            event = events.setdefault(self._signature(op), _Event([], self.ir.signal_trigger(op), self.ir.timer_of(op)))
+            event = events.get(self._signature(op)) or event_of(self.ir.signal_trigger(op), self.ir.timer_of(op))
+            if (gate := self.ir.gate_of(op)) and not event.before:
+                delay, event = event, event_of(gate, None)
+                event.before = delay
+            events[self._signature(op)] = event
             event.operations.append(op)
-            for c in self._conditions(op):
-                known = event.refs if c.source in devices else event.inputs
-                if c not in known:
-                    known.append(c)
         for event in events.values():
             # "stop A and start B after 3 seconds" on one signal: B is timed from the step that stops A.
-            event.after = events.get(self._counted_from(event.operations[0])) if event.inputs else None
-            if event.after:
-                event.trigger, event.refs, event.inputs = [], [], []
+            timed = event.timed
+            timed.after = events.get(self._counted_from(event.operations[0])) if timed.inputs else None
+            if timed.after:
+                timed.trigger, timed.refs, timed.inputs = [], [], []
         return list(events.values())
 
     # -- planning ------------------------------------------------------
@@ -283,7 +314,7 @@ class _Planner:
         events = self._events(devices)
         linked = any(self._links(o) for e in events for o in e.operations) or any(
             e.after or e.starts and e.stops for e in events)
-        if len(events) < 2 or not linked:
+        if (len(events) < 2 or not linked) and not any(e.before or self._has_requirement(e) for e in events):
             return
         stops = [o for o in self.aborts if o.target in devices]
         needs_memory = self._needs_memory(events)
@@ -313,17 +344,24 @@ class _Planner:
 
     def _needs_memory(self, events: list[_Event]) -> bool:
         """Whether the outputs alone cannot tell how far the sequence has got."""
-        if any(e.stops for e in events):
+        if any(e.stops or e.before or self._has_requirement(e) for e in events):
             return True
         started = [d for e in events for d in e.starts]
         return len(started) != len(set(started)) or self._drops_out(events)
 
+    def _has_requirement(self, event: _Event) -> bool:
+        """'After 5 seconds, start A only if S': S keeps A off, but the 5 seconds go on without it. With A off, only a step can tell
+        whether they are over. An output that merely follows a sensor remembers nothing, so there S also ends the delay."""
+        stored = event.refs or any("BUTTON" in d for c in event.inputs for d in self._devices_of(c)) or any(
+            self.ir.operations_on(d, *_ENDS_ON) for d in event.starts)
+        return bool(event.timer and stored) and any(map(self._own_requirements, event.operations))
+
     def _drops_out(self, events: list[_Event]) -> bool:
         """Whether a button starts a device that later steps need, but nothing keeps it on after the press."""
         for e in events:
-            momentary = any("BUTTON" in d for c in e.inputs for d in self._devices_of(c))
+            momentary = any("BUTTON" in d for c in e.timed.inputs for d in self._devices_of(c))
             unheld = {d for d in e.starts if not ((s := self.ir.on_state(d)) and s.held and not s.reading)}
-            followed = any(later.after is e or any(r.source in unheld for r in later.refs) for later in events)
+            followed = any(later.timed.after is e or any(r.source in unheld for r in later.timed.refs) for later in events)
             if momentary and followed:
                 return True
         return False
@@ -350,15 +388,15 @@ class _Planner:
             if state and state.while_conditions:
                 raise _NotOneChain(f"{d} runs only while another condition is true.")
         for e in events:
-            if e.timer and e.timer.type != TimerType.TON:
-                raise _NotOneChain(f"it contains a {e.timer.type.value} timer.")
-            refs = [{c for c in alternative if self.ir.condition(c).source in devices} for alternative in e.trigger]
+            if e.timed.timer and e.timed.timer.type != TimerType.TON:
+                raise _NotOneChain(f"it contains a {e.timed.timer.type.value} timer.")
+            refs = [{c for c in alternative if self.ir.condition(c).source in devices} for alternative in e.timed.trigger]
             if any(r != refs[0] for r in refs):
                 raise _NotOneChain("one step can follow several different steps.")
 
         first = self._first(events)
         for e in events:
-            if e is not first and not (e.trigger or e.after):
+            if e is not first and not (e.timed.trigger or e.timed.after):
                 raise _Impossible(f"nothing says when the step for {_names(e.starts + e.stops)} should happen "
                                   f"({'; '.join(o.trace.normalized for o in e.operations)}).",
                                   "Give the command a condition or a time.")
@@ -376,16 +414,16 @@ class _Planner:
         return drafts
 
     def _first(self, events: list[_Event]) -> _Event:
-        roots = [e for e in events if not e.refs and not e.stops and not e.after]
-        stop_only = [d for e in events if not e.refs and not e.after for d in e.stops]
+        roots = [e for e in events if not e.timed.refs and not e.stops and not e.timed.after]
+        stop_only = [d for e in events if not e.timed.refs and not e.timed.after for d in e.stops]
         if not roots and stop_only:
             raise _NotOneChain(f"nothing starts {_names(stop_only)}.")
         if not roots:
-            waits = "; ".join(f"{_names(e.starts or e.stops)} waits for {describe_trigger(self.ir, e.trigger)}"
+            waits = "; ".join(f"{_names(e.starts or e.stops)} waits for {describe_trigger(self.ir, e.timed.trigger)}"
                               for e in events)
             raise _Impossible(f"the sequence can never start ({waits}).",
                               "Say which button or sensor starts the first step.")
-        with_start = [e for e in roots if any(split_device_id(d)[0] == "START_BUTTON" for c in e.inputs for d in self._devices_of(c))]
+        with_start = [e for e in roots if any(split_device_id(d)[0] == "START_BUTTON" for c in e.timed.inputs for d in self._devices_of(c))]
         return (with_start or roots)[0]
 
     @staticmethod
@@ -394,6 +432,8 @@ class _Planner:
         return since[event.after] if event.after else max((since[c.source] for c in event.refs), default=None)
 
     def _enter(self, drafts: list[_Draft], since: dict[object, int], event: _Event) -> None:
+        if event.before and event.before.timer.id not in since:
+            self._enter(drafts, since, event.before)  # the delay ends in a step of its own, which waits for the rest
         on = list(drafts[-1].on) if drafts else []
         count, seconds = drafts[-1].entered if drafts else (0, 0.0)
         if event.timer and (event.inputs or not drafts):
@@ -423,6 +463,8 @@ class _Planner:
                 on.remove(op.target)
             since[op.target] = len(drafts)
         since[event] = len(drafts)
+        if event.timer:
+            since[event.timer.id] = len(drafts)
         drafts.append(_Draft(list(event.operations), on, event, entered=entered))
 
     def _next(self, drafts: list[_Draft], since: dict[object, int], remaining: list[_Event]) -> _Event | None:
@@ -434,13 +476,19 @@ class _Planner:
         def has_effect(e: _Event) -> bool:
             return any(d not in on for d in e.starts) or any(d in on for d in e.stops)
 
-        ready = [e for e in remaining if has_effect(e) and all(holds(c) for c in e.refs)
-                 and (not e.after or e.after in since)]
-        external = [e for e in ready if e.inputs or not e.refs and not e.after]
-        timed = [e for e in ready if e not in external and e.timer]
-        immediate = [e for e in ready if e not in external and not e.timer]
+        def still_waits(e: _Event) -> bool:
+            return bool(e.timer or e.before and e.before.timer.id not in since)
+
+        ready = [e for e in remaining if has_effect(e) and all(holds(c) for c in e.refs + e.timed.refs)
+                 and (not e.timed.after or e.timed.after in since)]
+        external = [e for e in ready if e.inputs or e.timed.inputs or not e.timed.refs and not e.timed.after]
+        timed = [e for e in ready if e not in external and still_waits(e)]
+        immediate = [e for e in ready if e not in external and e not in timed]
         if immediate:
             return immediate[0]
+        if timed and external:
+            soonest = min(self._due(drafts, since, e) for e in timed)
+            external = [e for e in external if e.timed.inputs or not still_waits(e) or self._due(drafts, since, e) < soonest]
         if timed and external:
             raise _NotOneChain(f"the timed step for {_names(timed[0].starts + timed[0].stops)} and the signal from "
                                f"{_names(d for c in external[0].inputs for d in self._devices_of(c))} can come in either order.")
@@ -458,10 +506,10 @@ class _Planner:
     def _due(self, drafts: list[_Draft], since: dict[object, int], event: _Event) -> float:
         """Seconds from now until the timer of `event` is done."""
         count, now = drafts[-1].entered
-        anchor_count, begun = drafts[self._anchor(since, event)].entered
+        anchor_count, begun = drafts[self._anchor(since, event.timed)].entered
         if anchor_count != count:
             raise _NotOneChain("a timer runs across a step of unknown length.")
-        left = begun + event.timer.preset - now
+        left = begun + event.timed.timer.preset - now
         if left < 0:
             raise _NotOneChain("a timer would already be done before the step it belongs to.")
         return left
@@ -475,7 +523,7 @@ class _Planner:
 
         for e in remaining:
             who = _names(e.starts + e.stops)
-            never = next((c for c in e.refs if not reached(c)), None)
+            never = next((c for c in e.refs + e.timed.refs if not reached(c)), None)
             if never:
                 word = "start" if never.state == SignalState.ON else "stop"
                 by_stop = [o for o in self.aborts if o.target == never.source and word == "stop"]
@@ -487,7 +535,7 @@ class _Planner:
                 raise _Impossible(f"the step for {who} can never be reached: it waits for {never.source} to {word}, "
                                   f"but no earlier step makes it {word}.",
                                   f"Say what makes {never.source} {word}.", only_step=True)
-            if any((c.source in drafts[-1].on) != (c.state == SignalState.ON) for c in e.refs):
+            if any((c.source in drafts[-1].on) != (c.state == SignalState.ON) for c in e.refs + e.timed.refs):
                 raise _NotOneChain(f"the step for {who} depends on a device that has already changed by then.")
             raise _Impossible(f"the step for {who} would change nothing at its place in the sequence "
                               f"({'; '.join(o.trace.normalized for o in e.operations)}).",
@@ -516,7 +564,8 @@ class _Planner:
             id=plan_id, outputs=devices, start=start, permissives=self._permissives(drafts), stop=stop, reset=reset,
             implementation=Implementation.STEP_BITS if needs_memory else Implementation.DEVICE_LOGIC,
             safe_state={d: "OFF" for d in devices}, repeat=repeat, steps=steps,
-            restart_when_completed=not stop or not drafts[-1].on or ControlKind.RESTART in kinds,
+            # After the last step a new start begins again. Not if it would switch off what is meant to run until Stop.
+            restart_when_completed=not stop or set(drafts[-1].on) <= set(drafts[0].on) or ControlKind.RESTART in kinds,
             stop_operations=[o.id for o in stops + resets])
         plan.states = self._state_rules(plan)
         self._check_restart(plan)
@@ -628,7 +677,8 @@ class _Planner:
             transitions.append(Transition(
                 to=step_id(target), trigger=draft.exit_trigger, timer=timer.id if timer else None,
                 timed_from=[step_id(i) for i in range(draft.timed_from, index + 1)] if timer else [],
-                condition=self._condition_text(draft), operations=[o.id for o in draft.exit.operations]))
+                condition=self._condition_text(draft), operations=[o.id for o in draft.exit.operations],
+                standing=[] if timer else self._standing(draft.exit_trigger, set(draft.on) - set(drafts[target].on), devices)))
         entry = "the sequence starts" if index == 0 else self._condition_text(drafts[index - 1])
         start = describe_trigger(self.ir, drafts[0].entry.trigger)
         if index == 0:
@@ -648,6 +698,15 @@ class _Planner:
             transitions=transitions,
             on_stop=(f"{_names(devices)} OFF, timers {'and counters ' if counters else ''}cleared, "
                      + ("ABORTED" if draft.exit else "IDLE")) if has_stop else "no Stop command was given")
+
+    def _standing(self, trigger: Trigger, ending: set[str], devices: list[str]) -> Trigger:
+        """A sensor can be on before the step begins. A change cannot, a count begins with its step, and what the
+        sequence itself switches is no signal from outside."""
+        def stands(alternative: list[str]) -> bool:
+            found = list(signals(trigger_expression(self.ir, [alternative])))
+            return not any(isinstance(s, (Edge, CounterDone)) or s.id in ending for s in found) \
+                and any(s.id not in devices for s in found)
+        return [a for a in trigger if ending and stands(a)]
 
     def _devices_of(self, c: Condition) -> list[str]:
         """The device a condition is about; for a finished counter the devices it counts."""
@@ -710,6 +769,14 @@ class _Planner:
                     f"'{describe_trigger(self.ir, self.ir.device_trigger(operations[0]))}' is only said to stop "
                     f"{_names(named)}. Because it interrupts the sequence, {_names(unnamed)} is switched off too.",
                     "Say so explicitly if another device must keep running.")
+        for i, draft in enumerate(drafts):
+            pressed = [o for o in draft.operations if o.action in _ENDS_ON and is_abort(self.ir, o)]
+            started = [d for later in drafts[i:] for d in later.on if d not in drafts[i - 1].on] if i and pressed else []
+            if started:
+                self.report.warn(
+                    f"{_names(started)} starts after {describe_trigger(self.ir, pressed[0].trigger)}, because the instructions name it "
+                    f"after the step in which that stops {_names(o.target for o in pressed)}.",
+                    "If it must stop everything instead, say 'Stop everything when Stop is pressed' as the last instruction.")
         if any(split_device_id(self.ir.condition(c).source)[0] == "EMERGENCY_STOP" for a in plan.stop for c in a):
             self.report.warn(
                 "The emergency stop in this ladder only cancels the sequence. It does not replace a safety-rated "

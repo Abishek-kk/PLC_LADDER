@@ -327,7 +327,125 @@ def test_scenario_rungs():
     assert rungs["SEQ1_RUN"] == "/STOP_BUTTON [SEQ1_START | SEQ1_RUN]"
     assert rungs["SEQ1_STEP1_TIME"] == "SEQ1_STEP1 MOTOR_1"
     assert rungs["SEQ1_STEP2"] == "SEQ1_RUN /SEQ1_STEP3 [SEQ1_STEP1 SEQ1_STEP1_TIME | SEQ1_STEP2]"
-    assert (rungs["MOTOR_1"], rungs["MOTOR_2"]) == ("SEQ1_RUN", "SEQ1_STEP2")
+    assert (rungs["MOTOR_1"], rungs["MOTOR_2"]) == ("SEQ1_RUN", "SEQ1_STEP2 /SENSOR_1")
+
+
+def test_scenario_tables_use_the_names_on_the_rungs():
+    result = process_text(SCENARIO)
+    timer, = result["timers_counters"]
+    assert timer["outputs"] == ["MOTOR_2"], "a later Start switches Motor 1 on again, not the timer"
+    memory = {m["id"]: m["set_when"] for m in result["memory"]["elements"]}
+    assert memory["SEQ1_STEP2"] == "SEQ1_STEP1 AND SEQ1_STEP1_TIME"
+    assert memory["SEQ1_STEP1_TIME"] == "TMR1.DONE"
+
+
+def test_what_the_sequence_switches_itself_is_no_signal_that_is_already_there():
+    rungs = rungs_of(process_text("Press Start to run Motor 1. After 5 seconds, start Motor 2. When Motor 2 starts, stop Motor 1. "
+                                  "Press Stop to stop both motors."))
+    assert rungs["MOTOR_1"] == "[SEQ1_STEP1 | SEQ1_STEP2]"
+
+
+# A device that starts after a delay, and the signal that stops it: how the signal is given and cleared, and what keeps running.
+STOPPED_BY = {
+    "a sensor": (SCENARIO, {"SENSOR_1": True}, {"SENSOR_1": False}, "MOTOR_2", {"MOTOR_1"}),
+    "other devices and words": (
+        "Press Start to turn on the fan. After 4 seconds, switch on the pump. When the level sensor is high, switch off the "
+        "pump. Press Stop to stop everything.", {"LEVEL_HIGH": True}, {"LEVEL_HIGH": False}, "PUMP", {"FAN"}),
+    "a sensor that goes off": (
+        "Press Start to run Motor 1. After 5 seconds, start Motor 2. When Sensor 1 is not active, stop Motor 2. Press Stop to "
+        "stop everything.", {"SENSOR_1": False}, {"SENSOR_1": True}, "MOTOR_2", {"MOTOR_1"}),
+    "either of two sensors": (
+        "Press Start to run Motor 1. After 5 seconds, start Motor 2. When Sensor 1 or Sensor 2 is active, stop Motor 2. Press "
+        "Stop to stop everything.", {"SENSOR_2": True}, {"SENSOR_2": False}, "MOTOR_2", {"MOTOR_1"}),
+    "a sensor while another motor runs": (
+        "Press Start to run Motor 1. After 5 seconds, start Motor 2. Stop Motor 2 when Sensor 1 is active and Motor 1 is "
+        "running. Press Stop to stop everything.", {"SENSOR_1": True}, {"SENSOR_1": False}, "MOTOR_2", {"MOTOR_1"}),
+    "a sensor that has been on for some time": (
+        "Press Start to run Motor 1. After 5 seconds, start Motor 2. After Sensor 1 has been active for 2 seconds, stop Motor 2. "
+        "Press Stop to stop everything.", {"SENSOR_1": True}, {"SENSOR_1": False}, "MOTOR_2", {"MOTOR_1"}),
+}
+
+
+def on_in_any_scan(plc: Program, seconds: float, **signals: bool) -> set[str]:
+    """The outputs that are on after at least one scan of 10 ms. A pulse of a single scan counts."""
+    seen = set()
+    for _ in range(round(seconds * 100)):
+        seen |= plc.scan(0.01, **signals)[1] & plc.outputs
+    return seen
+
+
+@pytest.mark.parametrize("style", STYLES)
+@pytest.mark.parametrize("case", STOPPED_BY)
+def test_stop_signal_that_is_already_there_keeps_the_device_off(case, style):
+    text, given, cleared, device, others = STOPPED_BY[case]
+    plc = Program(text, style)
+    plc.run(**cleared)
+    plc.press("START_BUTTON")
+    assert plc.run(1) == others
+    assert on_in_any_scan(plc, 9, **given) == others, f"{device} must not switch on, not even for one scan"
+    assert on_in_any_scan(plc, 9, **cleared) == others, f"{device} must not come on later by itself"
+    assert plc.run(STOP_BUTTON=True) == set()
+    assert on_in_any_scan(plc, 9, STOP_BUTTON=False) == set()
+
+
+@pytest.mark.parametrize("style", STYLES)
+@pytest.mark.parametrize("case", STOPPED_BY)
+def test_stop_signal_that_comes_later_switches_the_device_off(case, style):
+    text, given, cleared, device, others = STOPPED_BY[case]
+    plc = Program(text, style)
+    plc.run(**cleared)
+    plc.press("START_BUTTON")
+    assert plc.run(8) == others | {device}
+    assert plc.run(2.5, **given) == others
+    assert on_in_any_scan(plc, 9, **cleared) == others
+    assert plc.run(STOP_BUTTON=True) == set()
+
+
+@pytest.mark.parametrize("style", STYLES)
+def test_what_starts_with_the_stop_signal_still_starts(style):
+    plc = Program(SEQUENCE, style)
+    plc.run(SENSOR_1=True)
+    assert "CONVEYOR" not in on_in_any_scan(plc, 0.1, START_BUTTON=True), "the part is already there"
+    assert plc.run(1) == {"CYLINDER"}
+    plc = Program("Press Start to run Motor 1 for 3 seconds. Then run Motor 2 until Sensor 1 is active. Then run Motor 3 for 4 "
+                  "seconds. Press Stop to stop everything.", style)
+    plc.run(SENSOR_1=True)
+    plc.press("START_BUTTON")
+    assert on_in_any_scan(plc, 6) == {"MOTOR_1", "MOTOR_3"}, "Motor 2 has nothing to do, Motor 3 follows at once"
+
+
+@pytest.mark.parametrize("style", STYLES)
+def test_only_a_state_can_be_there_already(style):
+    """An edge or a count needs something to happen while the device runs. A sensor that is simply on does not stop it."""
+    text = "Press Start to run Motor 1. After 5 seconds, start Motor 2. {} stop Motor 2. Press Stop to stop everything."
+    for stop, events in (("On the rising edge of Sensor 1,", 1), ("When 2 boxes are counted by Sensor 1,", 2)):
+        plc = Program(text.format(stop), style)
+        plc.run(SENSOR_1=True)
+        plc.press("START_BUTTON")
+        assert plc.run(8) == {"MOTOR_1", "MOTOR_2"}, stop
+        for _ in range(events):
+            plc.run(0.2, SENSOR_1=False)
+            plc.run(0.2, SENSOR_1=True)
+        assert plc.run(1) == {"MOTOR_1"}, stop
+
+
+@pytest.mark.parametrize("style", STYLES)
+def test_stop_resets_the_timer_and_a_new_start_begins_again(style):
+    """Stop in every phase: during the delay, with both motors on, and after the sensor has stopped Motor 2."""
+    plc = Program(SCENARIO, style)
+    for phase in (("wait", 3), ("both", 6), ("stopped by the sensor", 6)):
+        plc.press("START_BUTTON")
+        plc.run(phase[1])
+        if phase[0].startswith("stopped"):
+            assert plc.press("SENSOR_1") == {"MOTOR_1"}
+        assert not plc.scan(0.01, STOP_BUTTON=True)[1] & plc.outputs, phase
+        plc.scan(0.01)
+        assert plc.pins("TMR1")["ET"] == 0 and not plc.pins("TMR1")["Q"], phase
+        assert plc.run(9, STOP_BUTTON=False) == set()
+        assert plc.press("START_BUTTON") == {"MOTOR_1"}
+        assert plc.run(4.7) == {"MOTOR_1"}, "the whole 5 s count again"
+        assert plc.run(0.6) == {"MOTOR_1", "MOTOR_2"}
+        plc.press("STOP_BUTTON")
 
 
 @pytest.mark.parametrize("style", STYLES)
@@ -741,6 +859,34 @@ def test_browser_shows_the_same_ladder():
                 assert word in svg
         count = len(rungs)
         assert ("The rung matches its Boolean equation" if count == 1 else f"All {count} rungs match") in page
+
+
+def test_rung_text_uses_the_names_on_its_contacts(results):
+    words = {"AND", "OR", "NOT", "TON", "TOF", "TP", "RISING", "FALLING"}
+    for text, result in results.items():
+        for rung in result["program"]["rungs"]:
+            counter = rung["logic"]["counter"]
+            drawn = signals_of(rung["network"]) | (signals_of(counter["reset"]) if counter and counter["reset"] else set())
+            logic = re.split(" = | WHEN ", rung["expression"], maxsplit=1)[1]
+            assert set(re.findall(r"[A-Z][A-Z0-9_.]+", logic)) - words <= drawn, (text, rung["expression"], drawn)
+
+
+def test_timer_rung_names_the_sentence_with_its_time(results):
+    checked = 0
+    for text, result in results.items():
+        for row in result["timers_counters"]:
+            rung = next(r for r in result["program"]["rungs"] if r["outputs"][0]["name"] == row["drives"])
+            if row["kind"] == "TIMER" and row["step"]:
+                assert any(row["text"] in i["text"] for i in rung["instructions"]), (text, row["text"], rung["instructions"])
+                checked += 1
+    assert checked > 50
+
+
+def test_an_input_carries_no_contact_type(results):
+    """NO or NC belongs to a contact on a rung. On an input it would look like the wiring of the button."""
+    for result in results.values():
+        for component in result["program"]["all_inputs"] + result["program"]["all_outputs"]:
+            assert set(component) == {"name", "type", "address", "description"}
 
 
 def test_checker_and_api_agree_on_the_number_of_rungs(results):

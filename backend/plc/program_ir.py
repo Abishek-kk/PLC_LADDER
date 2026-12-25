@@ -242,13 +242,32 @@ class ProgramIR(_Strict):
                 return self.timer(cond.source)
         return None
 
+    def gate_of(self, op: Operation) -> Trigger:
+        """What must also be true when the delay of the operation is over: 'after 5 seconds, start A if S is active'."""
+        found = [[c for c in a if self.condition(c).kind != ConditionKind.TIMER_DONE] for a in op.trigger]
+        return found if self.timer_of(op) and all(found) else []
+
+    def lasts_by_itself(self, trigger: Trigger, held: set[str], seen: tuple[str, ...] = ()) -> bool:
+        """Whether a trigger consists of sensors, and of outputs that only repeat sensors ("Motor 1 runs while Sensor 1 is active").
+        A button is only pressed for a moment, and an output that is held or stopped by something else stores its state."""
+        for c in [self.condition(c) for alternative in trigger for c in alternative]:
+            if c.kind != ConditionKind.DEVICE_STATE or c.edge or "BUTTON" in c.source or c.source in seen:
+                return False
+            if self.device(c.source).role == DeviceRole.INPUT:
+                continue
+            operations = self.operations_on(c.source)
+            if c.source in held or any(o.action != ActionType.TURN_ON or self.timer_of(o) for o in operations) \
+                    or not self.lasts_by_itself([a for o in operations for a in o.trigger], held, (*seen, c.source)):
+                return False
+        return True
+
     def lasting_in(self, trigger: Trigger) -> list[Timer]:
         """The timers that measure how long a condition of the trigger has lasted. They belong to the condition, not to an output."""
         conditions = [self.condition(c) for alternative in trigger for c in alternative]
         return [self.timer(i) for i in dict.fromkeys(c.source for c in conditions if c and c.kind == ConditionKind.LASTED)]
 
     def lasting_of(self, op: Operation) -> list[Timer]:
-        return self.lasting_in(self.signal_trigger(op))
+        return self.lasting_in(self.signal_trigger(op) + self.gate_of(op))
 
     def blocks_of(self, op: Operation) -> list[Timer | Counter]:
         """Every timer and counter that the operation waits for."""
@@ -261,10 +280,10 @@ class ProgramIR(_Strict):
 
     def counters_of(self, op: Operation) -> list[Counter]:
         """The counters the operation waits for, also those that a delay is counted from."""
-        return self.counters_in(self.signal_trigger(op))
+        return self.counters_in(self.signal_trigger(op) + self.gate_of(op))
 
     def signal_trigger(self, op: Operation) -> Trigger:
-        """What makes the operation happen, or starts its delay: states of devices and finished counters."""
+        """What makes the operation happen, or starts its delay: states of devices and finished counters. See also `gate_of`."""
         timer = self.timer_of(op)
         return timer.enabled_by if timer else op.trigger
 
@@ -276,7 +295,7 @@ class ProgramIR(_Strict):
                 return self.timer(c.source).enabled_by or [[]]
             return self.counter(c.source).counts or [[]] if c.kind == ConditionKind.COUNTER_DONE else [[cid]]
         found: Trigger = []
-        for alternative in self.signal_trigger(op):
+        for alternative in [a + g for a in self.signal_trigger(op) or [[]] for g in self.gate_of(op) or [[]]]:
             for choice in product(*map(behind, alternative)):
                 ids = list(dict.fromkeys(c for part in choice for c in part))
                 if ids and ids not in found:

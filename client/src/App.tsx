@@ -26,8 +26,8 @@ interface LadderResult {
   program: {
     title: string;
     rungs: unknown[];
-    all_inputs: { name: string; type: string; contact: string; address: string; description: string }[];
-    all_outputs: { name: string; type: string; contact: string; address: string; description: string }[];
+    all_inputs: { name: string; type: string; address: string; description: string }[];
+    all_outputs: { name: string; type: string; address: string; description: string }[];
     issues: { message: string; severity: string; suggestion: string }[];
   };
   diagram: DiagramData;

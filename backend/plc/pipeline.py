@@ -10,7 +10,7 @@ from .program_ir import DeviceRole, ProgramIR
 from .binding import WHOLE_PROCESS
 from .context_engine import enrich_instructions
 from .counting import mentions_counting
-from .durations import is_wait
+from .durations import begins_with_delay, is_wait
 from .ir_builder import build_ir, relationship_graph
 from .ir_validator import IRReport, validate_ir, withhold_rungs
 from .logic_engine import assign_addresses, draw_rungs
@@ -196,7 +196,7 @@ def _merge_trigger_with_target(instructions: list[ParsedInstruction | None]) -> 
             other = instructions[j]
             if other is None:
                 continue
-            if other.outputs and not other.inputs:
+            if other.outputs and (not other.inputs or begins_with_delay(other.original)):
                 _absorb_into(inst, other)
                 instructions[j] = None
                 break

@@ -74,7 +74,6 @@ class LogicType(str, Enum):
 class PLCComponent(BaseModel):
     name: str
     type: ComponentType
-    contact: ContactType = ContactType.NO
     address: str = ""
     description: str = ""
 
@@ -82,7 +81,9 @@ class PLCComponent(BaseModel):
 # ── What a rung conducts through ──
 
 class Contact(PLCComponent):
+    """NO or NC is how this rung reads the device. It says nothing about how a button is wired."""
     kind: Literal["CONTACT"] = "CONTACT"
+    contact: ContactType = ContactType.NO
 
 
 class Series(BaseModel):

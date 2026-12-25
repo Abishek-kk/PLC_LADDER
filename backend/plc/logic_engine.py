@@ -96,13 +96,14 @@ class _Drawer:
             type=_logic_type(e, start), latching=e.held, timer=self._timer(e), counter=self._counter(e),
             start_conditions=_names(start) if start else [], stop_conditions=_names(permits) if e.stops else [])
 
+        written = e.as_drawn(self.done_bits)
         if self.latching == LatchStyle.SET_RESET and e.held and start:
             # The (R) rung comes directly after the (S) rung, so the stop wins when both conduct.
             title = e.title.removesuffix(" with seal-in")
-            self._add(e, logic, start, f"{title}: set", f"SET {e.target} WHEN {to_text(e.start)}", CoilType.SET)
+            self._add(e, logic, start, f"{title}: set", f"SET {e.target} WHEN {to_text(written.start)}", CoilType.SET)
             if blocks:
                 self._add(e, logic, _parallel(self._network(b) for b in blocks), f"{title}: reset",
-                          f"RESET {e.target} WHEN {' OR '.join(to_text(b.when, 'OR') for b in e.blocks)}", CoilType.RESET)
+                          f"RESET {e.target} WHEN {' OR '.join(to_text(b.when, 'OR') for b in written.blocks)}", CoilType.RESET)
             return
 
         # What must not be bypassed comes first, in series with every way of switching on.
@@ -110,7 +111,7 @@ class _Drawer:
                        key=lambda item: not isinstance(item, Contact))
         on = [start] if start else []
         on += [self._contact(e.target)] if e.held else []
-        self._add(e, logic, _series([*first, _parallel(on) if on else Series()]), e.title, e.text)
+        self._add(e, logic, _series([*first, _parallel(on) if on else Series()]), e.title, written.text)
 
     def _add(self, e: Equation, logic: LogicBlock, network: Network, title: str, expression: str,
              coil: CoilType = CoilType.NORMAL) -> None:

@@ -57,6 +57,7 @@ class ParsedInstruction:
     execution_order: int = 0
     depends_on_output: str = ""
     depends_on_contact: str = "NO"
+    earlier_output: str = ""  # of the step before "after 5 seconds, ... if Sensor 1 is active": what the delay may count from
     is_sequence_step: bool = False
     sources: list[tuple[int, str]] = field(default_factory=list)  # (order, text) of merged sentences
 

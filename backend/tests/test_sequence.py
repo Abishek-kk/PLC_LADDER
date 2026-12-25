@@ -69,6 +69,17 @@ class Machine(Ladder):
             self.history.append(self.state)
 
 
+    def expected(self, before: int) -> set[str]:
+        """The outputs of the active step. In its first scan its end signal may already be there: what ends with it stays off."""
+        step = self.plan.steps[self.step - 1]
+        active, conditions = set(step.active_outputs), {c["id"]: c for c in self.result["ir"]["conditions"]}
+        for t in step.transitions if self.step != before and not self.on.get(f"{step.id}_USED") else []:
+            if not t.timer and any(all(self.on.get(conditions[c]["source"], False) == (conditions[c]["state"] == "ON")
+                                       for c in alternative) for alternative in t.trigger):
+                active &= set(self.plan.step(t.to).active_outputs)
+        return active
+
+
 def plan_of(text: str) -> SequencePlan:
     return Machine(text).plan
 
@@ -247,6 +258,42 @@ def test_11_repeated_start_is_ignored():
         assert plc.press("START_BUTTON") == {"PUMP", "FAN"}
         assert plc.step == 2
     assert plc.run(2.2) == {"FAN"}, "a new press must not restart the delay"
+
+
+FINISHED = ("Press Start to run Motor 1. After 5 seconds, start Motor 2. When Sensor 1 detects an object, stop Motor 2 but keep "
+            "Motor 1 running." + STOP)
+
+
+def test_a_new_start_after_the_last_step_begins_again():
+    """Sensor 1 has ended the sequence, Motor 1 still runs. Start needs no Stop first, and Motor 1 never switches off."""
+    plc = Machine(FINISHED)
+    for _ in range(3):
+        for plc.on["START_BUTTON"] in (True, False):
+            for _ in range(5):
+                plc._scan(0.01)
+                assert plc.on["MOTOR_1"], "Motor 1 must run on without a gap"
+                assert plc.step == 1
+        assert plc.run(4.7) == {"MOTOR_1"}, "the whole delay counts again"
+        assert (plc.run(0.6), plc.step) == ({"MOTOR_1", "MOTOR_2"}, 2)
+        assert (plc.press("SENSOR_1"), plc.step) == ({"MOTOR_1"}, 3)
+        assert plc.run(30) == {"MOTOR_1"}, "nothing begins again without Start"
+
+
+def test_a_new_start_while_the_steps_run_changes_nothing():
+    plc = Machine(FINISHED)
+    plc.press("START_BUTTON")
+    plc.run(3)
+    assert (plc.press("START_BUTTON"), plc.step) == ({"MOTOR_1"}, 1)
+    assert plc.run(2.3) == {"MOTOR_1", "MOTOR_2"}, "the press must not restart the delay"
+    assert (plc.press("START_BUTTON"), plc.step) == ({"MOTOR_1", "MOTOR_2"}, 2)
+
+
+def test_a_new_start_never_switches_off_what_runs_until_stop():
+    plc = Machine("Press Start to run Motor 1. After 5 seconds, start Motor 2. After 5 seconds, start Motor 3." + STOP)
+    assert not plc.plan.restart_when_completed
+    plc.press("START_BUTTON")
+    assert plc.run(11) == {"MOTOR_1", "MOTOR_2", "MOTOR_3"}
+    assert plc.press("START_BUTTON") == {"MOTOR_1", "MOTOR_2", "MOTOR_3"}
 
 
 def test_start_held_down_runs_the_sequence_once():
@@ -538,7 +585,7 @@ def test_random_operation_never_breaks_the_sequence(text):
     rng = random.Random(7)
     plc = Machine(text)
     inputs = [d["id"] for d in plc.result["ir"]["devices"] if d["role"] == "INPUT"]
-    reached = set()
+    reached, before = set(), 0
     for _ in range(1500):
         name = rng.choice(inputs)
         plc.on[name] = not plc.on.get(name, False)
@@ -550,6 +597,6 @@ def test_random_operation_never_breaks_the_sequence(text):
             if plc.on.get("STOP_BUTTON"):
                 assert not any(plc.on[d] for d in plc.plan.outputs)
             elif plc.step:
-                active = set(plc.plan.steps[plc.step - 1].active_outputs)
-                assert {d for d in plc.plan.outputs if plc.on[d]} == active
+                assert {d for d in plc.plan.outputs if plc.on[d]} == plc.expected(before)
+            before = plc.step
     assert reached == {0, *(s.number for s in plc.plan.steps)}, "the random run must visit every step"

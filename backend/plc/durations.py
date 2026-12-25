@@ -309,6 +309,13 @@ def split_schedule(sentence: str) -> list[str]:
     return parts if len(parts) > 1 and all(timed) and all(follows) else [sentence]
 
 
+def begins_with_delay(sentence: str) -> bool:
+    """'After 5 seconds, start A if S', '5 seconds later, start A': it does not say itself what the time counts from."""
+    first = min(find_durations(sentence.lower()), key=lambda d: d.start, default=None)
+    return bool(first) and bool(re.fullmatch(r"(?:(?:and|then|after|wait(?:\s+for)?|an?|another|further|delay\s+of)\s+)*", sentence[:first.start].lower())) \
+        and not re.match(r"\s*(?:after|from|once)\b", sentence[first.end:].lower())
+
+
 def is_wait(sentence: str) -> bool:
     """'Wait 5 seconds': a pause between two steps, without a word about what happens before or after it."""
     durations = find_durations(sentence)

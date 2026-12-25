@@ -8,7 +8,7 @@ branches. Equations know nothing about contacts or rungs; `logic_engine` draws t
 from __future__ import annotations
 
 from enum import Enum
-from typing import Iterable, Optional
+from typing import Iterable, Mapping, Optional
 
 from pydantic import computed_field
 
@@ -20,7 +20,7 @@ from .ir import CounterType, TimerType
 from .program_ir import (
     ActionType, Counter, DeviceRole, Operation, ProgramIR, Timer, condition_expression, trigger_expression,
 )
-from .sequence_engine import Implementation, SequencePlan, Step
+from .sequence_engine import Implementation, SequencePlan, Step, Transition
 
 OFF_ACTIONS = (ActionType.TURN_OFF, ActionType.RESET)
 
@@ -104,6 +104,15 @@ class Equation(_Node):
             return f"{self.target} = {down}{self.counter.preset} counts of ({condition}){reset}"
         return f"{self.target} = {condition}"
 
+    def as_drawn(self, bits: Mapping[str, str]) -> Equation:
+        """The same logic in the names of the contacts: other rungs read a finished timer or counter from the bit that carries it."""
+        carried = {block: Memory(id=bit) for block, bit in bits.items()}
+        return self.model_copy(update={
+            "start": self.start and substitute(self.start, carried),
+            "blocks": tuple(b.model_copy(update={"when": substitute(b.when, carried)}) for b in self.blocks),
+            "counter": self.counter and self.counter.model_copy(update={
+                "reset": self.counter.reset and substitute(self.counter.reset, carried)})})
+
     @property
     def stops(self) -> bool:
         return any(b.kind in (BlockKind.STOP, BlockKind.RESET) for b in self.blocks)
@@ -170,6 +179,8 @@ def unsupported_devices(ir: ProgramIR, managed: set[str] | frozenset[str] = froz
             another = next(c for c in counters if c.from_step)
             reasons[target] = (f"'another {another.preset} {another.noun or 'product'}s' counts from an earlier step, but the "
                                "instructions form no sequence of steps.")
+        elif any(ir.gate_of(o) for o in on + blocks):
+            reasons[target] = "it waits for a signal after its delay, which needs the steps of a sequence, and the instructions form none."
         if any(not o.trigger for o in resets if o.target in {*started_by, *(c.id for c in counters)}):
             reasons[target] = f"the {'counter' if counters else 'timer'} reset does not say when it applies."
     return reasons
@@ -423,6 +434,23 @@ class _Generator:
             equation(f"step {step.number}: signal already used", used[step.id], [all_of([step_bit[step.id], left])],
                      [off_while(negate(run)), off_while(negate(signal))], held=True)
 
+        def ends_already(step: Step, device: str) -> list[Expression]:
+            """What ends the step together with `device`, and can be there before the step begins."""
+            return [all_of([trigger_expression(ir, t.standing), *([negate(used[step.id])] if step.id in used else [])])
+                    for t in step.transitions if t.standing and device not in plan.step(t.to).active_outputs]
+
+        def waits_until_allowed(t: Transition) -> list[Block]:
+            """What later steps wait for has to be allowed to run before its step begins. That must not hold back anything else:
+            another device of the step, or a later step that does not follow on from it."""
+            waiting = {by_id[o].target for o in t.operations}
+            for u in [u for s in plan.steps[plan.steps.index(plan.step(t.to)):] for u in s.transitions]:
+                named = {ir.condition(c).source for a in u.trigger for c in a} & set(plan.outputs)
+                if named and not named & waiting:
+                    return []
+                waiting |= {by_id[o].target for o in u.operations}
+            shared = [set(inhibits[by_id[o].target]) if by_id[o].action == ActionType.TURN_ON else set() for o in t.operations]
+            return [b for o in t.operations[:1] for b in inhibits[by_id[o].target] if all(b in blocks for blocks in shared)]
+
         entries: dict[str, list[Expression]] = {s.id: [] for s in plan.steps}
         entries[plan.steps[0].id].append(start)
         timed = []
@@ -431,9 +459,8 @@ class _Generator:
                 if t.timer:
                     timed.append((step, t))
                 condition = TimerDone(id=t.timer) if t.timer else trigger_expression(ir, t.trigger)
-                newly_on = [by_id[o].target for o in t.operations if by_id[o].action == ActionType.TURN_ON]
                 entry = all_of([step_bit[step.id], condition, *([negate(used[step.id])] if step.id in used else []),
-                                *(negate(b.when) for d in newly_on for b in inhibits[d])])
+                                *(negate(b.when) for b in waits_until_allowed(t))])
                 if _follows(plan, step.id) == t.to:
                     entries[t.to].append(entry)
                 else:
@@ -461,14 +488,15 @@ class _Generator:
             equation(f"step {step.number}: {timer.preset:g} s", f"{step.id}_TIME",
                      [all_of([running, trigger_expression(ir, t.trigger)])],
                      [b for b in own_resets if b.when not in [h.when for h in halts]], timer=timer,
-                     operations=[o.id for o in ir.operations if o.target == timer.id])
+                     operations=[*t.operations, *(o.id for o in ir.operations if o.target == timer.id)])
         for step in plan.steps:
             for c in map(ir.counter, step.counters):
                 equation(f"step {step.number}: {_counter_title(c)}", f"{step.id}_COUNT", [trigger_expression(ir, c.counts)],
                          counter=self._counter(c, negate(step_bit[step.id])), operations=self._reset_operations(c))
         for device in plan.outputs:
-            steps = [step_bit[s.id] for s in plan.steps if device in s.active_outputs]
-            equation(device, device, [run] if len(steps) == len(plan.steps) else steps, inhibits[device],
+            # The step bit follows one scan later, so a stop signal that is already there has to act on the output itself.
+            steps = [all_of([step_bit[s.id], *map(negate, ends_already(s, device))]) for s in plan.steps if device in s.active_outputs]
+            equation(device, device, [run] if steps == list(step_bit.values()) else steps, inhibits[device],
                      operations=[o.id for o in ir.operations_on(device)], role=Role.OUTPUT)
 
     # -- edges ---------------------------------------------------------

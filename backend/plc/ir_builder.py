@@ -10,7 +10,7 @@ from .binding import COUNTED, RUNS_ON, Command, Delay, Fact, FactTrigger, bind, 
 from .counting import UP_AND_DOWN, Count, cannot_begin, mentions_counting, same_noun, singular
 from .dictionary import ABORT_INPUTS, INPUTS, MOMENTARY_PATTERNS, OUTPUTS
 from .durations import asks_for_pause, is_wait
-from .expressions import negate, paths, to_text
+from .expressions import from_paths, negate, paths, to_text
 from .ir import CounterType, TimerType
 from .memory_grammar import is_retentive, read_rule
 from .parser import ParsedInstruction, named_outputs
@@ -132,7 +132,7 @@ class _Builder:
             if words := asks_for_pause(inst.original.lower()):
                 self.pauses.append((ids[0], words))
             self._learn_activities(inst)
-            binding = bind(inst, self._implicit(inst), self.activities)
+            binding = bind(inst, self._implicit(inst), self.activities, self._results(inst.earlier_output))
             controlled = self._controls(inst, binding.commands, ids)
             counting = [c for c in binding.commands if c.counting]
             gives_number = binding.first_value or any(c.first_value and not c.trigger for c in binding.commands)
@@ -188,6 +188,7 @@ class _Builder:
                     self.held_by.setdefault(t, []).extend(f"S{order}" for order, _ in inst.sources)
         self._resolve_placeholders()
         self._apply_permissives()
+        self._read_followed_signals()
         self._read_run_ons()
         self._read_pulses()
         self._hold_after_edges()
@@ -442,9 +443,15 @@ class _Builder:
             return []
         if inst.depends_on_contact == "NC":
             return [Fact(name, SignalState.OFF, True, f"{name} stops")]
-        earlier = [o for o in self.ir.operations if o.target == name
+        return self._results(name, timed=bool(inst.timer))
+
+    def _results(self, name: str, timed: bool = True) -> list[Fact]:
+        """The states that the last operation on the device, and what happened together with it, left behind."""
+        if not name:
+            return []
+        earlier = [o for o in self.ir.operations if o.target == name and o.id not in self.permissives
                    and not (o.trace.phrase == "until" and is_abort(self.ir, o))]
-        if earlier and earlier[-1].trace.phrase == "until" and not inst.timer and len(earlier[-1].trigger) == 1:
+        if earlier and earlier[-1].trace.phrase == "until" and not timed and len(earlier[-1].trigger) == 1:
             # "Run A until S. Then ...": the next step happens at S, together with A stopping.
             event = [self.ir.condition(c) for c in earlier[-1].trigger[0]]
             return [Fact(c.source, c.state, True, c.text) for c in event]
@@ -467,7 +474,7 @@ class _Builder:
             if not command.noun and not self._device(target):
                 self._unresolved(inst, ids, "It refers to devices that have not been named.", [])
                 continue
-            unknown = [f.device for alt in command.trigger for f in alt if not f.count and not self._device(f.device)]
+            unknown = [f.device for alt in command.trigger + command.awaited for f in alt if not f.count and not self._device(f.device)]
             if unknown:
                 self._unresolved(inst, ids, f"The condition refers to {', '.join(unknown)}, which is not a known "
                                             "device.", [target] if self.ir.device(target) else [])
@@ -531,8 +538,8 @@ class _Builder:
             return self._end_of_run(facts[0][0].device) or self._trigger(facts)
         trigger = self._trigger(facts)
         if command.delay:
-            timer_id = self._timer(command.delay, trigger)
-            return [[self._condition(ConditionKind.TIMER_DONE, timer_id, text=command.delay.text)]]
+            done = self._condition(ConditionKind.TIMER_DONE, self._timer(command.delay, trigger), text=command.delay.text)
+            return [[done, *gate] for gate in self._trigger(command.awaited) or [[]]]
         return trigger
 
     def _timer(self, delay: Delay, trigger: Trigger, measured_in: str = "") -> str:
@@ -596,8 +603,26 @@ class _Builder:
                 continue
             op.action = ActionType.INHIBIT
             unmet = paths(trigger_expression(self.ir, op.trigger), False)
+            if required(op) == "start":
+                op.notes.append(
+                    f"{op.target} is off whenever {to_text(from_paths(unmet))} is true, also after it has started, and it can run again "
+                    "once that has ended. Say 'if' instead of 'only if' when it only matters at the start.")
+                op.resolution = Resolution.ASSUMED if op.resolution == Resolution.RESOLVED else op.resolution
             op.trigger = [[self._condition(ConditionKind.DEVICE_STATE, s.id, SignalState.ON if on else SignalState.OFF)
                            for s, on in path] for path in unmet]
+            self._describe(op)
+
+    def _read_followed_signals(self) -> None:
+        """'Start the fan 5 seconds after Sensor 1 turns on if Sensor 2 is off', and nothing stops the fan: it runs as long as its
+        signals last. So both of them have to last for the 5 seconds as well, and nothing has to be remembered."""
+        for op in [o for o in self.ir.operations if o.action == ActionType.TURN_ON and self.ir.gate_of(o)]:
+            timer, gate = self.ir.timer_of(op), self.ir.gate_of(op)
+            if not self.ir.lasts_by_itself(timer.enabled_by + gate, set(self.held)) or not timer.enabled_by \
+                    or op.target in self.held or self.ir.operations_on(op.target, *_ENDS_ON) \
+                    or any(self.ir.timer_of(o) is timer for o in self.ir.operations if o is not op):
+                continue
+            timer.enabled_by = [list(dict.fromkeys(a + g)) for a in timer.enabled_by for g in gate]
+            op.trigger = [[c for c in op.trigger[0] if self.ir.condition(c).kind == ConditionKind.TIMER_DONE]]
             self._describe(op)
 
     def _hold_after_edges(self) -> None:
@@ -923,9 +948,10 @@ class _Builder:
         kinds = {ActionType.TURN_ON: RelType.CONDITIONAL, ActionType.TURN_OFF: RelType.TERMINATION,
                  ActionType.RESET: RelType.RESET, ActionType.INHIBIT: RelType.NEGATION}
         for op in self.ir.operations:
-            timer = self.ir.timer_of(op)
-            delay = timer.preset if timer else None
+            gate = {c for alt in self.ir.gate_of(op) for c in alt}
             for cid in dict.fromkeys(c for alt in self.ir.device_trigger(op) for c in alt):
+                timer = self.ir.timer_of(op) if cid not in gate else None
+                delay = timer.preset if timer else None
                 cond = self.ir.condition(cid)
                 producer = self._producer(cond, op)
                 if producer:

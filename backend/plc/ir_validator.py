@@ -72,6 +72,7 @@ def validate_ir(ir: ProgramIR, power_up: PowerUp = PowerUp.INITIAL_VALUES) -> IR
     _report_readings(ir, report)
     _check_events(ir, report)
     _check_automatic_restart(ir, report)
+    _check_starts_at_power_up(ir, report)
     _withhold_dependents(ir, report)
     _check_logic(ir, report)
     for issue in relationship_graph(ir).issues:
@@ -219,7 +220,7 @@ def _check_device_logic(ir: ProgramIR, report: IRReport) -> None:
         held = bool((state := ir.on_state(d.id)) and state.held)
 
         for o in on + off + inhibit:
-            if impossible(ir, ir.signal_trigger(o)):
+            if impossible(ir, ir.signal_trigger(o)) or impossible(ir, ir.gate_of(o)):
                 report.withhold(d.id, f"the condition of '{o.trace.normalized}' can never be true: it needs the same "
                                       "device to be on and off at once.", "Correct the condition.")
         for a in on:
@@ -314,6 +315,26 @@ def _check_automatic_restart(ir: ProgramIR, report: IRReport) -> None:
                     f"{d.id} will start again by itself once '{describe_trigger(ir, stop.trigger)}' is no longer "
                     f"true, {because}.",
                     "If it must stay off, add a start button or say what may restart it.")
+
+
+def _check_starts_at_power_up(ir: ProgramIR, report: IRReport) -> None:
+    """"Start Motor 2 only if S1 is not active" names no start. S1 is off already when the PLC starts, so Motor 2 does not wait for the
+    start button of the other outputs. That may be meant, for example for a lamp, so it is reported and not changed."""
+    def starts(device: str) -> list[list[Condition]]:
+        return [[ir.condition(c) for c in a] for o in ir.operations_on(device, ActionType.TURN_ON) for a in ir.device_trigger(o)]
+
+    outputs = [d.id for d in ir.devices if d.role == DeviceRole.OUTPUT and d.id not in report.withheld]
+    buttons = list(dict.fromkeys(c.source for d in outputs for a in starts(d) for c in a if c.source.startswith("START_BUTTON")))
+    for device in [d for d in outputs if buttons and d not in report.sequences.managed]:
+        for alternative in starts(device):
+            if alternative and all(c.state == SignalState.OFF and not c.edge and ir.device(c.source)
+                                   and ir.device(c.source).role == DeviceRole.INPUT for c in alternative):
+                names = " and ".join(dict.fromkeys(c.source for c in alternative))
+                report.warn(
+                    f"{device} does not wait for {' or '.join(buttons)}: it starts because {names} is off, and that is already so when the "
+                    "PLC starts.",
+                    f"If {device} belongs to a sequence, say what it follows, for example 'After Motor 1 starts, start ... only if ...'.")
+                break
 
 
 def _check_logic(ir: ProgramIR, report: IRReport) -> None:

@@ -316,14 +316,13 @@ def _extract_relationships(instructions: list[ParsedInstruction]) -> None:
             continue
 
         is_sequential = any(re.search(p, text) for p in _SEQUENTIAL_MARKERS)
-        has_temporal = inst.timer is not None and not inst.inputs
-
-        if is_sequential or has_temporal:
-            for j in range(i - 1, -1, -1):
-                if instructions[j].outputs:
-                    inst.depends_on_output = instructions[j].outputs[0].canonical
-                    inst.depends_on_contact = "NO"
-                    break
+        if is_sequential or inst.timer is not None:
+            previous = next((p.outputs[0].canonical for p in reversed(instructions[:i]) if p.outputs), "")
+            if is_sequential or not inst.inputs:
+                inst.depends_on_output = previous
+            else:
+                # The input can be what the delay counts from, or only a condition for the step. `binding` reads which one it is.
+                inst.earlier_output = previous
 
         cm = _CONCURRENT_PATTERN.search(text)
         if cm:

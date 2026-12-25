@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .ir import ClarificationIssue, CoilType, LadderProgram, Rung, LogicType
+from .ir_builder import split_device_id
 
 
 def validate(program: LadderProgram) -> list[ClarificationIssue]:
@@ -121,7 +122,7 @@ def _check_missing_stop_conditions(program: LadderProgram) -> list[Clarification
 
 def _check_emergency_stop(program: LadderProgram) -> list[ClarificationIssue]:
     has_motor = any(
-        any(o.name in ("MOTOR", "PUMP", "CONVEYOR", "FAN") for o in r.outputs)
+        any(split_device_id(o.name)[0] in ("MOTOR", "PUMP", "CONVEYOR", "FAN") for o in r.outputs)
         for r in program.rungs
     )
     has_estop = any(

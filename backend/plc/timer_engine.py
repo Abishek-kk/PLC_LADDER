@@ -93,8 +93,15 @@ def timer_table(ir: ProgramIR, equations: list[Equation], sequences: Iterable[Se
     # A count only begins again with its step if there is a bit for the step, see `Implementation`.
     steps = {block: step.id for p in sequences for step in p.steps
              for block in [*step.timers, *(step.counters if p.implementation == Implementation.STEP_BITS else [])]}
-    return [_timer(ir, equations, e, steps, rungs) if e.timer else _counter(ir, equations, e, steps, rungs)
-            for e in equations if e.timer or e.counter]
+    # What a new start after the last step switches on is the effect of that command, not of a block in the run before it.
+    starts = {block: p.bit("START") for p in sequences for block, step in steps.items() if step in [s.id for s in p.steps]}
+
+    def row(e: Equation) -> TimerCounter:
+        block = e.timer or e.counter
+        outputs = outputs_using(e.target, [x for x in equations if x.target != starts.get(block.id)])
+        return (_timer if e.timer else _counter)(ir, equations, e, outputs, steps, rungs)
+
+    return [row(e) for e in equations if e.timer or e.counter]
 
 
 def _address(rungs: list[Rung], block_id: str) -> str:
@@ -112,9 +119,9 @@ def _asked_timer(ir: ProgramIR, block_id: str) -> Timer:
     return next(t for t in ir.timers if block_id == t.id or any(block_id in timer_instances(t.id, d) for d in devices))
 
 
-def _timer(ir: ProgramIR, equations: list[Equation], e: Equation, steps: dict[str, str], rungs: list[Rung]) -> TimerCounter:
+def _timer(ir: ProgramIR, equations: list[Equation], e: Equation, outputs: list[str], steps: dict[str, str],
+           rungs: list[Rung]) -> TimerCounter:
     block, asked = e.timer, _asked_timer(ir, e.timer.id)
-    outputs = outputs_using(e.target, equations)
     operations = [o for o in ir.operations if asked in (ir.timer_of(o), *ir.lasting_of(o)) and o.target in outputs
                   or o.target == asked.id and o.id in e.operations]
     enable = to_text(e.condition)
@@ -157,9 +164,9 @@ def _late_stop(equations: list[Equation], e: Equation) -> str:
     return f"{at_once} switches {device.target} off at once, although the time of the timer itself runs to its end."
 
 
-def _counter(ir: ProgramIR, equations: list[Equation], e: Equation, steps: dict[str, str], rungs: list[Rung]) -> TimerCounter:
+def _counter(ir: ProgramIR, equations: list[Equation], e: Equation, outputs: list[str], steps: dict[str, str],
+             rungs: list[Rung]) -> TimerCounter:
     block, asked = e.counter, ir.counter(e.counter.id)
-    outputs = outputs_using(e.target, equations)
     operations = [o for o in ir.operations if asked in ir.counters_of(o) or o.target == asked.id]
     enable, step = to_text(e.condition), steps.get(block.id)
     reset = to_text(block.reset) if block.reset else None

@@ -154,7 +154,7 @@ def _rung_fault(e: Equation, rungs: list[Rung], done: dict[str, Memory]) -> str 
     condition, first = read(e.condition), _conducts(rungs[0].network)
     if coils == [CoilType.NORMAL]:
         reason = _logic_fault(condition, first, rungs[0].network)
-        if not reason and rungs[0].expression != e.text:
+        if not reason and rungs[0].expression != e.as_drawn({block: bit.id for block, bit in done.items()}).text:
             reason = "the logic written above its rung is not its own."
     else:
         itself = Memory(id=e.target)

@@ -3,7 +3,6 @@ import { CircuitBoard, ArrowRightLeft } from 'lucide-react';
 interface Component {
   name: string;
   type: string;
-  contact?: string;
   address: string;
   description: string;
 }
@@ -47,9 +46,6 @@ export default function ComponentsPanel({ inputs, outputs, parsedSentences }: Pr
                 >
                   <span className="font-mono text-[10px] text-primary/60">{inp.address}</span>
                   {inp.name}
-                  {inp.contact === 'NC' && (
-                    <span className="rounded bg-error/10 px-1 text-[10px] font-bold text-error">NC</span>
-                  )}
                 </span>
               ))}
             </div>

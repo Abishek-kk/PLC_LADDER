@@ -55,6 +55,7 @@ class Delay:
     timer_type: str
     text: str
     given: tuple[Quantity, ...] = ()  # the numbers and units it was given in
+    at: int = 0  # where it is said
 
 
 @dataclass(eq=False)
@@ -76,6 +77,9 @@ class Command:
     run_on: bool = False  # "keep it running for 3 more seconds": it runs already and goes on after its trigger
     sibling: bool = False  # "start A after 2 seconds and B after 4 seconds": both wait for the same signal
     permissive: str = ""  # "must only run if ...": "run" (needed all the time) or "start" (needed to start)
+    awaited: FactTrigger = field(default_factory=list)   # "after 5 seconds, start A if ...": what the step then still waits for
+    required: FactTrigger = field(default_factory=list)  # "after 5 seconds, start A only if ...": without it A must not run
+    required_said: str = "run"  # 'start' if it is said with 'only if': whether it also counts later is an assumption
 
 
 @dataclass(eq=False)
@@ -114,6 +118,15 @@ class _Mention:
     count: CountPhrase | None = None
 
 
+@dataclass(eq=False)
+class _Phrase:
+    """One condition phrase, with the command that it belongs to (None: it is said before every command)."""
+    owner: Command | Hold | None
+    kind: str
+    facts: list[_Mention]
+    trigger: FactTrigger
+
+
 _ON_WORDS = (
     r"on|active|activated|activates|pressed|pushed|hit|clicked|triggered|triggers|tripped|trips|detected|detects|"
     r"detecting|running|runs|operating|operates|working|works|started|starts|energi[sz]ed|enabled|"
@@ -129,6 +142,8 @@ _CONTEXT_WORDS = (  # their meaning depends on the device, see _context_word_is_
 _BARE_ON, _BARE_OFF = r"start|run|operate|activate", r"stop|finish|complete|deactivate"
 _COMPLETED_WORDS = {"finished", "finishes", "finish", "completed", "completes", "complete"}
 _EVENT_WORDS = {"stopped", "stops", "stop", "started", "starts", "start"} | _COMPLETED_WORDS
+_HAPPENS = re.compile(r"\b(?:turns?|turned|switche[sd]|goes|gone|gets?|becomes?|release[sd]|cleare?[sd]|deactivate[sd]|loses|lost|stops|stopped|"
+                      r"opens|closes|no\s+longer)\b")  # whole words: a "limit switch" does not happen
 _BECOMES = re.compile(r"\b(?:turns?|switches|goes|becomes?|gets?)\b")
 _AUX = (
     r"(?:(?:is|are|was|were|be|has|have|been|being|gets?|becomes?|goes|remains?|stays?|turns?|"
@@ -191,6 +206,8 @@ _UNTIL = {"until", "till"}
 _UNLESS = {"unless", "except when", "except if"}
 _WHILE = {"while", "during", "as long as"}
 _IF = {"when", "whenever", "if", "provided that", "given that"}
+_EVENT_MARKERS = {"when", "whenever", "once", "as soon as", "upon", ""}
+_REQUIREMENTS = {*_UNLESS, "provided that", "given that"}
 
 _TRIGGER_VERB = r"(?:(?:press|push)(?:ing)?\s+and\s+hold(?:ing)?(?:\s+down)?|(?:press|push|hit|click|activate)(?:e?s|ed|ing)?)"
 _TRIGGER_WORDS = re.compile(rf"\b(?:{_TRIGGER_VERB}|releas(?:e|es|ed|ing)|wait)\b")
@@ -408,12 +425,13 @@ def _device_verbs(text: str, mention: _Mention) -> list[tuple[int, int, ActionTy
 
 
 def bind(inst: ParsedInstruction, implicit: list[Fact] | None = None,
-         activities: dict[str, str] | None = None) -> Binding:
+         activities: dict[str, str] | None = None, earlier: list[Fact] | None = None) -> Binding:
     """`implicit` holds the device states this instruction follows on from ("then ...").
 
-    `activities` maps words such as "drilling" to the device that does it.
+    `activities` maps words such as "drilling" to the device that does it. `earlier` is the step before a delay, in case the
+    instruction itself does not say what the delay counts from.
     """
-    return _Binder(inst, implicit or [], activities or {}).run()
+    return _Binder(inst, implicit or [], activities or {}, earlier or []).run()
 
 
 def looks_like_command(text: str) -> bool:
@@ -422,14 +440,17 @@ def looks_like_command(text: str) -> bool:
 
 
 class _Binder:
-    def __init__(self, inst: ParsedInstruction, implicit: list[Fact], activities: dict[str, str]):
+    def __init__(self, inst: ParsedInstruction, implicit: list[Fact], activities: dict[str, str], earlier: list[Fact]):
         self.inst = inst
         self.implicit = implicit
+        self.earlier = earlier
         self.activities = activities
         self.run_times: list[tuple[list[str], Delay, int]] = []  # the last: where the time is said
         self.text = inst.original.lower()
         self.problems: list[str] = []
         self.trailing_delays: set[int] = set()  # ids of delays stated after their command
+        self.phrases: list[_Phrase] = []
+        self.gates: list[_Mention] = []  # conditions that a delay does not begin with, see `_divide`
         self.held_fact: Fact | None = None
         self.assumed_states: dict[str, str] = {}
         self.reading_notes: list[str] = []
@@ -452,6 +473,7 @@ class _Binder:
         commands = self._resolve_triggers(owned, delays)
         commands = self._fallback_commands(commands, owned, delays)
         self._attach_implicit(commands)
+        commands = self._apply_gates(commands)
         self._check_unread(commands)
         self._check_counts(commands)
         self._note_assumed_states(commands)
@@ -760,7 +782,7 @@ class _Binder:
 
     def _note_assumed_states(self, commands: list[Command]) -> None:
         for c in commands:
-            used = {f.device for alternative in c.trigger for f in alternative}
+            used = {f.device for alternative in c.trigger + c.awaited for f in alternative}
             c.notes += [note for device, note in self.assumed_states.items() if device in used]
 
     def _add_pronouns(self, mentions: list[_Mention]) -> None:
@@ -1048,7 +1070,9 @@ class _Binder:
             if kind == "unless":
                 triggers["until"] = triggers.get("until", []) + self._opposite(self._read_condition(facts))
                 continue
-            triggers[kind] = _conjoin(triggers.get(kind, []), self._read_condition(facts))
+            condition = self._read_condition(facts)
+            self.phrases.append(_Phrase(owner, kind, facts, condition))
+            triggers[kind] = _conjoin(triggers.get(kind, []), condition)
         return owned
 
     def _read_condition(self, facts: list[_Mention]) -> FactTrigger:
@@ -1114,9 +1138,9 @@ class _Binder:
         """
         found: dict[Command, Duration] = {}
         for d in self.durations:
-            holds = [h for h in self.holds if h.targets and re.fullmatch(_RUNS_ON, self.text[h.end:d.start])]
+            holds = [h for h in self.holds if h.targets and h.end <= d.start and re.fullmatch(_RUNS_ON, self.text[h.end:d.start])]
             runs = [v for v in self.verbs if d.more and v.action == ActionType.TURN_ON and v.targets and _RUNS.match(v.phrase)
-                    and re.fullmatch(rf"(?:\s+(?:the|it|[\w-]+(?:\s+\d+)?)){{0,3}}?{_RUNS_ON}", self.text[v.end:d.start])]
+                    and v.end <= d.start and re.fullmatch(rf"(?:\s+(?:the|it|[\w-]+(?:\s+\d+)?)){{0,3}}?{_RUNS_ON}", self.text[v.end:d.start])]
             actor = holds[-1] if holds else runs[-1] if runs else None
             if not actor or self.text[d.end:].lstrip().startswith("before"):
                 continue
@@ -1165,7 +1189,7 @@ class _Binder:
         return bool(re.search(r"\b(?:been|stays?|remains?|held)\b", self.text[m.start:m.end]) or self.text[m.end:start].strip() != "for")
 
     def _assign_delays(self, run_ons: dict[Command, Duration]) -> dict:
-        delays: dict = {v: Delay(d.seconds, "TON", self.text[d.start:d.end], d.given) for v, d in run_ons.items()}
+        delays: dict = {v: Delay(d.seconds, "TON", self.text[d.start:d.end], d.given, d.start) for v, d in run_ons.items()}
         timer = self.inst.timer
         for d in self.durations:
             if d in run_ons.values():
@@ -1212,7 +1236,7 @@ class _Binder:
             if owner in delays:
                 self.problems.append(f"'{words}' is a second delay for the same command.")
                 continue
-            delays[owner] = Delay(d.seconds, "TON" if self.run_times or from_fact else timer.timer_type, words, d.given)
+            delays[owner] = Delay(d.seconds, "TON" if self.run_times or from_fact else timer.timer_type, words, d.given, start)
             if owner and owner.start < start:
                 self.trailing_delays.add(id(delays[owner]))
         if self.run_times:
@@ -1255,6 +1279,7 @@ class _Binder:
                 # "Count with Sensor 1 while the conveyor runs": starting the conveyor in front of a product is no product.
                 conditions = _conjoin(own["while"], [[_as_edge(f) for f in a] for a in own["when"]])
             v.delay = delays.get(v)
+            begins = self._divide(v, previous)
             if previous and previous.run_on and v.action == ActionType.TURN_OFF and not (v.delay or conditions) \
                     and set(v.targets) <= set(previous.targets):
                 continue  # "keep it running for 5 more seconds and then stop it"
@@ -1262,7 +1287,14 @@ class _Binder:
                          and _THEN.search(self.text[at:v.start])), None)
             if over and v.action == ActionType.TURN_OFF and not (v.delay or conditions) and set(v.targets) <= set(previous.targets):
                 continue  # "run it for 5 seconds and then stop it"
-            if previous is None:
+            if v.awaited or v.required:
+                v.trigger = begins
+                if previous and not v.delay and not _THEN.search(self.text[previous.end:v.start]):
+                    v.trigger = previous.trigger  # "After 5 seconds, stop A and start B only if S": the delay counts for B as well
+                    v.delay = None if id(previous.delay) in self.trailing_delays else previous.delay
+                elif previous and not begins:
+                    v.trigger = [_results_of(previous)]
+            elif previous is None:
                 v.trigger = _conjoin(lead, conditions) if conditions else [list(a) for a in lead]
                 if not v.trigger and (not v.delay or i + 1 < len(self.verbs) and self.verbs[i + 1].sibling):
                     v.trigger = self._shared_trailing_trigger(i, owned)
@@ -1316,6 +1348,119 @@ class _Binder:
         for h in self.holds:
             h.while_trigger = owned.get(h, {}).get("while", [])
             h.released = [d for m in self.let_go for d in m.devices]
+        return result
+
+    def _divide(self, v: Command, previous: Command | None) -> FactTrigger:
+        """Tell what a delay begins with (returned) from the conditions that count when it is over (`awaited`, `required`).
+
+        "When S1 is active, start A after 5 seconds if S2 is active": S1 begins the delay. If S2 began it too, or alone, A would
+        start on S2 without the step that it belongs to, and S2 would not be looked at when A really starts. A later command of
+        the same sentence is linked to the one before it in the same way: "start A and then start B only if S2 is active".
+        """
+        phrases = [p for p in self.phrases if p.owner is v or p.owner is None and previous is None]
+        phrases = [p for p in phrases if p.kind in ("when", "while")]
+        if not phrases or v.counting or v.run_on or v.noun or v.action not in (ActionType.TURN_ON, ActionType.TURN_OFF):
+            return []
+        if v.delay:
+            if v.delay.timer_type != "TON":
+                return []
+            phrases = [part for p in phrases for part in self._clauses(p, v)]
+            step = bool(previous or self.implicit or self.earlier)
+            named = any(p.facts[0].marker == "after" for p in phrases)  # "5 seconds after Start is pressed"
+            begins = [p for p in phrases if self._begins_delay(p, v, step or named)]
+            if not begins and not step:
+                if any(map(_at_rest, (a for p in phrases for a in p.trigger))):
+                    said = self.text[phrases[0].facts[0].start:phrases[-1].facts[-1].end]
+                    self.problems.append(
+                        f"Nothing says what '{v.delay.text}' counts from: '{said}' is only a condition, and it can already be true when "
+                        "the PLC starts. Say for example '5 seconds after Start is pressed', or give the step before it first.")
+                return []
+            leading = [p for p in phrases if p.facts[-1].end <= min(v.start, v.delay.at) and any(map(_at_rest, p.trigger))]
+            if leading and not begins:
+                v.notes.append(_from_the_step(v.delay, self.text[leading[0].facts[0].start:leading[-1].facts[-1].end]))
+        elif not previous or v.permissive:
+            return []
+        else:
+            begins = []
+            gap = self.text[previous.end:v.start]
+            shares_delay = previous.delay and previous.delay.timer_type == "TON" and not previous.run_on \
+                and id(previous.delay) not in self.trailing_delays
+            if not shares_delay and not _THEN.search(gap) and not all(self._is_requirement(p, v) for p in phrases):
+                return []  # "start A when S1 is active and start B when S2 is active"
+            if set(v.targets) & set(previous.targets):
+                return []  # "start A after 5 seconds and stop it when S": S ends what the delay has begun
+        for p in [p for p in phrases if p not in begins]:
+            states = all(not (f.edge or f.count or f.lasts) and not ("BUTTON" in f.device and f.state == SignalState.ON)
+                         for a in p.trigger for f in a)
+            kept = v.delay or previous and previous.delay
+            if kept and states and v.action == ActionType.TURN_ON and self._is_requirement(p, v):
+                v.required = _conjoin(v.required, p.trigger)
+                v.required_said = v.required_said if p.kind == "while" else "start"
+            else:
+                v.awaited = _conjoin(v.awaited, p.trigger)
+            self.gates += p.facts
+        if (v.awaited or v.required) and v.delay:
+            v.permissive = ""
+        found: FactTrigger = []
+        for p in begins:
+            found = _conjoin(found, p.trigger)
+        return found
+
+    def _clauses(self, p: _Phrase, v: Command) -> list[_Phrase]:
+        """"5 seconds after Start is pressed, only if S is off" is said in one breath, but it is two conditions: Start begins the
+        delay, S counts when it is over. The parts must say together what the whole phrase says; otherwise it stays whole."""
+        parts = [[p.facts[0]]]
+        for a, b in zip(p.facts, p.facts[1:]):
+            joined = grammar.tokens(self.text[a.end:b.clause_start])
+            begins_clause = b.clause_start >= a.end and b.marker in _IF | _UNLESS and "OR" not in joined
+            if b.marker == "after" and a.end <= v.delay.at < b.start:
+                parts.append([b])  # "only if S is off, 5 seconds after Start is pressed"
+            elif begins_clause and ("AND" not in joined or self._is_requirement(_Phrase(p.owner, p.kind, [b], []), v)):
+                parts.append([b])
+            else:
+                parts[-1].append(b)
+        if len(parts) == 1:
+            return [p]
+        said = len(self.problems), len(self.reading_notes)
+        clauses = [_Phrase(p.owner, p.kind, facts, self._read_condition(facts)) for facts in parts]
+        unclear = len(self.problems) > said[0]
+        del self.problems[said[0]:], self.reading_notes[said[1]:]
+        together: FactTrigger = []
+        for clause in clauses:
+            together = _conjoin(together, clause.trigger)
+        same = {frozenset(map(repr, a)) for a in together} == {frozenset(map(repr, a)) for a in p.trigger}
+        return clauses if same and not unclear else [p]
+
+    def _begins_delay(self, p: _Phrase, v: Command, follows: bool) -> bool:
+        """Whether the delay of `v` counts from this condition. `follows`: there is a step before it that it can count from."""
+        first, last = p.facts[0], p.facts[-1]
+        if first.marker == "after":
+            return True  # "5 seconds after S is active, start A"
+        if last.end <= min(v.start, v.delay.at):
+            # "When S is active, start A after 5 seconds": S begins it. "If S is off, start A after 5 seconds" does not say what
+            # begins it if there is a step before it: S is off already when the PLC starts, so A would start on its own.
+            only_if = p.kind != "while" and self._is_requirement(p, v) and all(f.is_input for f in p.facts)
+            return not (follows and v.action == ActionType.TURN_ON and (only_if or any(map(_is_so_at_rest, p.trigger))))
+        if v.delay.at < v.start or p.kind == "while" or first.marker not in _EVENT_MARKERS or self._is_requirement(p, v):
+            return False  # "After 5 seconds, start A when S is active", "Start A after 5 seconds if S is active"
+        return not (follows and any(map(_at_rest, p.trigger)))  # "Start A after 5 seconds when S is active"
+
+    def _is_requirement(self, p: _Phrase, v: Command) -> bool:
+        """'only if', 'unless' and 'as long as' say what must be so for the device to run, not what starts it."""
+        first = p.facts[0]
+        return p.kind == "while" or first.marker in _REQUIREMENTS or bool(v.permissive) \
+            or bool(re.match(r"only\b", self.text[first.clause_start:])) or bool(re.search(r"\bonly\s+$", self.text[:v.start]))
+
+    def _apply_gates(self, commands: list[Command]) -> list[Command]:
+        """What is needed all the time becomes a requirement of its own. Without a delay every condition counts at once."""
+        result: list[Command] = []
+        for c in commands:
+            result.append(c)
+            if c.required and c.delay:
+                result.append(Command(c.action, c.phrase, c.start, c.end, list(c.targets), trigger=c.required,
+                                      permissive=c.required_said))
+            if not c.delay:
+                c.trigger, c.awaited = _conjoin(c.trigger, _conjoin(c.awaited, c.required)), []
         return result
 
     def _otherwise(self, previous: Command) -> FactTrigger:
@@ -1408,12 +1553,21 @@ class _Binder:
         if not ordered:
             return
         first = ordered[0]
+        starts_late = first.delay and first.delay.timer_type == "TON" and first.action == ActionType.TURN_ON
+        if self.earlier and starts_late and any(map(_at_rest, first.trigger)) and not any(
+                f.transition or f.device in {e.device for e in self.earlier} for a in first.trigger for f in a):
+            # "When S turns off, start A after 5 seconds": S is off already when the PLC starts, so it only counts after the step.
+            first.notes.append(_from_the_step(first.delay, " or ".join(a[0].text for a in first.trigger if _at_rest(a))))
+            first.trigger = _conjoin([self.earlier], first.trigger)
+            return
         if self._says_from_when(first):
             return  # "10 seconds after Motor 2 starts": the time does not count from the previous step
         links = self.implicit
+        if first.delay and first.delay.timer_type == "TON" and not first.trigger:
+            links = links or self.earlier  # an input of the sentence is only about a condition, or about another command
         if self.held_fact and not first.trigger and first.action == ActionType.TURN_ON:
             links = [self.held_fact]
-        stated = {f.fact.device for f in self.facts if f.fact not in links}
+        stated = {f.fact.device for f in self.facts if f.fact not in links and f not in self.gates}
         links = [link for link in links if link.device not in stated]
         if not links:
             return
@@ -1553,6 +1707,20 @@ def _conjoin(a: FactTrigger, b: FactTrigger) -> FactTrigger:
     if not a or not b:
         return a or b
     return [x + [f for f in y if f not in x] for x in a for y in b]
+
+
+def _at_rest(alternative: list[Fact]) -> bool:
+    """Whether this is already so while every device is off, as right after power-up."""
+    return all(f.state == SignalState.OFF and not f.edge and not f.count for f in alternative)
+
+
+def _from_the_step(delay: Delay, said: str) -> str:
+    return f"'{delay.text}' does not begin before the step that comes before it, because '{said}' is already so when the PLC starts."
+
+
+def _is_so_at_rest(alternative: list[Fact]) -> bool:
+    """The same for a state ("is not active"), not for something that happens ("turns off", "is released")."""
+    return _at_rest(alternative) and not any(f.transition or _HAPPENS.search(f.text) for f in alternative)
 
 
 def counting_problem(command: Command) -> str:
