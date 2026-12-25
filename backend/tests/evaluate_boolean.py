@@ -49,12 +49,13 @@ class Expected:
             logic = re.sub(r"(RISE|FALL)\(on\[(.*?)\]\)", r"\1(\2)", logic)
             self.rules.append((_full(output.strip()), compile(logic, label, "eval"), float(timer[1]) if timer else 0,
                                {_full(n) for n in names}))
-        self.outputs = {r[0] for r in self.rules}
-        self.inputs = sorted(set().union(*(r[3] for r in self.rules)) - self.outputs)
-        self.on = dict.fromkeys([*self.inputs, *self.outputs], False)
+        targets = {r[0] for r in self.rules}
+        self.outputs = {t for t in targets if not re.fullmatch(r"T\d", t)}
+        self.inputs = sorted(set().union(*(r[3] for r in self.rules)) - targets)
+        self.on = dict.fromkeys([*self.inputs, *targets], False)
         self.before: dict[str, bool] | None = None
-        self.held = dict.fromkeys(self.outputs, False)
-        self.elapsed = dict.fromkeys(self.outputs, 0.0)
+        self.held = dict.fromkeys(targets, False)
+        self.elapsed = dict.fromkeys(targets, 0.0)
 
     def _scan(self, dt: float) -> None:
         was = self.before or self.on

@@ -253,12 +253,12 @@ _ONE_AT_ONCE = re.compile(
 
 
 def say_commands_fully(text: str) -> str:
-    """Before the text is cut into sentences: 'wait until C, then ...' is 'when C, ...', and 'switch the pump on and off again
+    """Before the text is cut into sentences: 'wait until C, then ...' is 'once C, ...', and 'switch the pump on and off again
     after 20 seconds' has two commands."""
     def until(m: re.Match) -> str:
         if find_durations(m.group("condition")) or not re.search(r"\b(?:is|are|has|have|gets|turns|goes|becomes)\b", m.group("condition")):
             return m.group()
-        return ("" if m.group("before") is None else ". ") + f"when {m.group('condition')}, "
+        return ("" if m.group("before") is None else ". then ") + f"once {m.group('condition')}, "
 
     def other(m: re.Match) -> str:
         if m.group("other") == (m.group("first") or m.group("last")) or re.search(r"\b(?:turn|switch)(?:e?s)?\b", m.group("rest")):

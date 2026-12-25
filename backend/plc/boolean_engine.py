@@ -18,7 +18,7 @@ from .expressions import (
 )
 from .ir import CounterType, TimerType
 from .program_ir import (
-    ActionType, Counter, DeviceRole, Operation, ProgramIR, Timer, condition_expression, trigger_expression,
+    ActionType, Counter, DeviceRole, Operation, OperationRole, ProgramIR, Timer, condition_expression, trigger_expression,
 )
 from .sequence_engine import Implementation, SequencePlan, Step, Transition
 
@@ -318,11 +318,12 @@ class _Generator:
 
         blocks = [Block(kind=BlockKind.PERMIT, when=negate(trigger_expression(ir, permits)))] if permits else []
         delayed: list[Block] = []  # "stop N seconds after S" is an off-delay on the output
-        run_on: Timer | None = None
+        needed: list[Block] = []   # "after 5 seconds, start A only if S": S holds A off, but not the time
+        run_on = next((t for o in blocking if (t := ir.timer_of(o))), None)
         for op in blocking:
-            run_on = ir.timer_of(op) or run_on
             if ir.signal_trigger(op):
-                (delayed if ir.timer_of(op) else blocks).append(Block(kind=_BLOCK_KINDS[op.action], when=self._when(op)))
+                kind = delayed if ir.timer_of(op) else needed if waits_behind_the_delay(op, delays, run_on) else blocks
+                kind.append(Block(kind=_BLOCK_KINDS[op.action], when=self._when(op)))
         if blocking and not blocks and not delayed and not starts and not held:
             return  # an unconditional stop on something nothing starts: the output is simply never driven
 
@@ -348,7 +349,8 @@ class _Generator:
         run_on = self._own_timer(self._timer(run_on, TimerType.TOF), target) if run_on else None
         separate = bool(run_on) and bool(delay or blocks)  # an output can only follow one block directly
         stops = any(b.kind in (BlockKind.STOP, BlockKind.RESET) for b in network["blocks"])
-        needs_run_bit = held or stops or _momentary(start) and (delay or run_on).type == TimerType.TON if start else False
+        follows = bool(starts) and all(o.role == OperationRole.LEVEL for o in starts)  # as long as its signal lasts, so nothing is stored
+        needs_run_bit = held or stops and not follows or _momentary(start) and (delay or run_on).type == TimerType.TON if start else False
         if start not in (None, TRUE) and needs_run_bit or separate:
             # The trigger may be released before the timer finishes, so a run bit holds the enable.
             self.run_bits += 1
@@ -368,6 +370,12 @@ class _Generator:
                      held=True, blocks=(*dict.fromkeys(blocks), over), **network)
             return
         timer = run_on or delay
+        if needed:
+            equation(done_bit(timer.id), Role.MEMORY, f"Delay before {target} starts ({timer.type.value}, {timer.preset}s)", timer=timer,
+                     **network)
+            equation(target, Role.OUTPUT, f"{target} runs after its delay while it is allowed to", start=TimerDone(id=timer.id),
+                     blocks=tuple(dict.fromkeys(needed)))
+            return
         equation(target, Role.OUTPUT, f"Timer control for {target} ({timer.type.value}, {timer.preset}s)", timer=timer, **network)
 
     @staticmethod
@@ -400,7 +408,7 @@ class _Generator:
                 start=any_of(on), held=held, blocks=tuple(dict.fromkeys(blocks)), operations=tuple(operations),
                 timer=self._timer(timer) if timer else None, counter=counter))
 
-        own = [ir.signal_trigger(o) for d in plan.outputs for o in ir.operations_on(d, ActionType.INHIBIT)]
+        own = [ir.signal_trigger(o) for d in plan.outputs for o in ir.requirements_on(d)]
         self.add_awaited([plan.start, plan.stop, plan.reset, *own, *(t.trigger for s in plan.steps for t in s.transitions)])
 
         def off_while(when: Expression) -> Block:
@@ -409,8 +417,9 @@ class _Generator:
         stops = [Block(kind=BlockKind.STOP, when=trigger_expression(ir, plan.stop))] if plan.stop else []
         resets = [Block(kind=BlockKind.RESET, when=trigger_expression(ir, plan.reset))] if plan.reset else []
         halts = stops + resets
-        inhibits = {d: [Block(kind=BlockKind.INHIBIT, when=self._when(o))
-                        for o in ir.operations_on(d, ActionType.INHIBIT) if o.trigger] for d in plan.outputs}
+        lasting = trigger_expression(ir, plan.runs_while) if plan.runs_while else TRUE
+        ended = [Block(kind=BlockKind.PERMIT, when=negate(lasting))] if plan.runs_while else []
+        inhibits = {d: [Block(kind=BlockKind.INHIBIT, when=self._when(o)) for o in ir.requirements_on(d)] for d in plan.outputs}
 
         # A new press counts only while nothing is running, so repeated or held Start cannot restart a step.
         trigger = trigger_expression(ir, plan.start)
@@ -420,11 +429,15 @@ class _Generator:
         pressed = [all_of([condition_expression(c) for c in map(ir.condition, alternative) if "BUTTON" in c.source]
                           or [condition_expression(ir.condition(c)) for c in alternative])
                    for alternative in plan.start]
-        equation("remember that start was given", seen, pressed or [start], held=not pressed)
+        if plan.runs_while == plan.start and plan.start:
+            # The signal that runs the sequence is used up when it has begun, and also if it was there during a stop. It has to come again.
+            equation("remember that the start signal was used", seen, [start, *(all_of([trigger, b.when]) for b in halts)], ended, held=True)
+        else:
+            equation("remember that start was given", seen, pressed or [start], held=not pressed)
         if stops:
             interrupted = all_of([run, *([negate(last)] if last else []), trigger_expression(ir, plan.stop)])
             equation("stopped before the last step", abort, [interrupted], [off_while(start), *resets], held=True)
-        equation("sequence active", run, [start], halts, held=True, operations=plan.stop_operations)
+        equation("sequence active", run, [start], halts + ended, held=True, operations=plan.stop_operations)
 
         used = {s.id: Memory(id=f"{s.id}_USED") for s in plan.steps for t in s.transitions if t.needs_new_signal}
 
@@ -513,6 +526,11 @@ class _Generator:
 
 _BLOCK_KINDS = {ActionType.TURN_OFF: BlockKind.STOP, ActionType.RESET: BlockKind.RESET,
                 ActionType.INHIBIT: BlockKind.INHIBIT}
+
+
+def waits_behind_the_delay(op: Operation, delays: list[Timer], run_on: Timer | None) -> bool:
+    """Whether a requirement acts on the output after its delay. What is only needed for running must not hold back the time."""
+    return op.role == OperationRole.REQUIREMENT and bool(delays) and not run_on
 
 
 def done_bit(block_id: str) -> str:

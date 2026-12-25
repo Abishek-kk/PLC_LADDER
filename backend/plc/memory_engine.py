@@ -223,8 +223,10 @@ def _check_sequence_memory(ir: ProgramIR, scan: Scan, plan: SequencePlan, report
     if stale:
         report.fail(plan.outputs, f"in its sequence, steps left over from an earlier run could switch something on "
                                   f"({example(stale)}).")
-    for name, trigger in (("Stop", plan.stop), ("Reset", plan.reset)):
-        left = scan.find(all_of([scan.always(trigger_expression(ir, trigger)), any_of(stored)])) if trigger else None
+    ends = [(name, trigger_expression(ir, trigger)) for name, trigger in (("Stop", plan.stop), ("Reset", plan.reset)) if trigger]
+    ends += [("the end of its signal", negate(trigger_expression(ir, plan.runs_while)))] if plan.runs_while else []
+    for name, when in ends:
+        left = scan.find(all_of([scan.always(when), any_of(stored)]))
         if left:
             report.fail(plan.outputs, f"in its sequence, {name} would not clear every step ({example(left)}).")
 
@@ -423,7 +425,8 @@ def _kind_and_purpose(e: Equation, plans: list[SequencePlan], owner: str) -> tup
         return MemoryKind.STEP, f"step {step.number}: {', '.join(step.active_outputs) or 'all outputs off'}"
     return {
         "START": (MemoryKind.EVENT, "a new start command has been accepted"),
-        "START_SEEN": (MemoryKind.SIGNAL, "remembers that the sequence has started by itself after power-up, so it runs only once"
+        "START_SEEN": (MemoryKind.SIGNAL, "remembers that the start signal was already used, or was there during a stop, until it ends"
+                       if e.held and e.blocks else "remembers that the sequence has started by itself after power-up, so it runs only once"
                        if e.held else "remembers that the start condition was already there, so it does not start again until it clears"),
         "ABORT": (MemoryKind.STATUS, "shows that the last run was stopped before its last step; no rung depends on it"),
         "RUN": (MemoryKind.RUN_STATE, f"remembers that the sequence of {', '.join(plan.outputs)} is running"),

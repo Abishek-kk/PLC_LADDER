@@ -35,6 +35,18 @@ class ActionType(str, Enum):
     INHIBIT = "INHIBIT"
 
 
+class OperationRole(str, Enum):
+    """How the trigger of an operation acts. The IR builder decides it once, from the words. Every later stage reads it here, so that no
+    two of them can take the same instruction differently."""
+    EVENT = "EVENT"              # a start at a moment: the output, or its sequence, goes on without the signal
+    LEVEL = "LEVEL"              # a start that lasts: the output is on as long as its trigger is true, and nothing is stored
+    STEP = "STEP"                # a start that has its place after an earlier operation
+    STOP = "STOP"                # ends its own output; in a sequence, at its place in the order
+    GLOBAL_STOP = "GLOBAL_STOP"  # ends whatever runs, at any moment; it takes a new start to begin again
+    RESET = "RESET"              # brings a sequence, a timer or a counter back to its beginning
+    REQUIREMENT = "REQUIREMENT"  # "only if ...": without it the output is off, also after it has started
+
+
 class ConditionKind(str, Enum):
     DEVICE_STATE = "DEVICE_STATE"
     TIMER_DONE = "TIMER_DONE"
@@ -86,6 +98,8 @@ class Condition(_Strict):
     transition: bool = False
     # Set when only the change itself counts ("on the rising edge of ..."); `state` is then the state after it.
     edge: Optional[Literal["RISING", "FALLING"]] = None
+    # What an input does ("Sensor 1 turns off"), as opposed to how it is ("Sensor 1 is off").
+    happens: bool = False
     text: str = ""
 
 
@@ -128,6 +142,8 @@ class Operation(_Strict):
     action: ActionType
     target: str
     trigger: Trigger = Field(default_factory=list)
+    role: Optional[OperationRole] = None
+    required: Trigger = Field(default_factory=list)  # of a REQUIREMENT: what must be true; its trigger is the opposite
     resolution: Resolution = Resolution.RESOLVED
     notes: list[str] = Field(default_factory=list)
     trace: Trace
@@ -201,6 +217,15 @@ class Unresolved(_Strict):
     affects_stop: bool = False
 
 
+class Question(_Strict):
+    """Something that the instructions leave open and that nobody but the user can decide."""
+    statement: str
+    devices: list[str]
+    text: str
+    answers: list[str]
+    blocking: bool = False  # without an answer there is no rung; otherwise the ladder does what was said literally
+
+
 class ProgramIR(_Strict):
     version: str = IR_VERSION
     statements: list[Statement] = Field(default_factory=list)
@@ -215,6 +240,7 @@ class ProgramIR(_Strict):
     controls: list[SequenceControl] = Field(default_factory=list)
     memory_rules: list[MemoryRule] = Field(default_factory=list)
     unresolved: list[Unresolved] = Field(default_factory=list)
+    questions: list[Question] = Field(default_factory=list)
 
     def device(self, device_id: str) -> Optional[Device]:
         return next((d for d in self.devices if d.id == device_id), None)
@@ -232,6 +258,13 @@ class ProgramIR(_Strict):
         return [o for o in self.operations
                 if o.target == target and (not actions or o.action in actions)]
 
+    def operations_of(self, *actions: ActionType) -> list[Operation]:
+        return [o for o in self.operations if o.action in actions and self.device(o.target)]
+
+    def requirements_on(self, target: str) -> list[Operation]:
+        """What must not be so while the output runs. A stop button that is said the same way ends the run instead."""
+        return [o for o in self.operations_on(target, ActionType.INHIBIT) if o.trigger and o.role != OperationRole.GLOBAL_STOP]
+
     def on_state(self, device_id: str) -> Optional[State]:
         return next((s for s in self.states
                      if s.subject == device_id and s.value == StateValue.ON), None)
@@ -246,20 +279,6 @@ class ProgramIR(_Strict):
         """What must also be true when the delay of the operation is over: 'after 5 seconds, start A if S is active'."""
         found = [[c for c in a if self.condition(c).kind != ConditionKind.TIMER_DONE] for a in op.trigger]
         return found if self.timer_of(op) and all(found) else []
-
-    def lasts_by_itself(self, trigger: Trigger, held: set[str], seen: tuple[str, ...] = ()) -> bool:
-        """Whether a trigger consists of sensors, and of outputs that only repeat sensors ("Motor 1 runs while Sensor 1 is active").
-        A button is only pressed for a moment, and an output that is held or stopped by something else stores its state."""
-        for c in [self.condition(c) for alternative in trigger for c in alternative]:
-            if c.kind != ConditionKind.DEVICE_STATE or c.edge or "BUTTON" in c.source or c.source in seen:
-                return False
-            if self.device(c.source).role == DeviceRole.INPUT:
-                continue
-            operations = self.operations_on(c.source)
-            if c.source in held or any(o.action != ActionType.TURN_ON or self.timer_of(o) for o in operations) \
-                    or not self.lasts_by_itself([a for o in operations for a in o.trigger], held, (*seen, c.source)):
-                return False
-        return True
 
     def lasting_in(self, trigger: Trigger) -> list[Timer]:
         """The timers that measure how long a condition of the trigger has lasted. They belong to the condition, not to an output."""

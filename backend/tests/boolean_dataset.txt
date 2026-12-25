@@ -4,6 +4,7 @@
 # M1 = (START or M1) and not STOP       an output on its own right side is its own previous state
 # M1 = TON 5: START and S1              on after the condition has been true for 5 s
 # M1 = TON 5: (START or HELD) and ...   HELD: the condition of this timer was already true
+# T1 = TON 5: START; M1 = T1 and S1    T1 is a time and no output
 # RISE(S1), FALL(S1)                    true only in the moment of the change
 # REFUSE                                no logic may be generated; the user must be told why
 #
@@ -12,6 +13,9 @@
 #
 # "Before Problem 8:" lines mark labels changed because the requirement changed: since Problem 8 a start button
 # together with a separate stop command means that the output keeps running after the button is released.
+#
+# "Before the semantic rules:" lines mark labels changed because the requirement changed: a delay counts from its event, and what is
+# only required ("only if", "as long as") holds the output back without beginning the delay again.
 #
 # First run of each set, before anything was changed because of it (correct / refused / wrong):
 #   A 54/1/5 of 60   B 36/7/7 of 50   C 21/3/6 of 30   D 21/3/6 of 30   E 19/7/4 of 30
@@ -228,7 +232,8 @@ Start Motor 1 when Start is pressed and Motor 2 is not running. Start Motor 2 wh
 Turn on the lamp for as long as Sensor 1 and Sensor 2 disagree. => INDICATOR_LAMP = S1 != S2
 Run the fan when it is not the case that both Sensor 1 and Sensor 2 are active. => FAN = not (S1 and S2)
 Start Motor 1 when at least one of Start and Sensor 1 is active and Stop is not pressed. => M1 = (START or S1) and not STOP
-Switch on the pump 2 seconds after Sensor 1 turns on, as long as Sensor 2 stays off. => PUMP = TON 2: S1 and not S2
+# Before the semantic rules: PUMP = TON 2: S1 and not S2
+Switch on the pump 2 seconds after Sensor 1 turns on, as long as Sensor 2 stays off. => T1 = TON 2: S1; PUMP = T1 and not S2
 Start the motor when Start is pressed and seal it in. Any of Stop, the emergency stop or the overload must stop it. => MOTOR = (START or MOTOR) and not STOP and not ESTOP and not OVERLOAD_RELAY
 Turn on the lamp when Sensor 1 has just turned off. Turn it off when Reset is pressed. => REFUSE
 Motor 1 should not run if Sensor 1 is active or Sensor 2 is not active. Start Motor 1 when Start is pressed. => M1 = START and not S1 and S2

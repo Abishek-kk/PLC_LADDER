@@ -10,15 +10,19 @@ from dataclasses import dataclass, field
 from .boolean_engine import Equation, Role, build_equations, clear_in_first_scan, unsupported_devices
 from .boolean_validator import check_equations, impossible, outputs_using
 from .ir import ClarificationIssue, PowerUp
-from .ir_builder import describe_trigger, device_role, is_abort, relationship_graph, same_trigger
+from .ir_builder import describe_trigger, device_role, relationship_graph, same_trigger
 from .memory_engine import apply_power_rules, check_first_scan, check_memory, restarts_by_itself
 from .sequence_engine import Implementation, SequenceReport, plan_sequences
 from .program_ir import (
-    ActionType, Condition, ConditionKind, DeviceRole, Operation, ProgramIR, Resolution, SignalState,
+    ActionType, Condition, ConditionKind, DeviceRole, Operation, OperationRole, ProgramIR, Resolution, SignalState,
 )
 
 
 SHORTEST_USEFUL = 0.01  # seconds; a timer is only looked at once per scan, which often takes about this long
+_ROLES = {
+    ActionType.TURN_ON: {OperationRole.EVENT, OperationRole.LEVEL, OperationRole.STEP},
+    ActionType.INHIBIT: {OperationRole.REQUIREMENT, OperationRole.GLOBAL_STOP}, ActionType.TURN_OFF: {OperationRole.STOP, OperationRole.GLOBAL_STOP},
+    ActionType.RESET: {OperationRole.RESET, OperationRole.STOP, OperationRole.GLOBAL_STOP}}
 
 
 @dataclass
@@ -123,6 +127,11 @@ def _check_structure(ir: ProgramIR, report: IRReport) -> None:
     outputs = {d.id for d in ir.devices if d.role == DeviceRole.OUTPUT}
     for o in ir.operations:
         check_trigger(o.id, o.trigger)
+        check_trigger(o.id, o.required)
+        if o.role not in _ROLES[o.action]:
+            faults.append(f"{o.id} does not say how its trigger acts: {o.action.value} cannot be {o.role.value if o.role else 'without a role'}.")
+        elif o.role == OperationRole.LEVEL and (state := ir.on_state(o.target)) and state.held:
+            faults.append(f"{o.id} says that {o.target} follows its signal, but {state.id} says that it is stored.")
         valid = outputs | timers | counters if o.action == ActionType.RESET else outputs
         if o.target not in valid:
             faults.append(f"{o.id} cannot {o.action.value} '{o.target}': it is not a valid target.")
@@ -153,7 +162,7 @@ def _check_structure(ir: ProgramIR, report: IRReport) -> None:
     for s in ir.sequences:
         if not {o for step in s.steps for o in step} <= operations:
             faults.append(f"Sequence {s.id} refers to an operation that does not exist.")
-    for u in ir.unresolved:
+    for u in [*ir.unresolved, *ir.questions]:
         if u.statement not in statements or not set(u.devices) <= devices:
             faults.append("An unresolved item refers to a statement or device that does not exist.")
 
@@ -177,6 +186,11 @@ def _check_unresolved(ir: ProgramIR, report: IRReport) -> None:
         if u.affects_stop and not u.devices:
             report.error(f"A stop or reset instruction was not understood: \"{text[u.statement]}\"",
                          f"The generated ladder does not include it. {u.reason}")
+    for q in ir.questions:
+        issue = ClarificationIssue(message=q.text, severity="error" if q.blocking else "warning",
+                                   suggestion=f"From: \"{text[q.statement]}\". Say " + " or ".join(f"'{a}'" for a in q.answers) + ".")
+        if issue not in report.issues:
+            report.issues.append(issue)
     for o in ir.operations:
         if o.resolution == Resolution.ASSUMED:
             for note in o.notes:
@@ -295,7 +309,7 @@ def _check_automatic_restart(ir: ProgramIR, report: IRReport) -> None:
             return start.state == SignalState.OFF
         if "BUTTON" in start.source:
             return start.state == SignalState.ON
-        return not is_abort(ir, stop)
+        return stop.role != OperationRole.GLOBAL_STOP
 
     skipped = {*report.withheld, *report.sequences.managed}
     for d in (d for d in ir.devices if d.role == DeviceRole.OUTPUT and d.id not in skipped):
@@ -319,21 +333,30 @@ def _check_automatic_restart(ir: ProgramIR, report: IRReport) -> None:
 
 def _check_starts_at_power_up(ir: ProgramIR, report: IRReport) -> None:
     """"Start Motor 2 only if S1 is not active" names no start. S1 is off already when the PLC starts, so Motor 2 does not wait for the
-    start button of the other outputs. That may be meant, for example for a lamp, so it is reported and not changed."""
+    start button of the other outputs. That may be meant, for example for a lamp, so it is reported and not changed. Without a start
+    button it is reported if S1 is only named as a permission: "Start Motor 2 when S1 is not active" does say what starts it."""
     def starts(device: str) -> list[list[Condition]]:
         return [[ir.condition(c) for c in a] for o in ir.operations_on(device, ActionType.TURN_ON) for a in ir.device_trigger(o)]
 
+    def only_permitted(device: str) -> bool:
+        return any(o.required for o in ir.operations_on(device, ActionType.TURN_ON))
+
     outputs = [d.id for d in ir.devices if d.role == DeviceRole.OUTPUT and d.id not in report.withheld]
     buttons = list(dict.fromkeys(c.source for d in outputs for a in starts(d) for c in a if c.source.startswith("START_BUTTON")))
-    for device in [d for d in outputs if buttons and d not in report.sequences.managed]:
+    for device in [d for d in outputs if d not in report.sequences.managed and (buttons or only_permitted(d))]:
         for alternative in starts(device):
             if alternative and all(c.state == SignalState.OFF and not c.edge and ir.device(c.source)
                                    and ir.device(c.source).role == DeviceRole.INPUT for c in alternative):
                 names = " and ".join(dict.fromkeys(c.source for c in alternative))
-                report.warn(
-                    f"{device} does not wait for {' or '.join(buttons)}: it starts because {names} is off, and that is already so when the "
-                    "PLC starts.",
-                    f"If {device} belongs to a sequence, say what it follows, for example 'After Motor 1 starts, start ... only if ...'.")
+                if buttons:
+                    report.warn(
+                        f"{device} does not wait for {' or '.join(buttons)}: it starts because {names} is off, and that is already so when "
+                        "the PLC starts.",
+                        f"If {device} belongs to a sequence, say what it follows, for example 'After Motor 1 starts, start ... only if ...'.")
+                else:
+                    report.warn(
+                        f"Nothing says what starts {device}: it only needs {names} to be off, and that is already so when the PLC starts.",
+                        "If something has to start it, say what, for example 'When Start is pressed, start ... only if ...'.")
                 break
 
 

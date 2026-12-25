@@ -13,6 +13,7 @@ from typing import Iterable, Mapping
 
 from .boolean_engine import (
     FIRST_SCAN_DONE, OFF_ACTIONS, BlockKind, Equation, Role, edge_memory, expand_edges, output_targets, timer_instances,
+    waits_behind_the_delay,
 )
 from .expressions import (
     FALSE, TRUE, CounterDone, Edge, Equal, Expression, Memory, NotEqual, TimerDone, all_of, any_of, satisfying_values,
@@ -20,7 +21,7 @@ from .expressions import (
 )
 from .ir import CounterType, TimerType
 from .program_ir import (
-    ActionType, ConditionKind, Counter, DeviceRole, ProgramIR, SignalState, Timer, condition_expression, trigger_expression,
+    ActionType, ConditionKind, Counter, DeviceRole, OperationRole, ProgramIR, SignalState, Timer, condition_expression, trigger_expression,
 )
 from .sequence_engine import Implementation, SequencePlan
 
@@ -259,6 +260,8 @@ class _Asked:
     late: list[tuple[str, Expression]]    # the same for a stop that only applies after a delay
     delay: Timer | None                   # between the start and the output
     run_on: Timer | None                  # between the late stop and the output
+    needed: list[tuple[str, Expression]]  # requirements that act behind the delay: they hold the output off, but not the time
+    follows: bool                         # the output lasts as long as its signal, so its start must not be stored
 
     @classmethod
     def of(cls, ir: ProgramIR, device: str) -> _Asked:
@@ -270,13 +273,16 @@ class _Asked:
         stops = [o for o in ir.operations if o.trigger and (
             o.target == device and o.action in (*OFF_ACTIONS, ActionType.INHIBIT)
             or delay and o.target == delay.id and o.action == ActionType.RESET)]
-        blocks = [(o.trace.normalized, when(o)) for o in stops if not ir.timer_of(o)]
+        run_on = next((t for o in stops if (t := ir.timer_of(o))), None)
+        needed = [o for o in stops if waits_behind_the_delay(o, [delay] if delay else [], run_on)]
+        blocks = [(o.trace.normalized, when(o)) for o in stops if not ir.timer_of(o) and o not in needed]
         if state and state.while_conditions:
             level = trigger_expression(ir, state.while_conditions)
             blocks.append((f"run only while {to_text(level)}", negate(level)))
         return cls(any_of(when(o) for o in starts) if starts else None, bool(state and state.held), blocks,
-                   [(o.trace.normalized, when(o)) for o in stops if ir.timer_of(o)], delay,
-                   next((t for o in stops if (t := ir.timer_of(o))), None))
+                   [(o.trace.normalized, when(o)) for o in stops if ir.timer_of(o)], delay, run_on,
+                   [(o.trace.normalized, when(o)) for o in needed],
+                   bool(starts) and all(o.role == OperationRole.LEVEL for o in starts))
 
     def timers(self) -> list[tuple[Timer, TimerType]]:
         """What the output waits for, in this order. A stop after a delay is an off-delay."""
@@ -328,16 +334,24 @@ def _check_device(ir: ProgramIR, scan: Scan, device: str, report: LogicReport) -
         report.fail([device], "its logic does not wait for the delay that was asked for.")
         return
 
+    for name, when in asked.needed:
+        broken = scan.find(all_of([scan.read_by(when, device), Memory(id=device)]))
+        if broken:
+            report.fail([device], f"'{name}' does not switch it off ({example(broken)}).")
+            return
+
     # The output, or its delay, follows its own condition or a bit that stores the start signal.
     for bit in [t for t in dict.fromkeys([*followers, *([late] if late else [])]) if t != device or not late]:
         stage = scan.equations[bit]
         source = scan.read_by(stage.start, bit)
+        if bit == device:
+            source = all_of([source, *(negate(scan.read_by(when, device)) for _, when in asked.needed)])
         broken = scan.find(NotEqual(left=Memory(id=enabled(bit) if stage.timer else bit), right=source))
         if broken:
             report.fail([device], f"{'its delay' if stage.timer else bit} does not follow {to_text(stage.start)} ({example(broken)}).")
             return
     value = Memory(id=enabled(control) if scan.equations[control].timer else control)
-    remembered = bool(followers)
+    remembered = scan.equations[control].held and not asked.follows
 
     blocks = asked.blocks + asked.late
     for name, when in blocks:
@@ -481,7 +495,7 @@ def _check_meaning(ir: ProgramIR, device: str, report: LogicReport) -> None:
     if not asked.start or asked.start == TRUE:
         return
     start = expand_edges(asked.start)
-    blocks = [(name, expand_edges(when)) for name, when in asked.blocks + asked.late]
+    blocks = [(name, expand_edges(when)) for name, when in asked.blocks + asked.late + asked.needed]
     may_run = all_of(negate(when) for _, when in blocks)
     if satisfying_values(all_of([start, may_run])) is None:
         in_the_way = " and ".join(f"'{name}'" for name, when in blocks if satisfying_values(all_of([start, when])))
@@ -546,8 +560,9 @@ def _check_sequence(ir: ProgramIR, scan: Scan, plan: SequencePlan, report: Logic
 
     halts = [(name, trigger_expression(ir, trigger)) for name, trigger in (("Stop", plan.stop), ("Reset", plan.reset))
              if trigger]
-    inhibits = {d: [trigger_expression(ir, o.trigger) for o in ir.operations_on(d, ActionType.INHIBIT) if o.trigger]
-                for d in plan.outputs}
+    if plan.runs_while:
+        halts.append(("The end of its signal", negate(trigger_expression(ir, plan.runs_while))))
+    inhibits = {d: [trigger_expression(ir, o.trigger) for o in ir.requirements_on(d)] for d in plan.outputs}
     start = trigger_expression(ir, plan.start)
     undisturbed = all_of(negate(scan.ever(when)) for when in [w for _, w in halts] + sum(inhibits.values(), []))
     everything = any_of([bit(run), *(bit(s.id) for s in plan.steps), *map(bit, plan.outputs)])
@@ -613,6 +628,13 @@ def _check_sequence(ir: ProgramIR, scan: Scan, plan: SequencePlan, report: Logic
             broken = scan.find(all_of([now, undisturbed, negate(reaches(to))]), {**given, **fresh})
             if broken:
                 return fail(f"the change from {where} to step {plan.step(to).number} does not happen as planned", broken)
+        if plan.runs_while and plan.runs_while == plan.start:
+            # What was there during a stop, or has already begun the sequence, is no new start signal.
+            used = scan.find(all_of([scan.always(start), any_of(scan.always(when) for name, when in halts[:-1]),
+                                     negate(bit(plan.bit("START_SEEN")))]), given)
+            again = scan.find(all_of([bit(plan.bit("START")), bit(before(plan.bit("START_SEEN")))]), given)
+            if used or again:
+                return fail(f"a start signal from {where} would count twice", used or again)
         if current:
             waiting = all_of(negate(scan.ever(when)) for _, when in following)
             broken = scan.find(all_of([waiting, undisturbed, negate(reaches(current.id))]), given)

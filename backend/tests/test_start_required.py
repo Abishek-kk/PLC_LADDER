@@ -378,16 +378,16 @@ def test_delay_that_counts_from_nothing_is_refused(text):
     assert "Nothing says what '5 seconds' counts from" in messages(result, "error")
 
 
-@pytest.mark.parametrize("text", [
-    "Motor 1 runs while Sensor 2 is active. After 5 seconds, start Motor 2 only if Sensor 1 is not active.",
-    "Motor 1 runs while Sensor 2 is active. If Sensor 1 is not active, start Motor 2 after 5 seconds."])
-def test_motor_that_follows_a_sensor_still_does(text, style):
-    """Sensor 2 is the start command here, and it has to last."""
+@pytest.mark.parametrize("text, runs_on", [
+    ("Motor 1 runs while Sensor 2 is active. After 5 seconds, start Motor 2 only if Sensor 1 is not active.", False),
+    ("Motor 1 runs while Sensor 2 is active. If Sensor 1 is not active, start Motor 2 after 5 seconds.", True)])
+def test_motor_that_follows_a_sensor_still_does(text, runs_on, style):
+    """Sensor 2 is the start command here, and it has to last. "Only if" counts as long as Motor 2 runs, "if" when it is due."""
     plc = Program(text, style)
     assert plc.run(12) == set()
     assert plc.run(4.8, SENSOR_2=True) == {"MOTOR_1"}
     assert plc.run(0.4) == {"MOTOR_1", "MOTOR_2"}
-    assert plc.run(SENSOR_1=True) == {"MOTOR_1"}
+    assert plc.run(SENSOR_1=True) == ({"MOTOR_1", "MOTOR_2"} if runs_on else {"MOTOR_1"})
     assert plc.run(SENSOR_2=False, SENSOR_1=False) == set()
 
 
@@ -409,3 +409,89 @@ def test_motor_without_any_start_is_reported():
     text = "Press Start to run Motor 1. Start Motor 2 only if Sensor 1 is not active. Press Stop to stop everything."
     assert "MOTOR_2 does not wait for START_BUTTON" in messages(process_text(text), "warning")
     assert "does not wait for" not in messages(process_text(TASK), "warning")
+
+
+@pytest.mark.parametrize("text", ["Start Motor 2 only if Sensor 1 is not active.", "Run Motor 2 unless Sensor 1 is active.",
+                                  "Start Motor 2 provided that Sensor 1 is not active."])
+def test_motor_that_waits_for_nothing_is_reported_without_a_start_button_as_well(text):
+    assert "Nothing says what starts MOTOR_2" in messages(process_text(text), "warning")
+
+
+@pytest.mark.parametrize("text", ["Start Motor 2 when Sensor 1 is not active.", "When Sensor 1 is active, start Motor 2.",
+                                  "Start Motor 2 only if Sensor 1 is active.", "If Sensor 1 is active, run Motor 1, otherwise run Motor 2.",
+                                  "When Sensor 2 is active, start Motor 1. After 5 seconds, start Motor 2 only if Sensor 1 is not active."])
+def test_motor_that_is_started_by_a_sensor_is_not_reported(text):
+    result = process_text(text)
+    assert not messages(result, "error") and "Nothing says what starts" not in messages(result, "warning")
+
+
+# ── What the condition of Motor 2 must not change ──
+
+FOLLOWING = "Run Motor 1 while Sensor 2 is active. After 5 seconds, start Motor 2{}. {}"
+
+
+@pytest.mark.parametrize("stop", ["Press Stop to stop everything.", "Press Stop to stop both motors.", "Press Stop to stop Motor 1."])
+@pytest.mark.parametrize("condition", [" only if Sensor 1 is not active", " if Sensor 1 is not active", " unless Sensor 1 is active"])
+def test_motor_1_follows_its_sensor_whatever_motor_2_waits_for(condition, stop, style):
+    """Sensor 2 starts the sequence. After a stop that needs a new start: Sensor 2 has to go off and come again."""
+    plain, plc = Program(FOLLOWING.format("", stop), style), Program(FOLLOWING.format(condition, stop), style)
+    rng = random.Random(1)
+    signals = {"SENSOR_1": False, "SENSOR_2": False, "STOP_BUTTON": False}
+    stopped = False
+    for _ in range(300):
+        name = rng.choice(list(signals))
+        signals[name] = not signals[name]
+        on = plc.scan(0.5, **signals)[1]
+        stopped = signals["SENSOR_2"] and (stopped or signals["STOP_BUTTON"])
+        assert ("MOTOR_1" in on) == (signals["SENSOR_2"] and not stopped), signals
+        same = plain.scan(0.5, SENSOR_2=signals["SENSOR_2"], STOP_BUTTON=signals["STOP_BUTTON"])[1]
+        assert ("MOTOR_1" in same) == ("MOTOR_1" in on)
+
+
+@pytest.mark.parametrize("condition", ["", " only if Sensor 1 is not active", " if Sensor 1 is not active"])
+def test_sensor_that_stops_everything_is_not_ignored_during_the_delay(condition, style):
+    """Sensor 5 is no step that has to come first. It stops everything whenever it comes, and nothing goes on afterwards."""
+    plc = Program(f"Press Start to run Motor 1. After 5 seconds, start Motor 2{condition}. When Sensor 5 is active, stop both motors.", style)
+    for moment in (0, 2, 4.9, 8):
+        plc.press("START_BUTTON")
+        assert "MOTOR_1" in plc.run(moment)
+        assert plc.scan(0.05, SENSOR_5=True)[1].isdisjoint({"MOTOR_1", "MOTOR_2"})
+        assert not seen(plc, 7) and not seen(plc, 7, SENSOR_5=False)
+
+
+@pytest.mark.parametrize("condition", ["", " only if Sensor 1 is not active", " if Sensor 1 is not active"])
+def test_sensor_that_stops_one_motor_during_the_delay_is_refused(condition):
+    """This stop is a step, and the steps look at Sensor 5 only when its step has come. During the 5 seconds it would do nothing."""
+    result = process_text(f"Press Start to run Motor 1. After 5 seconds, start Motor 2{condition}. When Sensor 5 is active, stop Motor 1.")
+    assert "the timed step for MOTOR_2 and the signal from SENSOR_5 can come in either order" in messages(result, "error")
+    assert not result["program"]["rungs"]
+
+
+@pytest.mark.parametrize("start, begin", [("Press Start to run Motor 1", "START_BUTTON"), ("When Sensor 2 is active, start Motor 1", "SENSOR_2")])
+@pytest.mark.parametrize("condition", ["only if Sensor 1 is not active", "if Sensor 1 is not active"])
+def test_stop_in_every_scan_around_the_end_of_the_delay(start, begin, condition, style):
+    """A Stop of one scan, up to 3 scans before and after Motor 2 is due, leaves nothing pending. A new start waits 5 seconds again."""
+    text = f"{start}. After 5 seconds, start Motor 2 {condition}. Press Stop to stop everything."
+    plc = Program(text, style)
+    due = next(n for n in range(200) if "MOTOR_2" in plc.scan(0.05, **{begin: True})[1])
+    assert 5 <= due * 0.05 <= 5.2
+    for stop in range(due - 3, due + 4):
+        plc = Program(text, style)
+        for _ in range(stop):
+            plc.scan(0.05, **{begin: True})
+        assert plc.scan(0.05, **{begin: False}, STOP_BUTTON=True)[1].isdisjoint({"MOTOR_1", "MOTOR_2"})
+        assert not seen(plc, 12, STOP_BUTTON=False)
+        assert not seen(plc, 4.9, **{begin: True}) and seen(plc, 0.4)
+
+
+@pytest.mark.parametrize("target, branch", [
+    ("MOTOR_2", Not(arg=Device(id="SENSOR_1"))), ("SEQ1_START", Not(arg=Device(id="SENSOR_1"))), ("MOTOR_1", Not(arg=Device(id="SENSOR_1")))])
+def test_9_a_branch_round_the_starting_sensor_is_refused(target, branch):
+    """The validators know a sensor as the initiating event: the program passes, and a branch round the sensor is found."""
+    ir = ProgramIR.model_validate(process_text(TASK.replace("Press Start to run", "When Sensor 2 is active, start"))["ir"])
+    plans = validate_ir(ir).sequences.plans
+    equations = build_equations(ir, (), plans)
+    assert target in {e.target for e in equations}
+    assert not check_equations(ir, equations, plans).failures
+    damaged = [e.model_copy(update={"start": any_of([e.start, branch])}) if e.target == target else e for e in equations]
+    assert "MOTOR_2" in check_equations(ir, damaged, plans).failures
