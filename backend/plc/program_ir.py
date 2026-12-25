@@ -193,6 +193,7 @@ class MemoryRuleKind(str, Enum):
     RETAIN = "RETAIN"                  # the state survives a power failure
     NON_RETAIN = "NON_RETAIN"          # everything starts from off again
     RESET_PRIORITY = "RESET_PRIORITY"  # a stop or reset wins over a start at the same moment
+    NEW_START = "NEW_START"            # after a stop, and after the end, it takes a new start signal to run again
 
 
 class MemoryScope(str, Enum):
@@ -206,8 +207,9 @@ class MemoryRule(_Strict):
     """What was said about stored states themselves, e.g. "must not restart after a power failure"."""
     kind: MemoryRuleKind
     scope: MemoryScope = MemoryScope.DEVICES
-    devices: list[str] = Field(default_factory=list)  # empty: every device
+    devices: list[str] = Field(default_factory=list)  # empty: every device. NEW_START always names the ones it is about
     statement: str
+    button: str = ""  # NEW_START: the button that has to be pressed anew. Empty: whatever starts them has to come again
 
 
 class Unresolved(_Strict):
@@ -238,7 +240,7 @@ class RestartInhibit(_Strict):
     must not start again by that: the signal has to end first and come again."""
     device: str
     signal: Trigger                                     # what started the output and can still be there when the stop ends
-    stopped_by: list[str]                               # the GLOBAL_STOP operations after which it stays off
+    stopped_by: list[str]                               # the operations after which it stays off: GLOBAL_STOP, and with NEW_START any end
     released_by: Trigger = Field(default_factory=list)  # a button that starts the output as well: pressing it is a new start
 
 
@@ -277,6 +279,12 @@ class ProgramIR(_Strict):
 
     def operations_of(self, *actions: ActionType) -> list[Operation]:
         return [o for o in self.operations if o.action in actions and self.device(o.target)]
+
+    def ends_of(self, target: str) -> list[Operation]:
+        """Everything that can end the output or keep it from starting, also what brings the delay of its start back to zero."""
+        delays = {t.id for o in self.operations_on(target, ActionType.TURN_ON) if (t := self.timer_of(o))}
+        return [o for o in self.operations if o.action in (ActionType.TURN_OFF, ActionType.RESET, ActionType.INHIBIT)
+                and (o.target == target or o.target in delays)]
 
     def requirements_on(self, target: str) -> list[Operation]:
         """What must not be so while the output runs. A stop button that is said the same way ends the run instead."""

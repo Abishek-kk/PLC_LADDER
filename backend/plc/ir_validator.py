@@ -7,14 +7,16 @@ import re
 from collections import Counter as Tally
 from dataclasses import dataclass, field
 
-from .boolean_engine import Equation, Role, build_equations, clear_in_first_scan, unsupported_devices
+from .boolean_engine import Equation, Role, build_equations, clear_in_first_scan, lock_bit, unsupported_devices
 from .boolean_validator import check_equations, impossible, outputs_using
+from .expressions import Memory, any_of, satisfying_values, to_text
 from .ir import ClarificationIssue, PowerUp
 from .ir_builder import describe_trigger, device_role, relationship_graph, same_trigger
 from .memory_engine import apply_power_rules, check_first_scan, check_memory, restarts_by_itself
 from .sequence_engine import Implementation, SequenceReport, plan_sequences
 from .program_ir import (
-    ActionType, Condition, ConditionKind, DeviceRole, Operation, OperationRole, ProgramIR, Resolution, SignalState,
+    ActionType, Condition, ConditionKind, DeviceRole, MemoryRuleKind, Operation, OperationRole, ProgramIR, Resolution, SignalState,
+    trigger_expression,
 )
 
 
@@ -168,9 +170,18 @@ def _check_structure(ir: ProgramIR, report: IRReport) -> None:
     for r in ir.restart_inhibits:
         check_trigger(f"The restart inhibition of {r.device}", r.signal)
         check_trigger(f"The restart inhibition of {r.device}", r.released_by)
-        stops = {o.id for o in ir.operations_on(r.device) if o.role == OperationRole.GLOBAL_STOP}
+        anew = any(m.kind == MemoryRuleKind.NEW_START and r.device in m.devices for m in ir.memory_rules)
+        stops = {o.id for o in ir.ends_of(r.device) if o.role == OperationRole.GLOBAL_STOP or anew}
         if r.device not in outputs or not r.signal or not r.stopped_by or not set(r.stopped_by) <= stops:
             faults.append(f"The restart inhibition of '{r.device}' does not say which stop it belongs to, or which signal has to come again.")
+    for device in dict.fromkeys(d for m in ir.memory_rules if m.kind == MemoryRuleKind.NEW_START and not faults for d in m.devices):
+        inhibit = ir.restart_inhibit(device)
+        waits_for = {c for a in inhibit.signal for c in a} if inhibit else set()
+        pressed = {c.id for o in ir.operations_on(device, ActionType.TURN_ON) for a in ir.signal_trigger(o) for c in map(ir.condition, a)
+                   if c.kind == ConditionKind.DEVICE_STATE and "BUTTON" in c.source and c.state == SignalState.ON and not c.edge}
+        if any(satisfying_values(trigger_expression(ir, [[*a, c]])) is not None for c in pressed - waits_for
+               for o in ir.ends_of(device) for a in ir.signal_trigger(o)):
+            faults.append(f"{device} needs a new press of its start button after a stop, but nothing makes it wait for that.")
     for device in [d for d, n in Tally(r.device for r in ir.restart_inhibits).items() if n > 1]:
         faults.append(f"There are two restart inhibitions for '{device}'.")
     for t in ir.timers:
@@ -396,6 +407,13 @@ def _check_logic(ir: ProgramIR, report: IRReport) -> None:
     report.equations = equations
     for message, suggestion in logic.warnings + memory.warnings:
         report.warn(message, suggestion)
+    for device in dict.fromkeys(d for m in ir.memory_rules if m.kind == MemoryRuleKind.NEW_START for d in m.devices):
+        own = next((e for e in equations if e.target == device), None)
+        wanted = ir.requirements_on(device)
+        if wanted and own and own.blocks and not own.held and not any(b.when == Memory(id=lock_bit(device)) for b in own.blocks):
+            off = to_text(any_of(trigger_expression(ir, o.trigger) for o in wanted))
+            report.warn(f"{device} is off while {off} is true and runs again by itself when that ends, without a new start: what started it goes "
+                        "on in the meantime.", f"If it has to wait for a new start then as well, say it as a stop: 'When ..., stop {device}'.")
     for device in restarts_by_itself(equations):
         report.warn(f"{device} can start by itself as soon as power returns, because its state is kept without power.",
                     "Make sure that an unexpected start cannot hurt anybody, and place the variables declared as RETAIN in "

@@ -20,8 +20,8 @@ from .expressions import CounterDone, Edge, signals
 from .ir import ClarificationIssue, CounterType, TimerType
 from .ir_builder import describe_trigger, split_device_id, trigger_signature, uses_stop_device
 from .program_ir import (
-    ActionType, Condition, ConditionKind, ControlKind, DeviceRole, Operation, OperationRole, ProgramIR, SignalState, Timer, Trigger,
-    _Strict, trigger_expression,
+    ActionType, Condition, ConditionKind, ControlKind, DeviceRole, MemoryRuleKind, Operation, OperationRole, ProgramIR, SignalState, Timer,
+    Trigger, _Strict, trigger_expression,
 )
 
 _ENDS_ON = (ActionType.TURN_OFF, ActionType.RESET)
@@ -193,7 +193,8 @@ def plan_sequences(ir: ProgramIR, withheld: Iterable[str] = ()) -> SequenceRepor
     groups = planner.groups()
     for devices in groups:
         planner.plan(devices)
-    named = any(re.search(r"\b(?:sequence|cycle)\b", s.text.lower()) for s in ir.statements)
+    rules = {r.statement for r in ir.memory_rules}  # "... before the sequence can run again" says nothing about an order
+    named = any(re.search(r"\b(?:sequence|cycle)\b", s.text.lower()) for s in ir.statements if s.id not in rules)
     if named and len(groups) > 1 and not report.plans and not report.blocked:
         report.warn(f"The instructions mention a sequence, but nothing says in which order {_names(sum(groups, []))} "
                     "work: each follows only its own signal.",
@@ -309,6 +310,7 @@ class _Planner:
         needs_memory = self._needs_memory(events) or bool(stops) and linked and any(map(self._begins_by_sensor, events))
         try:
             self._check_understood(devices, events)
+            self._check_new_press(events, stops)
             drafts = self._chain(devices, events)
             plan = self._describe(devices, drafts, stops, needs_memory)
         except _NotOneChain as problem:
@@ -374,6 +376,16 @@ class _Planner:
             if missing_step or u.affects_stop:
                 raise _Impossible(f"it belongs to a sequence with an instruction that was not understood: "
                                   f"\"{text[u.statement]}\".", "Rephrase that instruction and generate again.")
+
+    def _check_new_press(self, events: list[_Event], stops: list[Operation]) -> None:
+        """'Hold Start for 3 seconds' is a start when the time is over, also if the button has been held since before the stop."""
+        ir = self.ir
+        anew = {d for r in ir.memory_rules if r.kind == MemoryRuleKind.NEW_START for d in r.devices}
+        held = [c.source for e in events for o in e.operations if o.action == ActionType.TURN_ON and o.target in anew
+                for t in ir.lasting_of(o) for a in t.enabled_by for c in map(ir.condition, a) if "BUTTON" in c.source]
+        if held and stops:
+            raise _Impossible(f"it takes a new press of {held[0]} after a stop, but the sequence begins when the button has been held for some "
+                              "time, and that can be the press from before the stop.", "Let the sequence begin with the press itself.")
 
     # -- ordering ------------------------------------------------------
 
