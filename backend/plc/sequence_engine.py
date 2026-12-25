@@ -319,7 +319,7 @@ class _Planner:
         """Whether a button starts a device that later steps need, but nothing keeps it on after the press."""
         for e in events:
             momentary = any("BUTTON" in c.source for c in e.inputs)
-            unheld = {d for d in e.starts if not ((s := self.ir.on_state(d)) and s.held)}
+            unheld = {d for d in e.starts if not ((s := self.ir.on_state(d)) and s.held and not s.reading)}
             followed = any(later.after is e or any(r.source in unheld for r in later.refs) for later in events)
             if momentary and followed:
                 return True
@@ -522,9 +522,10 @@ class _Planner:
             self._report_start_and_stop(plan, stops, drafts)
         return plan
 
-    @staticmethod
-    def _is_reset(op: Operation) -> bool:
-        return op.action == ActionType.RESET and op.trace.phrase.startswith("reset")
+    def _is_reset(self, op: Operation) -> bool:
+        """'Clear all steps when Stop is pressed' is a stop; with any other signal it is a reset."""
+        return op.action == ActionType.RESET and (
+            op.trace.phrase.startswith("reset") or op.trace.phrase.startswith("clear") and not is_abort(self.ir, op))
 
     def _merged(self, operations: list[Operation]) -> Trigger:
         merged: Trigger = []

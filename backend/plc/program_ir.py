@@ -130,6 +130,7 @@ class State(_Strict):
     exited_by: list[str] = Field(default_factory=list)
     while_conditions: Trigger = Field(default_factory=list)
     statements: list[str] = Field(default_factory=list)  # where the state was asked for
+    reading: str = ""  # how the instructions were read when they do not say whether the state is stored
 
 
 class Relationship(_Strict):
@@ -160,6 +161,27 @@ class SequenceControl(_Strict):
     statement: str
 
 
+class MemoryRuleKind(str, Enum):
+    RETAIN = "RETAIN"                  # the state survives a power failure
+    NON_RETAIN = "NON_RETAIN"          # everything starts from off again
+    RESET_PRIORITY = "RESET_PRIORITY"  # a stop or reset wins over a start at the same moment
+
+
+class MemoryScope(str, Enum):
+    DEVICES = "DEVICES"
+    COUNTER = "COUNTER"
+    TIMER = "TIMER"
+    SEQUENCE = "SEQUENCE"
+
+
+class MemoryRule(_Strict):
+    """What was said about stored states themselves, e.g. "must not restart after a power failure"."""
+    kind: MemoryRuleKind
+    scope: MemoryScope = MemoryScope.DEVICES
+    devices: list[str] = Field(default_factory=list)  # empty: every device
+    statement: str
+
+
 class Unresolved(_Strict):
     statement: str
     reason: str
@@ -179,6 +201,7 @@ class ProgramIR(_Strict):
     relationships: list[Relationship] = Field(default_factory=list)
     sequences: list[Sequence] = Field(default_factory=list)
     controls: list[SequenceControl] = Field(default_factory=list)
+    memory_rules: list[MemoryRule] = Field(default_factory=list)
     unresolved: list[Unresolved] = Field(default_factory=list)
 
     def device(self, device_id: str) -> Optional[Device]:

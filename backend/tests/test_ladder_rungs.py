@@ -79,8 +79,8 @@ RUNGS = {
         "Turn on the fan when (Sensor 1 is active and (Sensor 2 or Sensor 3 is active)) or Sensor 4 is active.",
         {"FAN": "[SENSOR_1 [SENSOR_2 | SENSOR_3] | SENSOR_4]"}),
     "6 a closed contact asked for twice": (
-        "Start Motor 1 when Start is pressed and Sensor 1 is not active. Stop Motor 1 when Sensor 1 is active.",
-        {"MOTOR_1": "/SENSOR_1 START_BUTTON"}),
+        "Start Motor 1 when Sensor 2 is active and Sensor 1 is not active. Stop Motor 1 when Sensor 1 is active.",
+        {"MOTOR_1": "/SENSOR_1 SENSOR_2"}),
     "6 open and closed contacts": (
         "Start Motor 1 when Start is pressed and Sensor 1 is not active.",
         {"MOTOR_1": "START_BUTTON /SENSOR_1"}),

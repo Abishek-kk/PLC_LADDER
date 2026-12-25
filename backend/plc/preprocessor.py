@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 
+from .memory_grammar import split_rules
+
 
 _CONTRACTIONS = {
     "don't": "do not", "doesn't": "does not", "won't": "will not",
@@ -79,5 +81,5 @@ def _split_sentences(text: str) -> list[str]:
     for part in parts:
         part = part.replace("DECIMALDOT", ".")
         sub = re.split(r",\s*(?:and\s+)?(?=(?:then|also(?! (?:when|if)\b)|next|after that|finally|first|second|third)\b)", part)
-        result.extend(sub)
+        result.extend(rule for s in sub for rule in split_rules(s))
     return result

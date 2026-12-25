@@ -154,11 +154,12 @@ class TestMomentary:
         rung = _get_rung("Start the motor only while Start is pressed.")
         assert rung["logic"]["latching"] is False
 
-    def test_start_stop_pair_no_latch(self):
+    def test_start_button_with_separate_stop_latches(self):
+        """Changed with Problem 8: a stop of its own only makes sense if the motor outlasts the press."""
         text = "Turn ON the motor when Start is pressed. Turn OFF the motor when Stop is pressed."
         rung = _get_rung(text)
-        assert rung["logic"]["latching"] is False
-        assert _rung_branches(rung) == []
+        assert rung["logic"]["latching"] is True
+        assert _rung_branches(rung) == [[("MOTOR", "NO")]]
 
 
 # ============================================================

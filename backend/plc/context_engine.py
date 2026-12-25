@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from .parser import ParsedInstruction, ParsedEntity, ParsedAction
+from .parser import ParsedInstruction, ParsedEntity, ParsedAction, named_outputs
 
 
 _SEQUENTIAL_MARKERS = [
@@ -19,7 +19,8 @@ _CONCURRENT_PATTERN = re.compile(
 )
 
 _DEPENDENCY_STOP_PATTERN = re.compile(
-    r"\b(?:after|once|when)\s+([\w\s]+?)\s+(?:stops?|is\s+(?:off|stopped)|finishes?|completes?)\b"
+    r"\b(?:after|once|when)\s+((?:(?!\b(?:after|once|when|if|while|until|unless)\b)[\w\s])+?)"  # one clause, not the next one
+    r"\s+(?:stops?|is\s+(?:off|stopped)|finishes?|completes?)\b"
 )
 
 _NEGATION_PATTERN = re.compile(
@@ -356,7 +357,7 @@ def _handle_termination_groups(instructions: list[ParsedInstruction]) -> None:
         if not any(a.action_type == "STOP" for a in inst.actions):
             continue
         has_stop_input = any("STOP" in inp.canonical for inp in inst.inputs)
-        if has_stop_input and len({o.canonical for o in inst.outputs}) > 1:
+        if has_stop_input and len({o.canonical for o in named_outputs(inst)}) > 1:
             inst.latching_assumed = not inst.latching_requested
             inst.latching_requested = True
 

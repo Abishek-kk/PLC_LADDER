@@ -304,7 +304,12 @@ def _infer_timer_type(text: str) -> str:
     return "TON"
 
 
-_TRIGGER_VERB = r"(?:press|push|hit|activate|click|pressing|pushing|hitting|activating|clicking|pressed|pushed|activated|triggered|clicked)"
+_TRIGGER_VERB = r"(?:(?:press|push)(?:ing)?\s+and\s+hold(?:ing)?(?:\s+down)?|press|push|hit|activate|click|pressing|pushing|hitting|activating|clicking|pressed|pushed|activated|triggered|clicked)"
+
+
+# "Stop turns the pump off": what a button does to a device.
+_SWITCHES = (r"(?:turns|switches|shuts|starts|stops|runs|sets|resets|clears|latches|unlatches|activates|deactivates|"
+             r"energi[sz]es|de-?energi[sz]es|enables|disables)")
 
 
 def button_words(text: str, word: str) -> list[tuple[int, int]]:
@@ -312,13 +317,14 @@ def button_words(text: str, word: str) -> list[tuple[int, int]]:
     button = rf"(?<!emergency )(?P<at>{word})"
     clause = r"\b(?:when|if|once|until|unless|while)\b"
     patterns = (
-        rf"\b(?P<at>{_TRIGGER_VERB}\s+(?:the\s+)?{word})\b",
+        rf"\b(?P<at>{_TRIGGER_VERB}\s+(?:of\s+)?(?:the\s+)?{word})\b",
         rf"\b{button}\s+(?:(?:is|are|has|have|not|being|been)\s+)*{_TRIGGER_VERB}\b",
         rf"\b{button}\s+(?:is|are)\s+(?:(?:not|being|both)\s+)*(?:held|released|active)\b",
         rf"(?:{clause}|\b(?:either|both|neither|of))\s+(?:the\s+)?{button}(?=\s*(?:,|\b(?:or|and|nor)\b))",
         rf"{clause}[^.,]*?\b(?:or|nor)\s+(?:the\s+)?{button}(?=\s*(?:$|[,.)]))",
         rf"\b(?:or|nor|and)\s+(?:the\s+)?{button}(?=\s+(?:is|are)\b)",
-        rf"\bwith\s+(?:the\s+)?{button}(?=\s*(?:$|[,.)]|\b(?:and|or)\b))",
+        rf"\b(?:with|by)\s+(?:the\s+)?{button}(?=\s*(?:$|[,.)]|\b(?:and|or)\b))",
+        rf"(?:^|[,;]\s*|\b(?:and|but)\s+)(?:the\s+)?{button}(?=\s+{_SWITCHES}\b)",
     )
     return sorted({m.span("at") for p in patterns for m in re.finditer(p, text)})
 
@@ -330,6 +336,11 @@ def _infer_implicit_inputs(text: str, result: ParsedInstruction) -> None:
         if (word == "reset" or any(a.action_type == word.upper() for a in result.actions)) \
                 and not any(e.canonical.startswith(canonical) for e in result.inputs) and button_words(text, word):
             result.inputs.append(ParsedEntity(canonical=canonical, original=f"{word} (inferred)", span=(0, 0)))
+
+
+def named_outputs(inst: ParsedInstruction) -> list[ParsedEntity]:
+    """The outputs of an instruction, without an earlier device that "it" was taken for although one is named here."""
+    return [e for e in inst.outputs if "(resolved: it)" not in e.original] or inst.outputs
 
 
 def _detect_latching(text: str) -> bool:

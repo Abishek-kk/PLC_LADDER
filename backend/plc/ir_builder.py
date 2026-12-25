@@ -5,13 +5,14 @@ from __future__ import annotations
 import re
 
 from .binding import Command, Delay, Fact, FactTrigger, bind
-from .dictionary import ABORT_INPUTS, INPUTS, OUTPUTS
-from .expressions import paths
+from .dictionary import ABORT_INPUTS, INPUTS, MOMENTARY_PATTERNS, OUTPUTS
+from .expressions import paths, to_text
 from .ir import CounterType, TimerType
-from .parser import ParsedInstruction
+from .memory_grammar import is_retentive, read_rule
+from .parser import ParsedInstruction, named_outputs
 from .program_ir import (
-    ActionType, Condition, ConditionKind, ControlKind, Counter, Device, DeviceRole, Operation, ProgramIR,
-    Relationship, Resolution, Sequence, SequenceControl, SignalState, State, StateValue, Statement, Timer, Trace,
+    ActionType, Condition, ConditionKind, ControlKind, Counter, Device, DeviceRole, MemoryRule, MemoryRuleKind, Operation,
+    ProgramIR, Relationship, Resolution, Sequence, SequenceControl, SignalState, State, StateValue, Statement, Timer, Trace,
     Trigger, Unresolved, trigger_expression,
 )
 from .relationship_graph import RelationshipEdge, RelationshipGraph, RelType
@@ -22,7 +23,7 @@ _OUTPUT_TYPES = set(OUTPUTS)
 _ENDS_ON = (ActionType.TURN_OFF, ActionType.RESET)
 
 # Targets that stand for something only known once every instruction has been read.
-_PLACEHOLDERS = ("TIMER", "TIMERS", "COUNTER", "SEQUENCE")
+_PLACEHOLDERS = ("TIMER", "TIMERS", "COUNTER", "SEQUENCE", "LATCH")
 
 _ONCE = re.compile(
     r"\b(?:only|just)\s+once\b|\bonce\s+only\b|\b(?:one|single)\s+cycle\b|\bnot\s+(?:be\s+)?repeat(?:ed)?\b")
@@ -37,6 +38,16 @@ _LAMP_COLOUR = re.compile(
 _NEXT_STEP = re.compile(r"\s*(?:and\s+)?(?:then|next|after\s+(?:that|this)|afterwards?|finally|lastly"
                         r"|(?:after|for|wait)\s+(?:another\s+)?[\d.]+\s*(?:s|m|h|seconds?|minutes?|hours?|ms|milliseconds?))\b", re.I)
 _ACTIVITY = re.compile(r"\b([a-z]+ing)\s+$")
+# "press Start once": one press is enough, so what it starts has to be remembered.
+_ONE_PRESS = re.compile(
+    r"\b(?:press|push|hit|click)(?:es|ed|ing)?\b(?:\s+(?!and\b|or\b|when\b|if\b)[\w-]+){0,4}?\s+(?:only\s+|just\s+)?once\b"
+    r"(?!\s+(?:the|it|motor|sensor)\b)"
+    r"|\b(?:one|single|short|brief|momentary)\s+(?:press|push|click)\b|\b(?:press|push)(?:ed)?\s+(?:and\s+releas|briefly|momentarily)")
+_NO_LATCH = re.compile(r"\s*(?:do\s+not|never)\s+(?:latch|seal)\b")
+# "while Start is pressed", "jog": the output follows the signal, whatever else is said.
+_ONLY_AS_LONG = re.compile(
+    "|".join(MOMENTARY_PATTERNS) + r"|\b(?:while|as\s+long\s+as)\b|\bpress(?:ing|ed)?\s+and\s+hold|\bhold(?:ing)?\s+(?:down\s+)?(?:the\s+)?"
+    r"(?:start|push|jog|run)\b|\bjog")
 
 
 def split_device_id(device_id: str) -> tuple[str, int | None]:
@@ -73,6 +84,9 @@ class _Builder:
         self.delays: dict[tuple, str] = {}
         self.activities: dict[str, str] = {}  # "drilling" -> the device described that way
         self.permissives: dict[str, str] = {}  # operation id -> "run" or "start", see Command.permissive
+        self.readings: dict[str, str] = {}  # device -> how an unstated hold was read, see State.reading
+        self.not_held: dict[str, list[str]] = {}  # device -> statements that forbid a hold
+        self.rules: list[MemoryRule] = []
 
     def build(self, instructions: list[ParsedInstruction]) -> ProgramIR:
         explicit_holds: set[str] = set()
@@ -80,6 +94,12 @@ class _Builder:
         unread = ""  # the previous step, if it could not be read at all
         for inst in instructions:
             ids = self._statements(inst)
+            if self._memory_rule(inst, ids):
+                continue
+            if _NO_LATCH.match(inst.original) and inst.outputs and not inst.inputs:
+                for d in named_outputs(inst):
+                    self.not_held.setdefault(d.canonical, []).extend(ids)
+                continue
             self._learn_activities(inst)
             binding = bind(inst, self._implicit(inst), self.activities)
             controlled = self._controls(inst, binding.commands, ids)
@@ -117,7 +137,7 @@ class _Builder:
         self._check_lamp_colours()
         self._apply_holds()
         for inst in inferred_holds:
-            targets = [e.canonical for e in inst.outputs]
+            targets = [e.canonical for e in named_outputs(inst)]
             if not explicit_holds & set(targets):
                 for t in targets:
                     if inst.latching_assumed and not self._assume_hold(t):
@@ -127,6 +147,8 @@ class _Builder:
         self._resolve_placeholders()
         self._apply_permissives()
         self._hold_after_edges()
+        self._read_unstated_holds()
+        self._resolve_memory_rules()
         self._build_states()
         self._build_relationships()
         self._build_sequences()
@@ -161,7 +183,7 @@ class _Builder:
         for c in [c for c in commands if c.noun == "sequence"]:
             restart = c.phrase.startswith("restart")
             kind = ControlKind.RESTART if restart else (
-                ControlKind.RESET if c.phrase.startswith("reset") else ControlKind.CANCEL)
+                ControlKind.RESET if c.phrase.startswith(("reset", "clear")) else ControlKind.CANCEL)
             found.append((kind, self._trigger(c.trigger)))
             if restart:
                 commands.remove(c)
@@ -408,6 +430,94 @@ class _Builder:
                     reason=f"An edge lasts a single PLC scan, and nothing says how long {device} should then stay on. "
                            "Say what stops it or how long it runs."))
 
+    def _read_unstated_holds(self) -> None:
+        """Whether an output stores its state although nobody said "keep it running".
+
+        "Set", "reset", "press once" and a separate stop for something a button starts only make sense for a
+        stored state. Every other output follows its start condition; if a separate stop makes that doubtful,
+        the reading is reported.
+        """
+        whole_process = {c.statement for c in self.ir.controls}  # "reset the sequence" says nothing about one device
+        for device in [d.id for d in self.ir.devices if d.role == DeviceRole.OUTPUT and d.id not in self.held]:
+            starts = self.ir.operations_on(device, ActionType.TURN_ON)
+            ends = [o for o in self.ir.operations_on(device, *_ENDS_ON) if o.trigger]
+            if not starts or any(self.ir.timer_of(o) or self.ir.counter_of(o) or not o.trigger for o in starts) \
+                    or any(self.ir.timer_of(o) for o in ends):
+                continue
+            words = " ".join(s.text.lower() for s in self.ir.statements
+                             if any(s.id in o.trace.statements for o in starts))
+            started = to_text(trigger_expression(self.ir, [a for o in starts for a in o.trigger]))
+            if device in self.not_held or _ONLY_AS_LONG.search(words) or any("JOG" in self.ir.condition(c).source
+                                                  for o in starts for a in o.trigger for c in a):
+                continue
+            pressed = [self._is_pressed(a) for o in starts for a in o.trigger]
+            separate = [o for o in ends if not self._is_release(o, starts)]
+            if any(re.search(r"\bset", o.trace.phrase) for o in starts) or all(pressed) and _ONE_PRESS.search(words):
+                self.held[device] = []
+            elif any(o.action == ActionType.RESET and not set(o.trace.statements) & whole_process for o in ends):
+                self.held[device] = []
+                self.readings[device] = (f"{device} stays on after {started} until it is reset, because only a stored state "
+                                         "can be reset.")
+            elif any(o.trace.phrase == "until" for o in ends):
+                self.held[device] = []
+                if not all(pressed):
+                    self.readings[device] = (f"{device} keeps running after {started} is no longer true, because it is meant to "
+                                             "run until something else stops it.")
+            elif separate and all(pressed):
+                self.held[device] = []
+                buttons = " or ".join(dict.fromkeys(
+                    c.source for o in starts for a in o.trigger for c in map(self.ir.condition, a) if "BUTTON" in c.source))
+                self.readings[device] = (
+                    f"{device} keeps running after {buttons} is released, because a separate command stops it. Say "
+                    f"'only while {buttons} is pressed' if it must stop with the button.")
+            elif separate and (any(pressed) or not all(is_abort(self.ir, o) for o in separate)):
+                stopped = to_text(trigger_expression(self.ir, [a for o in separate for a in o.trigger]))
+                self.readings[device] = (
+                    f"{device} runs only while {started} is true, and stops at once when {stopped} is true. Say 'keep it "
+                    "running' if it must stay on after its start condition has gone.")
+
+    def _is_pressed(self, alternative: list[str]) -> bool:
+        return any("BUTTON" in c.source and c.state == SignalState.ON for c in map(self.ir.condition, alternative))
+
+    def _is_release(self, stop: Operation, starts: list[Operation]) -> bool:
+        """'Stop it when Start is released' is how a start without memory ends anyway."""
+        started_by = set()
+        for alternative in [a for o in starts for a in o.trigger]:
+            conditions = [self.ir.condition(c) for c in alternative]
+            buttons = [c for c in conditions if "BUTTON" in c.source and c.state == SignalState.ON]
+            started_by |= {(c.source, c.state) for c in buttons or conditions}
+        opposite = {SignalState.ON: SignalState.OFF, SignalState.OFF: SignalState.ON}
+        return all(any((c.source, opposite[c.state]) in started_by for c in map(self.ir.condition, a))
+                   for a in stop.trigger)
+
+    # -- rules about memory itself -------------------------------------
+
+    def _memory_rule(self, inst: ParsedInstruction, ids: list[str]) -> bool:
+        """Record "must not restart after a power failure" and the like. They command nothing by themselves."""
+        named = [e.canonical for e in inst.outputs]
+        signals = [e.canonical for e in inst.inputs]
+        rule = read_rule(inst.original, signals)
+        if rule is None:
+            if named and is_retentive(inst.original):
+                self.rules.append(MemoryRule(kind=MemoryRuleKind.RETAIN, devices=named, statement=ids[0]))
+            return False
+        if rule.kind:
+            self.rules.append(MemoryRule(kind=rule.kind, scope=rule.scope, devices=named, statement=ids[0]))
+        else:
+            self.ir.unresolved.append(Unresolved(
+                statement=ids[0], reason=rule.problem, devices=[d for d in named if self._device(d)],
+                affects_stop=rule.overrides_stop or any("STOP" in s for s in signals)))
+        return True
+
+    def _resolve_memory_rules(self) -> None:
+        for rule in self.rules:
+            unknown = [d for d in rule.devices if not self.ir.device(d)]
+            if unknown:
+                self.ir.unresolved.append(Unresolved(
+                    statement=rule.statement, reason=f"No other instruction says what {' and '.join(unknown)} should do."))
+            else:
+                self.ir.memory_rules.append(rule)
+
     def _resolve_placeholders(self) -> None:
         """Point 'the timer', 'all timers', 'the counter' and 'the sequence' at what they mean."""
         replaced: dict[str, str] = {}
@@ -420,7 +530,7 @@ class _Builder:
             targets = self._placeholder_targets(op)
             if not targets:
                 noun = op.target.lower()
-                known = {"TIMER": self.ir.timers, "COUNTER": self.ir.counters}.get(op.target)
+                known = {"TIMER": self.ir.timers, "COUNTER": self.ir.counters, "LATCH": self.ir.operations}.get(op.target)
                 reason = f"It is unclear which {noun} to reset." if known else f"There is no {noun} to stop or reset."
                 self.ir.unresolved.append(Unresolved(
                     statement=op.trace.statements[0], reason=reason, affects_stop=True))
@@ -445,6 +555,9 @@ class _Builder:
             return [d for d in started if d not in stopped] or [d for d in started][:1]
         if op.target == "TIMERS":
             return [t.id for t in self.ir.timers]
+        if op.target == "LATCH":
+            started = list(dict.fromkeys(o.target for o in self.ir.operations if o.action == ActionType.TURN_ON))
+            return started if len(started) == 1 else []
         pool = self.ir.timers if op.target == "TIMER" else self.ir.counters
         return [pool[0].id] if len(pool) == 1 else []
 
@@ -506,10 +619,11 @@ class _Builder:
 
     def _state(self, subject, value, entered, exited, held=False, while_conditions=None) -> None:
         asked_in = [s for o in self.ir.operations if o.id in entered for s in o.trace.statements]
-        asked_in += self.held_by.get(subject, []) if held else []
+        asked_in += self.held_by.get(subject, []) if held else self.not_held.get(subject, [])
         self.ir.states.append(State(
             id=f"ST{len(self.ir.states) + 1}", subject=subject, value=value, held=held,
             entered_by=entered, exited_by=exited, while_conditions=while_conditions or [],
+            reading=self.readings.get(subject, "") if value == StateValue.ON else "",
             statements=list(dict.fromkeys(asked_in))))
 
     # -- relationships -------------------------------------------------

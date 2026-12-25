@@ -11,7 +11,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Iterable, Mapping
 
-from .boolean_engine import OFF_ACTIONS, Equation, Role, edge_memory, expand_edges, output_targets
+from .boolean_engine import (
+    OFF_ACTIONS, Equation, Role, edge_memory, expand_edges, output_targets, timer_instances,
+)
 from .expressions import (
     FALSE, TRUE, CounterDone, Edge, Equal, Expression, Memory, NotEqual, TimerDone, all_of, any_of, satisfying_values,
     evaluate_partly, literal, negate, paths, signals, substitute, to_text,
@@ -59,9 +61,11 @@ def _check_references(ir: ProgramIR, equations: list[Equation], report: LogicRep
 
     seen: set[str] = set()
     for e in equations:
-        if e.target in seen:
-            report.fail(outputs_using(e.target, equations), f"{e.target} would be driven by two rungs.")
-        seen.add(e.target)
+        block = e.timer or e.counter
+        for name in [e.target, *([block.id] if block else [])]:
+            if name in seen:
+                report.fail(outputs_using(e.target, equations), f"{name} would be driven by two rungs.")
+            seen.add(name)
         if e.role == Role.OUTPUT and e.target not in devices:
             report.fail([e.target], f"{e.target} is not a device of these instructions.")
         for s in signals(all_of([e.condition, e.counter.reset]) if e.counter and e.counter.reset else e.condition):
@@ -201,7 +205,8 @@ def _check_device(ir: ProgramIR, scan: Scan, device: str, report: LogicReport) -
     e = scan.equations[device]
     operations = ir.operations_on(device)
     timer = next((t for o in operations if (t := ir.timer_of(o))), None)
-    if (timer.id, timer.preset) != (e.timer.id, e.timer.preset) if timer and e.timer else timer or e.timer:
+    if (e.timer.id not in timer_instances(timer.id, device) or timer.preset != e.timer.preset) if timer and e.timer \
+            else timer or e.timer:
         report.fail([device], "its logic does not wait for the delay that was asked for.")
         return
     counter = next((c for o in operations if (c := ir.counter_of(o))), None)
@@ -213,13 +218,14 @@ def _check_device(ir: ProgramIR, scan: Scan, device: str, report: LogicReport) -
         _check_counter(scan, device, asked, report)
         return
 
-    # A delayed output is enabled by its own condition or by a bit that remembers the start signal.
-    remembered = e.timer and isinstance(e.start, Memory) and e.start.id
+    # The output, or its delay, follows its own condition or a bit that stores the start signal.
+    remembered = isinstance(e.start, Memory) and e.start.id
     control = remembered or device
     if remembered:
-        broken = scan.find(NotEqual(left=Memory(id=enabled(device)), right=Memory(id=remembered)))
+        follower = Memory(id=enabled(device) if e.timer else device)
+        broken = scan.find(NotEqual(left=follower, right=Memory(id=remembered)))
         if broken:
-            report.fail([device], f"its delay does not follow {remembered} ({example(broken)}).")
+            report.fail([device], f"{'its delay' if e.timer else 'it'} does not follow {remembered} ({example(broken)}).")
             return
     value = Memory(id=enabled(device) if e.timer and not remembered else control)
 
@@ -308,11 +314,6 @@ def _check_meaning(ir: ProgramIR, device: str, report: LogicReport) -> None:
                     f"Say what stops {device}, for example 'until Stop is pressed'.")
         return
     buttons = [[on for s, on in p if s.op == "DEVICE" and "BUTTON" in s.id] for p in alternatives]
-    timed = any(ir.timer_of(o) or ir.counter_of(o) for o in ir.operations_on(device))
-    if all(True in b for b in buttons) and not asked.held and not timed and ir.operations_on(device, *OFF_ACTIONS):
-        report.warnings.append((
-            f"{device} runs only while {to_text(asked.start)} is true: the instructions do not say that it keeps running "
-            "after the button is released.", "If one press should be enough, add 'and keep it running'."))
     released = next((p for p, b in zip(alternatives, buttons) if len(b) == len(p) and True not in b), None)
     if released:
         names = " and ".join(s.id for s, _ in released)

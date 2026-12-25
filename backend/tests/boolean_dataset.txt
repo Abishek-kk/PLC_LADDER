@@ -10,10 +10,14 @@
 # "First label:" lines mark labels corrected after the first run, because the sentence itself settles the meaning.
 # These sentences still count as wrong in the first-run scores.
 #
+# "Before Problem 8:" lines mark labels changed because the requirement changed: since Problem 8 a start button
+# together with a separate stop command means that the output keeps running after the button is released.
+#
 # First run of each set, before anything was changed because of it (correct / refused / wrong):
 #   A 54/1/5 of 60   B 36/7/7 of 50   C 21/3/6 of 30   D 21/3/6 of 30   E 19/7/4 of 30
 #   F 23/3/4 of 30  (afterwards only one fault it revealed was corrected: "until I press stop" lost the stop)
-# The program was improved after sets A to E, so today's score on those sentences says nothing about new wording.
+#   G 19/6/5 of 30   H 21/5/4 of 30  (wording about latching and memory; written for Problem 8)
+# The program was improved after sets A to E, G and H, so today's score on those sentences says nothing about new wording.
 #
 # Names: START, STOP, RESET, ESTOP = the buttons, Sn = SENSOR_n, Mn = MOTOR_n, others = device ids.
 # Labels were written before the sentences were run for the first time.
@@ -116,7 +120,8 @@ Start Motor 1 when Start is pressed, however not when Sensor 1 is active. => M1 
 Toggle the lamp each time the push button is pressed. => REFUSE
 Turn on the lamp when Sensor 1 is active for longer than 3 seconds. => INDICATOR_LAMP = TON 3: S1
 Start the pump 10 seconds after either Sensor 1 or Sensor 2 becomes active. => PUMP = TON 10: S1 or S2
-Start Motor 1 with the start button and stop it with the stop button. => M1 = START and not STOP
+# Before Problem 8: M1 = START and not STOP
+Start Motor 1 with the start button and stop it with the stop button. => M1 = (START or M1) and not STOP
 Start Motor 1 when Limit Switch 1 is made or Limit Switch 2 is made and stop it when Limit Switch 3 is made. => M1 = (LIMIT_SWITCH_1 or LIMIT_SWITCH_2) and not LIMIT_SWITCH_3
 When the emergency stop is pressed turn off the pump and turn on the alarm. Turn on the pump when Start is pressed and keep it running. => PUMP = (START or PUMP) and not ESTOP; ALARM = ESTOP
 Motor 1 and Motor 2 must never run at the same time. Start Motor 1 when Sensor 1 is active. Start Motor 2 when Sensor 2 is active. => REFUSE
@@ -140,7 +145,8 @@ Start the pump when Start is pressed and neither the overload nor the emergency 
 Turn the fan on when Sensor 1 or Sensor 2 is on and turn it off when Sensor 3 is on. => FAN = (S1 or S2) and not S3
 Turn on the lamp only when Sensor 1 and Sensor 2 are both active. => INDICATOR_LAMP = S1 and S2
 Turn on the lamp if Sensor 1 is active, but only while Motor 1 is running. Start Motor 1 when Sensor 2 is active. => M1 = S2; INDICATOR_LAMP = S1 and M1
-Run the conveyor when Start is pressed, and stop it if any of Sensor 1, Sensor 2 or Stop is active. => CONVEYOR = START and not S1 and not S2 and not STOP
+# Before Problem 8: CONVEYOR = START and not S1 and not S2 and not STOP
+Run the conveyor when Start is pressed, and stop it if any of Sensor 1, Sensor 2 or Stop is active. => CONVEYOR = (START or CONVEYOR) and not S1 and not S2 and not STOP
 # First label: REFUSE. Both commands are clear.
 Hold the solenoid energized once Start is pressed. Release it when Stop is pressed. => SOLENOID = (START or SOLENOID) and not STOP
 Sound the buzzer if Motor 1 is off while Sensor 1 is active. Start Motor 1 when Start is pressed and keep it running until Stop is pressed. => M1 = (START or M1) and not STOP; ALARM = not M1 and S1
@@ -211,7 +217,8 @@ Start Motor 1 when Sensor 1, Sensor 2, or Start is active. => M1 = S1 or S2 or S
 The fan comes on when Motor 1 is off and Sensor 2 is on. Motor 1 runs when Sensor 1 is on. => M1 = S1; FAN = not M1 and S2
 If Sensor 1 is active, run Motor 1, otherwise run Motor 2. => M1 = S1; M2 = not S1
 Turn on the lamp if Sensor 1 is not active and Start is pressed or Sensor 2 is active and Start is pressed. => REFUSE
-Turn on Motor 1 with the start button, provided the limit switch is not made, and turn it off with the stop button. => M1 = START and not LIMIT_SWITCH and not STOP
+# Before Problem 8: M1 = START and not LIMIT_SWITCH and not STOP
+Turn on Motor 1 with the start button, provided the limit switch is not made, and turn it off with the stop button. => M1 = ((START and not LIMIT_SWITCH) or M1) and not STOP
 Start the conveyor when Start is pressed. Keep it running until Stop is pressed or the emergency stop is pressed or Sensor 1 detects a jam. => CONVEYOR = (START or CONVEYOR) and not STOP and not ESTOP and not S1
 Start Motor 1 when Start is pressed and keep it running. It must stop when Sensor 1 and Sensor 2 are both inactive. => M1 = (START or M1) and not (not S1 and not S2)
 The buzzer should sound when Sensor 1 is active and Reset is not pressed. => ALARM = S1 and not RESET
@@ -263,3 +270,69 @@ Once Sensor 1 has been triggered, turn on the alarm and leave it on until Reset 
 Stop takes priority: Motor 1 runs from Start being pressed until Stop is pressed. => M1 = (START or M1) and not STOP
 Motor 1 is on whenever Sensor 1 and Sensor 2 disagree. => M1 = S1 != S2
 When the start button is pushed, run the pump; when it is released, stop the pump. => PUMP = START
+
+## G
+# Written for Problem 8: which outputs store their state, and which do not.
+Motor 1 runs only as long as the start button is held. => M1 = START
+A press of the start button starts the pump. It continues to run until the stop button is pressed. => PUMP = (START or PUMP) and not STOP
+Start the conveyor with the start button. The emergency stop or the stop button switches it off. => CONVEYOR = (START or CONVEYOR) and not ESTOP and not STOP
+When Start is pressed the motor starts and it stops again when Start is released. => MOTOR = START
+Set the alarm when the smoke sensor is active. Clear the alarm when Reset is pressed. => ALARM = (SMOKE_SENSOR or ALARM) and not RESET
+Latch Motor 1 on when Sensor 1 is active and unlatch it when Sensor 2 is active. => M1 = (S1 or M1) and not S2
+The fan runs while Sensor 1 is active. => FAN = S1
+Press Start to switch the lamp on. Press Stop to switch the lamp off. => INDICATOR_LAMP = (START or INDICATOR_LAMP) and not STOP
+Push the start button once and Motor 1 starts. Motor 1 stops when Sensor 1 is active. => M1 = (START or M1) and not S1
+Turn on the heater when Start is pressed. The heater must stay on until the temperature sensor is active. => HEATER = (START or HEATER) and not TEMPERATURE_SENSOR
+Momentarily pressing Start runs the pump. Stop turns the pump off. => PUMP = (START or PUMP) and not STOP
+Once started with the start button, Motor 1 keeps running until Sensor 1 or Stop is active. => M1 = (START or M1) and not S1 and not STOP
+Motor 1 should only run while both Start and Sensor 1 are active. => M1 = START and S1
+Set Motor 1 when Start is pressed. Set Motor 2 when Sensor 1 is active. Reset both motors when Stop is pressed. => M1 = (START or M1) and not STOP; M2 = (S1 or M2) and not STOP
+Start Motor 1 when Start is pressed and stop it when Stop is pressed. Start Motor 2 when Sensor 1 is active and keep it on until Sensor 2 is active. => M1 = (START or M1) and not STOP; M2 = (S1 or M2) and not S2
+The alarm must stay on after Sensor 1 has been active, until Reset is pressed. => ALARM = (S1 or ALARM) and not RESET
+Energize the solenoid valve when Start is pressed and de-energize it when limit switch 1 is made. => SOLENOID = (START or SOLENOID) and not LIMIT_SWITCH_1
+Hold down the start button to run the conveyor. => CONVEYOR = START
+Run Motor 1 when Start is pressed and Sensor 1 is active. Stop Motor 1 when Stop is pressed. => M1 = ((START and S1) or M1) and not STOP
+Start the pump when Start is pressed. Stop the pump when Sensor 1 is no longer active. => PUMP = (START or PUMP) and S1
+Turn on the lamp when Motor 1 is running. Start Motor 1 with the start button and stop it with the stop button. => INDICATOR_LAMP = M1; M1 = (START or M1) and not STOP
+Reset Motor 1 when Stop is pressed or the overload trips. Set Motor 1 when Start is pressed. => M1 = (START or M1) and not STOP and not OVERLOAD_RELAY
+Motor 1 is latched on by Start and unlatched by Stop. => M1 = (START or M1) and not STOP
+The motor must not keep running when the start button is released. Start the motor when Start is pressed. => MOTOR = START
+Start the fan when Sensor 1 is active and let it run until Sensor 2 is active. => FAN = (S1 or FAN) and not S2
+Switch on Motor 1 when Start is pressed and leave it running. Switch off Motor 1 when Sensor 3 is active. => M1 = (START or M1) and not S3
+Clear the alarm latch when Reset is pressed. Latch the alarm when Sensor 1 is active. => ALARM = (S1 or ALARM) and not RESET
+One press of Start turns the conveyor on. One press of Stop turns the conveyor off. => CONVEYOR = (START or CONVEYOR) and not STOP
+Motor 1 starts 5 seconds after Start is pressed and runs until Stop is pressed. => M1 = TON 5: (START or HELD) and not STOP
+Start Motor 1 and Motor 2 when Start is pressed. Stop Motor 1 when Sensor 1 is active. Stop Motor 2 when Sensor 2 is active. => M1 = (START or M1) and not S1; M2 = (START or M2) and not S2
+
+## H
+# A second blind set for Problem 8, written after the faults that set G revealed were corrected.
+Pressing Start activates the conveyor and it remains active until Stop is pressed. => CONVEYOR = (START or CONVEYOR) and not STOP
+The pump must run only if the start button is being pressed. => PUMP = START
+Use the start button to start Motor 1. Use the stop button to stop Motor 1. => M1 = (START or M1) and not STOP
+If Sensor 1 is triggered, set Motor 2. If Sensor 2 is triggered, reset Motor 2. => M2 = (S1 or M2) and not S2
+Set the lamp ON when Start is pressed. Set the lamp OFF when Stop is pressed. => INDICATOR_LAMP = (START or INDICATOR_LAMP) and not STOP
+Start Motor 1 when Start is pressed. Turn off Motor 1 when limit switch 1 or limit switch 2 is made. => M1 = (START or M1) and not LIMIT_SWITCH_1 and not LIMIT_SWITCH_2
+The heater is switched on by the start button and switched off by the stop button. => HEATER = (START or HEATER) and not STOP
+Motor 1 follows Sensor 1. => M1 = S1
+Once Start is pressed, the fan keeps running even after the button is released. Stop ends it. => FAN = (START or FAN) and not STOP
+Start the conveyor by pressing Start. Pressing Stop halts the conveyor. => CONVEYOR = (START or CONVEYOR) and not STOP
+Turn on the alarm if the overload trips and keep it on until Reset is pressed. => ALARM = (OVERLOAD_RELAY or ALARM) and not RESET
+Run the pump while Start is pressed, and stop it if Sensor 1 is active. => PUMP = START and not S1
+When Start is pressed, latch the pump. When Stop is pressed, unlatch the pump. => PUMP = (START or PUMP) and not STOP
+When Start is pressed, set Motor 1 and reset Motor 2. When Stop is pressed, reset Motor 1 and set Motor 2. => M1 = (START or M1) and not STOP; M2 = (STOP or M2) and not START
+Start Motor 1 when Start is pressed but do not latch it. => M1 = START
+Turn on Motor 1 when Sensor 1 is active. Turn it off when Sensor 1 is not active. => M1 = S1
+Press the start button to open the valve. The valve closes when Sensor 2 is active. => SOLENOID = (START or SOLENOID) and not S2
+Motor 1 should start when Start is pressed and should stop when either Stop is pressed or Sensor 1 is active. => M1 = (START or M1) and not STOP and not S1
+Start Motor 1 on the rising edge of Sensor 1. Stop Motor 1 when Stop is pressed. => M1 = (RISE(S1) or M1) and not STOP
+Start the fan when Motor 1 starts and stop it when Sensor 2 is active. Start Motor 1 when Start is pressed and keep it running until Stop is pressed. => M1 = (START or M1) and not STOP; FAN = M1 and not S2
+Release of the start button must not stop the motor. Start the motor when Start is pressed and stop it when Stop is pressed. => MOTOR = (START or MOTOR) and not STOP
+Reset the lamp when Reset is pressed. The lamp is set by Sensor 1. => INDICATOR_LAMP = (S1 or INDICATOR_LAMP) and not RESET
+Hold the output of Motor 1 on after Start is pressed until Stop is pressed. => M1 = (START or M1) and not STOP
+Toggle Motor 1 each time Start is pressed. => REFUSE
+Start Motor 1 when Start is pressed. If Start is pressed again while Motor 1 is running, nothing changes. Stop Motor 1 when Stop is pressed. => M1 = (START or M1) and not STOP
+Start Motor 1 when Start is pressed and keep it running until Stop is pressed. Start has priority over Stop. => REFUSE
+Set Motor 1 and Motor 2 when Start is pressed. Reset Motor 1 when Sensor 1 is active and Motor 2 when Stop is pressed. => M1 = (START or M1) and not S1; M2 = (START or M2) and not STOP
+Memorize that Sensor 1 was active and keep the lamp on. Reset clears the lamp. => INDICATOR_LAMP = (S1 or INDICATOR_LAMP) and not RESET
+Start the pump with Start and keep it running, except when Sensor 1 is active. Stop the pump with Stop. => PUMP = (START or PUMP) and not S1 and not STOP
+Clear Motor 1 whenever the emergency stop is active. Set Motor 1 when Start is pressed. => M1 = (START or M1) and not ESTOP

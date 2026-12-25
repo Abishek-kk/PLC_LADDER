@@ -30,7 +30,7 @@ def validate(program: LadderProgram) -> list[ClarificationIssue]:
 def _validate_rung(rung: Rung) -> list[ClarificationIssue]:
     issues: list[ClarificationIssue] = []
 
-    if not rung.inputs:
+    if not rung.inputs and not all(o.address.startswith("M") for o in rung.outputs):
         issues.append(ClarificationIssue(
             message=f"Rung {rung.number}: No input devices. What triggers this output?",
             severity="warning",

@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from plc import process_text
-from plc.ir import LatchStyle
+from plc.ir import LatchStyle, PowerUp
 from plc.transcription import WHISPER_PROMPT, suggest_corrections
 
 app = FastAPI(title="Voice-to-Text API", version="1.0.0")
@@ -150,6 +150,7 @@ async def transcribe(audio: UploadFile = File(...)):
 class GenerateRequest(BaseModel):
     text: str
     latching: LatchStyle = LatchStyle.SEAL_IN
+    power_up: PowerUp = PowerUp.INITIAL_VALUES
 
 
 @app.post("/api/generate-ladder")
@@ -158,7 +159,7 @@ async def generate_ladder(req: GenerateRequest):
         raise HTTPException(status_code=400, detail="No text provided")
 
     try:
-        result = process_text(req.text, req.latching)
+        result = process_text(req.text, req.latching, req.power_up)
         return JSONResponse(result)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Ladder generation failed: {str(e)}")

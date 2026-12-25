@@ -6,6 +6,7 @@ import TranscriptionResult from './components/TranscriptionResult';
 import LadderDiagram, { type DiagramData } from './components/LadderDiagram';
 import ComponentsPanel from './components/ComponentsPanel';
 import ValidationPanel from './components/ValidationPanel';
+import MemoryPanel, { type MemoryMap } from './components/MemoryPanel';
 
 type InputMode = 'upload' | 'record';
 
@@ -30,6 +31,7 @@ interface LadderResult {
   };
   diagram: DiagramData;
   ladder_validation?: { checked_rungs: number };
+  memory?: MemoryMap;
   parsed_sentences: {
     original: string;
     inputs: { name: string; original: string }[];
@@ -293,6 +295,9 @@ export default function App() {
               outputs={ladderResult.program.all_outputs}
               parsedSentences={ladderResult.parsed_sentences}
             />
+
+            {/* Stored states */}
+            {ladderResult.memory && <MemoryPanel memory={ladderResult.memory} />}
 
             {/* Diagram */}
             <LadderDiagram diagram={ladderResult.diagram} checkedRungs={ladderResult.ladder_validation?.checked_rungs} />

@@ -6,10 +6,11 @@ import math
 from collections import Counter as Tally
 from dataclasses import dataclass, field
 
-from .boolean_engine import Equation, Role, build_equations, unsupported_devices
+from .boolean_engine import Equation, Role, build_equations, clear_in_first_scan, unsupported_devices
 from .boolean_validator import check_equations, impossible, outputs_using
-from .ir import ClarificationIssue
+from .ir import ClarificationIssue, PowerUp
 from .ir_builder import describe_trigger, device_role, is_abort, relationship_graph, same_trigger
+from .memory_engine import apply_power_rules, check_first_scan, check_memory, restarts_by_itself
 from .sequence_engine import Implementation, SequenceReport, plan_sequences
 from .program_ir import (
     ActionType, Condition, ConditionKind, DeviceRole, Operation, ProgramIR, Resolution, SignalState,
@@ -24,6 +25,8 @@ class IRReport:
     has_unresolved: bool = False
     sequences: SequenceReport = field(default_factory=SequenceReport)
     equations: list[Equation] = field(default_factory=list)  # checked; the only ones rungs may be drawn from
+    power_up: PowerUp = PowerUp.INITIAL_VALUES
+    retained: set[str] = field(default_factory=set)  # devices whose state or count is kept without power
 
     @property
     def status(self) -> str:
@@ -46,8 +49,8 @@ class IRReport:
             self.error(f"No rung generated for {device}: {reason}", suggestion)
 
 
-def validate_ir(ir: ProgramIR) -> IRReport:
-    report = IRReport(has_unresolved=bool(ir.unresolved))
+def validate_ir(ir: ProgramIR, power_up: PowerUp = PowerUp.INITIAL_VALUES) -> IRReport:
+    report = IRReport(has_unresolved=bool(ir.unresolved), power_up=power_up)
     _check_structure(ir, report)
     if not report.structurally_valid:
         return report
@@ -60,6 +63,8 @@ def validate_ir(ir: ProgramIR) -> IRReport:
     report.issues += report.sequences.issues
     for device, reason in unsupported_devices(ir, report.sequences.managed).items():
         report.withhold(device, reason)
+    report.retained = apply_power_rules(ir, report.sequences.plans, report.withheld, report)
+    _report_readings(ir, report)
     _check_events(ir, report)
     _check_automatic_restart(ir, report)
     _withhold_dependents(ir, report)
@@ -133,6 +138,9 @@ def _check_structure(ir: ProgramIR, report: IRReport) -> None:
         check_trigger(f"The {c.kind.value} command", c.trigger)
         if c.statement not in statements:
             faults.append(f"The {c.kind.value} command refers to a statement that does not exist.")
+    for r in ir.memory_rules:
+        if r.statement not in statements or not set(r.devices) <= outputs:
+            faults.append(f"The {r.kind.value} rule refers to a statement or output that does not exist.")
     for r in ir.relationships:
         if r.source not in operations | conditions or r.target not in operations:
             faults.append(f"Relationship {r.id} refers to an operation or condition that does not exist.")
@@ -152,7 +160,7 @@ def _check_unresolved(ir: ProgramIR, report: IRReport) -> None:
     text = {s.id: s.text for s in ir.statements}
     used = {s for o in ir.operations for s in o.trace.statements}
     used |= {s for state in ir.states for s in state.statements}
-    used |= {u.statement for u in ir.unresolved} | {c.statement for c in ir.controls}
+    used |= {x.statement for x in [*ir.unresolved, *ir.controls, *ir.memory_rules]}
     for sid in [s.id for s in ir.statements if s.id not in used]:
         report.error(f"An instruction was not carried into the program: \"{text[sid]}\"",
                      "Rephrase the instruction and generate again.")
@@ -162,7 +170,7 @@ def _check_unresolved(ir: ProgramIR, report: IRReport) -> None:
             report.withhold(device, u.reason, "Rephrase the instruction and generate again.")
         if u.affects_stop and not u.devices:
             report.error(f"A stop or reset instruction was not understood: \"{text[u.statement]}\"",
-                         "The generated ladder does not include it. Name the device it should stop.")
+                         f"The generated ladder does not include it. {u.reason}")
     for o in ir.operations:
         if o.resolution == Resolution.ASSUMED:
             for note in o.notes:
@@ -211,11 +219,12 @@ def _check_device_logic(ir: ProgramIR, report: IRReport) -> None:
                                 "Say which button or sensor stops it.")
             else:
                 report.warn(f"{d.id} is told to stop, but nothing ever starts it, so it needs no rung.")
+        elif held and not on:
+            report.warn(f"{d.id} has no start condition: it is told to keep running, but nothing starts it.", "Say what starts it.")
         elif off and not on:
             report.warn(f"{d.id} has a stop condition but no start condition.",
-                        "Its rung only shows when it must be off. Say what starts it.")
-        elif held and not on:
-            report.warn(f"{d.id} is told to keep running, but nothing starts it.", "Say what starts it.")
+                        "Its rung only shows when it must be off: loaded as it is, it would be on at all other times, also right "
+                        "after power-up. Say what starts it.")
 
     driven = {o.target for o in ir.operations if o.action == ActionType.TURN_ON}
     driven |= {s.subject for s in ir.states if s.held}
@@ -224,6 +233,17 @@ def _check_device_logic(ir: ProgramIR, report: IRReport) -> None:
         if device and device.role == DeviceRole.OUTPUT and device.id not in driven:
             report.warn(f"{device.id} is used as a condition, but no instruction turns it on.",
                         "Check that it is controlled elsewhere.")
+
+
+def _report_readings(ir: ProgramIR, report: IRReport) -> None:
+    """How an unstated hold or start was read. In a sequence the steps decide instead."""
+    text = {s.id: s.text for s in ir.statements}
+    for state in [s for s in ir.states if s.reading and s.subject not in {*report.withheld, *report.sequences.managed}]:
+        report.warn(f"Assumption: {state.reading}", f"From: \"{text[state.statements[0]]}\"")
+    for d in [d.id for d in ir.devices if d.id not in {*report.withheld, *report.sequences.managed}]:
+        if any(not o.trigger and not ir.timer_of(o) for o in ir.operations_on(d, ActionType.TURN_ON)):
+            report.warn(f"{d} is switched on without saying when: it is on as soon as the PLC runs, also when power returns.",
+                        f"Say what starts it, for example 'Start {d.replace('_', ' ').title()} when Start is pressed'.")
 
 
 def _check_events(ir: ProgramIR, report: IRReport) -> None:
@@ -274,16 +294,28 @@ def _check_automatic_restart(ir: ProgramIR, report: IRReport) -> None:
 def _check_logic(ir: ProgramIR, report: IRReport) -> None:
     """Generate the equations and withhold every output whose equations fail a check, until all that is left passes."""
     while True:
-        equations = build_equations(ir, report.withheld, report.sequences.plans)
+        equations = build_equations(ir, report.withheld, report.sequences.plans, report.retained)
         logic = check_equations(ir, equations, report.sequences.plans)
-        for device, (reason, suggestion) in logic.failures.items():
+        memory = check_memory(ir, equations, report.sequences.plans) if not logic.failures else logic
+        for device, (reason, suggestion) in memory.failures.items():
             report.withhold(device, reason, suggestion)
-        if not logic.failures:
-            break
+        if not memory.failures:
+            if report.power_up == PowerUp.FIRST_SCAN:
+                equations = clear_in_first_scan(equations)
+            stale = check_first_scan(equations)
+            if not stale:
+                break
+            for bit, reason in stale.items():
+                for device in outputs_using(bit, equations):
+                    report.withhold(device, reason, "This is a fault in the ladder generator, not in your instructions.")
         _withhold_dependents(ir, report)
     report.equations = equations
-    for message, suggestion in logic.warnings:
+    for message, suggestion in logic.warnings + memory.warnings:
         report.warn(message, suggestion)
+    for device in restarts_by_itself(equations):
+        report.warn(f"{device} can start by itself as soon as power returns, because its state is kept without power.",
+                    "Make sure that an unexpected start cannot hurt anybody, and place the variables declared as RETAIN in "
+                    "the retentive memory of your PLC.")
 
 
 def withhold_rungs(ir: ProgramIR, report: IRReport, faults: dict[str, str]) -> None:

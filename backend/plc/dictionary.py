@@ -165,7 +165,7 @@ LATCHING_PATTERNS: list[str] = [
     r"\bseal(?:s|ed|ing)?[\s-]?(?:(?:it|them|the\s+\w+|motor\s+\d+)\s+)?in\b",
     r"\bsealed\s+in\b",
     r"\bsealing\b",
-    r"\blatch(?:ed|ing)?\b",
+    r"\blatch(?:es|ed|ing)?\b",
     r"\bself[\s-]?(?:maintaining|holding)\b",
     r"\bhold(?:ing)?\s+(?:on|in|circuit)\b",
     r"\bhold(?:s|ing)?\s+(?:it|them|itself|themselves)\s+in\b",
@@ -176,12 +176,13 @@ LATCHING_PATTERNS: list[str] = [
     r"\bretentive\b",
     r"\bkeep\b.{0,30}\b(?:running|on|active|energized|open|extended|clamped)\b",
     r"\bcontinue\b.{0,30}\b(?:running|to\s+run|on|active)\b",
-    r"\bcontinues?\b.{0,30}\b(?:running|on|active)\b",
+    r"\bcontinues?\b.{0,30}\b(?:running|to\s+run|on|active)\b",
     r"\bstay\b.{0,30}\b(?:on|running|active)\b",
     r"\bstays?\b.{0,30}\b(?:on|running|active)\b",
     r"\bremain\b.{0,30}\b(?:on|running|active)\b",
     r"\bremains?\b.{0,30}\b(?:on|running|active)\b",
     r"\bafter\s+releasing\b",
+    r"\bleav(?:e|es|ing)\b.{0,30}\b(?:running|on|active|energized|open|extended|clamped)\b",
 ]
 
 MOMENTARY_PATTERNS: list[str] = [
@@ -191,6 +192,7 @@ MOMENTARY_PATTERNS: list[str] = [
     r"\bwhile\b.{0,20}\b(?:is\s+)?(?:being\s+)?pressed\b",
     r"\bwhile\b.{0,20}\b(?:is\s+)?held\b",
     r"\bonly\s+during\b",
+    r"\b(?:not|never|without|no)\s+(?:be\s+|a\s+|any\s+)?(?:keep|stay|remain|continue|latch\w*|seal\w*)\b",
 ]
 
 CONTACT_TYPE_KEYWORDS: dict[str, list[str]] = {

@@ -207,15 +207,15 @@ class _Block:
 
     def scan(self, inputs: list[bool], dt: float) -> bool:
         power, reset = inputs[0], inputs[1:] == [True]
-        rising, self.before = power and not self.before, power
+        rising, falling, self.before = power and not self.before, self.before and not power, power
         if self.kind == "CTU":
             self.count = 0 if reset else self.count + rising
             return self.count >= self.preset
         if self.kind == "TON":
-            self.elapsed = self.elapsed + dt if power else 0.0
+            self.elapsed = self.elapsed + dt if power and not rising else 0.0  # the time starts with the scan that sees the change
             return power and self._reached
         if self.kind == "TOF":
-            self.elapsed = 0.0 if power else self.elapsed + dt
+            self.elapsed = 0.0 if power or falling else self.elapsed + dt
             self.running = power or (self.running and not self._reached)
             return self.running
         assert self.kind == "TP"
@@ -252,8 +252,8 @@ class Plc:
 class Program:
     """One instruction as equations, rungs and drawing, run side by side. All must agree after every scan."""
 
-    def __init__(self, text: str, latching: str = "SEAL_IN"):
-        self.result = process_text(text, latching)
+    def __init__(self, text: str, latching: str = "SEAL_IN", power_up: str = "INITIAL_VALUES"):
+        self.result = process_text(text, latching, power_up)
         self.outputs = {o["name"] for o in self.result["program"]["all_outputs"]}
         self.plcs = {"equations": Plc(from_equations(self.result)), "rungs": Plc(from_rungs(self.result)),
                      "drawing": Plc(from_drawing(self.result["diagram"]))}
@@ -277,3 +277,34 @@ class Program:
     def press(self, button: str) -> set[str]:
         self.run(**{button: True})
         return self.run(**{button: False})
+
+    def stored(self) -> set[str]:
+        """Every memory bit and output that is on."""
+        plc = self.plcs["drawing"]
+        return {r.coil for r in plc.rungs if plc.on[r.coil]}
+
+    def scan(self, dt: float = 0.0, **signals: bool) -> tuple[set[str], set[str]]:
+        """One single scan, `dt` seconds after the last one: what was stored before it and what is stored after it."""
+        earlier = self.stored()
+        for plc in self.plcs.values():
+            plc.on.update(signals)
+        self._scan(dt)
+        return earlier, self.stored()
+
+    def power_cycle(self, survives: set[str] | None = None) -> None:
+        """Power fails and returns; no scan has run yet. Inputs stay as they are.
+
+        `survives` are the bits and outputs a PLC keeps without power, together with the counts behind them. By default
+        those are the ones declared RETAIN. Timers begin again.
+        """
+        memory = self.result["memory"]["elements"]
+        kept_counts = survives if survives is not None else {
+            coil for m in memory if m["kind"] == "COUNTER" and m["retain"] for coil in m["read_by"]}
+        if survives is None:
+            survives = {m["id"] for m in memory if m["retain"]}
+        for plc in self.plcs.values():
+            for rung, block in zip(plc.rungs, plc.blocks):
+                plc.on[rung.coil] = plc.on[rung.coil] and rung.coil in survives
+                if block:
+                    count = block.count if rung.coil in kept_counts else 0
+                    block.elapsed, block.count, block.before, block.running = 0.0, count, False, False

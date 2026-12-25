@@ -422,7 +422,7 @@ def test_references_are_declared(results):
             assert names(equation["condition"]) <= known, (text, equation["text"])
 
 
-@pytest.mark.parametrize("sets, wrong, refused", [("ABCDE", 0, 5), ("F", 3, 3)])
+@pytest.mark.parametrize("sets, wrong, refused", [("ABCDE", 0, 5), ("F", 3, 3), ("G", 0, 1), ("H", 1, 5)])
 def test_labelled_dataset(sets, wrong, refused):
     """Pinned against regressions. The first-run scores in the dataset file say more about accuracy."""
     outcome = [evaluate_dataset(s) for s in sets]

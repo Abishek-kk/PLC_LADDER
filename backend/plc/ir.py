@@ -42,6 +42,12 @@ class LatchStyle(str, Enum):
     SET_RESET = "SET_RESET"  # by a (S) coil, with an (R) coil on the very next rung
 
 
+class PowerUp(str, Enum):
+    """How stored states get their value when the PLC starts."""
+    INITIAL_VALUES = "INITIAL_VALUES"  # from the variable declarations, as IEC 61131-3 defines it
+    FIRST_SCAN = "FIRST_SCAN"          # cleared by the ladder itself, for a PLC that may keep its memory without power
+
+
 class TimerType(str, Enum):
     TON = "TON"
     TOF = "TOF"

@@ -36,6 +36,7 @@ class BlockKind(str, Enum):
     INHIBIT = "INHIBIT"    # must not run while this is true
     PERMIT = "PERMIT"      # may only run while something else is true
     SEQUENCE = "SEQUENCE"  # the order of the steps
+    POWER_UP = "POWER_UP"  # the first scan after power-up, see `clear_in_first_scan`
 
 
 class Block(_Node):
@@ -63,6 +64,7 @@ class Equation(_Node):
     title: str
     start: Optional[Expression] = None  # None: no instruction starts it
     held: bool = False                  # stays on after `start` is gone
+    retain: bool = False                # the stored state (or the count) has to survive a power failure
     blocks: tuple[Block, ...] = ()
     timer: Optional[TimerBlock] = None  # the target follows the timer; `condition` enables it
     counter: Optional[CounterBlock] = None
@@ -171,13 +173,13 @@ def unsupported_devices(ir: ProgramIR, managed: set[str] | frozenset[str] = froz
 
 # ── Equations ──
 
-def build_equations(ir: ProgramIR, withheld: Iterable[str] = (),
-                    sequences: Iterable[SequencePlan] = ()) -> list[Equation]:
-    """Equations in the order in which the PLC must evaluate them."""
+def build_equations(ir: ProgramIR, withheld: Iterable[str] = (), sequences: Iterable[SequencePlan] = (),
+                    retained: Iterable[str] = ()) -> list[Equation]:
+    """Equations in the order in which the PLC must evaluate them. `retained` devices keep their state without power."""
     withheld = set(withheld)
     pending = [p for p in sequences if p.implementation == Implementation.STEP_BITS and not set(p.outputs) & withheld]
     managed = {d: p for p in pending for d in p.outputs}
-    generator = _Generator(ir)
+    generator = _Generator(ir, set(retained), {t.timer for p in pending for s in p.steps for t in s.transitions if t.timer})
     for target in output_targets(ir):
         plan = managed.get(target)
         if plan in pending:
@@ -190,8 +192,10 @@ def build_equations(ir: ProgramIR, withheld: Iterable[str] = (),
 
 
 class _Generator:
-    def __init__(self, ir: ProgramIR):
+    def __init__(self, ir: ProgramIR, retained: set[str], timers_in_use: set[str]):
         self.ir = ir
+        self.retained = retained
+        self.timers_in_use = timers_in_use
         self.equations: list[Equation] = []
         self.run_bits = 0
 
@@ -203,6 +207,13 @@ class _Generator:
         return TimerBlock(id=timer.id, type=kind or timer.type, preset=timer.preset)
 
     # -- devices with logic of their own -------------------------------
+
+    def _own_timer(self, timer: TimerBlock, target: str) -> TimerBlock:
+        """Two devices with the same delay still need a timer each, because each can be stopped on its own."""
+        if timer.id in self.timers_in_use:
+            timer = timer.model_copy(update={"id": timer_instances(timer.id, target)[1]})
+        self.timers_in_use.add(timer.id)
+        return timer
 
     def add_device(self, target: str) -> None:
         ir = self.ir
@@ -243,10 +254,18 @@ class _Generator:
             self.equations.append(Equation(target=name, role=role, title=title, operations=tuple(operations), **parts))
 
         network = {"start": start, "blocks": tuple(dict.fromkeys(blocks))}
+        retain = target in self.retained
+        if not timer and held and retain:
+            # An output cannot be relied on to keep its state without power, so a bit of its own does.
+            bit = f"{target}_RUN"
+            equation(bit, Role.MEMORY, f"Stored state of {target}", held=True, retain=True, **network)
+            equation(target, Role.OUTPUT, f"{target} follows its stored state", start=Memory(id=bit))
+            return
         if not timer:
             equation(target, Role.OUTPUT, self._title(target, network, held, counter), held=held, counter=counter,
-                     **network)
+                     retain=retain and bool(counter), **network)
             return
+        timer = self._own_timer(timer, target)
         title = f"Timer control for {target} ({timer.type.value}, {timer.preset}s)"
         stops = any(b.kind in (BlockKind.STOP, BlockKind.RESET) for b in blocks)
         if start not in (None, TRUE) and (held or stops or (_momentary(start) and timer.type == TimerType.TON)):
@@ -376,6 +395,44 @@ class _Generator:
 
 _BLOCK_KINDS = {ActionType.TURN_OFF: BlockKind.STOP, ActionType.RESET: BlockKind.RESET,
                 ActionType.INHIBIT: BlockKind.INHIBIT}
+
+
+def timer_instances(timer_id: str, device: str) -> tuple[str, str]:
+    """The names a timer of the IR can have in the logic of the device: its own, or one shared with nobody."""
+    return timer_id, f"{timer_id}_{device}"
+
+
+# ── Power-up ──
+
+FIRST_SCAN_DONE = "FIRST_SCAN_DONE"
+
+
+def clear_in_first_scan(equations: list[Equation]) -> list[Equation]:
+    """Switch every stored state off in the first scan, for a PLC that may keep its memory without power.
+
+    IEC 61131-3 has no first-scan flag. FIRST_SCAN_DONE is an ordinary bit, set by the last rung, so it is off
+    exactly once: during the first scan. It is the one bit that must not be retained.
+    """
+    done = Memory(id=FIRST_SCAN_DONE)
+    block = Block(kind=BlockKind.POWER_UP, when=negate(done))
+    position = {e.target: i for i, e in enumerate(equations)}
+    cleared: set[str] = set()  # off during the first scan, whatever was stored
+    result = []
+    for i, e in enumerate(equations):
+        condition = expand_edges(e.condition)
+        sees_old_state = e.role == Role.OUTPUT and any(
+            position.get(s.id, -1) >= i and not equations[position[s.id]].retain for s in signals(condition))
+        already_off = any(b.when == negate(Memory(id=bit)) for b in e.blocks for bit in cleared)
+        if e.counter and not e.retain:
+            reset = any_of([negate(done), *([e.counter.reset] if e.counter.reset else [])])
+            e = e.model_copy(update={"counter": e.counter.model_copy(update={"reset": reset})})
+        elif (e.held or sees_old_state) and not e.retain:
+            if not already_off:
+                e = e.model_copy(update={"blocks": (*e.blocks, block)})
+            cleared.add(e.target)
+        result.append(e)
+    return [*result, Equation(target=FIRST_SCAN_DONE, role=Role.MEMORY, start=TRUE,
+                              title="The first scan after power-up is over")]
 
 
 def _momentary(start: Expression) -> bool:

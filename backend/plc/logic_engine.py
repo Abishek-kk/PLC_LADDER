@@ -16,6 +16,7 @@ from .ir import (
     Coil, CoilType, ComponentType, Contact, ContactType, CounterConfig, Instruction, LatchStyle, LogicBlock, LogicType,
     Network, Parallel, Rung, Series, TimerConfig, contacts,
 )
+from .memory_engine import allocate
 from .program_ir import DeviceRole, ProgramIR
 from .sequence_engine import SequencePlan
 
@@ -51,7 +52,7 @@ class _Drawer:
         self.rungs: list[Rung] = []
         self.counts = {"T": 0, "C": 0}
         memory = [e for e in equations if e.role == Role.MEMORY]
-        self.addresses = assign_addresses(ir) | {e.target: f"M{i}" for i, e in enumerate(memory)}
+        self.addresses = assign_addresses(ir) | allocate(equations)
         self.descriptions = {e.target: f"{e.timer.id} done" if e.timer else e.title for e in memory}
         for e in equations:
             self._draw(e)

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from .preprocessor import preprocess
 from .parser import parse_compound_instruction, ParsedInstruction, ParsedEntity
-from .ir import ClarificationIssue, ComponentType, LadderProgram, LatchStyle, PLCComponent, Rung
+from .ir import ClarificationIssue, ComponentType, LadderProgram, LatchStyle, PLCComponent, PowerUp, Rung
 from .program_ir import DeviceRole, ProgramIR
 from .binding import WHOLE_PROCESS
 from .context_engine import enrich_instructions
@@ -14,10 +14,13 @@ from .ir_validator import IRReport, validate_ir, withhold_rungs
 from .logic_engine import assign_addresses, draw_rungs
 from .ladder_generator import generate_diagram
 from .ladder_validator import check_ladder
+from .memory_engine import memory_map
+from .memory_grammar import read_rule
 from .validator import validate
 
 
-def process_text(text: str, latching: LatchStyle | str = LatchStyle.SEAL_IN) -> dict:
+def process_text(text: str, latching: LatchStyle | str = LatchStyle.SEAL_IN,
+                 power_up: PowerUp | str = PowerUp.INITIAL_VALUES) -> dict:
     """Full pipeline: takes raw transcript text and returns ladder program + diagram."""
 
     sentences = preprocess(text)
@@ -44,7 +47,7 @@ def process_text(text: str, latching: LatchStyle | str = LatchStyle.SEAL_IN) -> 
     all_parsed = _merge_timer_sequences(all_parsed)
 
     ir = build_ir(all_parsed)
-    report = validate_ir(ir)
+    report = validate_ir(ir, PowerUp(power_up))
     sequences = report.sequences.plans
     program, diagram = _checked_ladder(ir, report, LatchStyle(latching))
     program.all_inputs, program.all_outputs = _component_lists(ir, program.rungs)
@@ -74,6 +77,7 @@ def process_text(text: str, latching: LatchStyle | str = LatchStyle.SEAL_IN) -> 
         "ladder_validation": {"checked_rungs": len(program.rungs), "notation": program.notation},
         "sequences": [p.model_dump(mode="json") for p in sequences],
         "logic": [e.model_dump(mode="json") for e in report.equations],
+        "memory": memory_map(ir, report.equations, sequences, program.rungs, report.power_up).model_dump(mode="json"),
     }
 
 
@@ -114,13 +118,15 @@ def _merge_timer_sequences(instructions: list[ParsedInstruction]) -> list[Parsed
     if len(instructions) <= 1:
         return instructions
 
-    merged: list[ParsedInstruction | None] = list(instructions)
+    # "must not restart after a power failure" neither completes another sentence nor is completed by one.
+    rules = [i for i in instructions if read_rule(i.original, [e.canonical for e in i.inputs])]
+    merged: list[ParsedInstruction | None] = [i for i in instructions if i not in rules]
 
     _merge_incomplete_timers(merged)
     _merge_trigger_with_target(merged)
     _merge_stop_context(merged)
 
-    return [inst for inst in merged if inst is not None]
+    return [inst for inst in merged if inst is not None] + rules
 
 
 def _merge_incomplete_timers(instructions: list[ParsedInstruction | None]) -> None:
