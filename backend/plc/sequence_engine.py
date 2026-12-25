@@ -228,10 +228,10 @@ class _Planner:
         # What a sensor runs also stops with the sensor. That is the end of the signal, not a step that anything in the sequence brings about.
         ended = {c.source for c in self._conditions(op) if c.state == SignalState.OFF}
         found = [d for d in found if not (d in ended and self._is_level(d))]
-        # "Run the fan while S2 is active. When the fan starts, start the pump and stop it with Stop": the fan goes on following S2, but the
-        # pump has an end of its own. So the fan begins the steps of the pump, but is none itself.
+        # "Run the fan while S2 is active. When the fan starts, start the pump and stop it with Stop": Stop ends the pump, and the fan goes
+        # on following S2. In one sequence Stop would end both.
         own = [self._signature(o) for o in self.aborts if o.target == op.target]
-        if op.action != ActionType.TURN_ON or op.role == OperationRole.LEVEL or not own:
+        if op.action != ActionType.TURN_ON or not own:
             return found
         return [d for d in found if not (self._is_level(d) and set(own) - {self._signature(o) for o in self.aborts if o.target == d})]
 

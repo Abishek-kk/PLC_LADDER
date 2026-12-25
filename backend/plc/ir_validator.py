@@ -165,6 +165,18 @@ def _check_structure(ir: ProgramIR, report: IRReport) -> None:
     for u in [*ir.unresolved, *ir.questions]:
         if u.statement not in statements or not set(u.devices) <= devices:
             faults.append("An unresolved item refers to a statement or device that does not exist.")
+    for r in ir.restart_inhibits:
+        check_trigger(f"The restart inhibition of {r.device}", r.signal)
+        check_trigger(f"The restart inhibition of {r.device}", r.released_by)
+        stops = {o.id for o in ir.operations_on(r.device) if o.role == OperationRole.GLOBAL_STOP}
+        if r.device not in outputs or not r.signal or not r.stopped_by or not set(r.stopped_by) <= stops:
+            faults.append(f"The restart inhibition of '{r.device}' does not say which stop it belongs to, or which signal has to come again.")
+    for device in [d for d, n in Tally(r.device for r in ir.restart_inhibits).items() if n > 1]:
+        faults.append(f"There are two restart inhibitions for '{device}'.")
+    for t in ir.timers:
+        waiting = [o for o in ir.operations if o.action == ActionType.TURN_ON and ir.timer_of(o) is t]
+        if waiting and not t.enabled_by and not any(q.blocking and waiting[0].target in q.devices for q in ir.questions):
+            faults.append(f"Nothing begins the delay {t.id} of {waiting[0].target}, and nobody is asked about it.")
 
     for fault in faults:
         report.error(f"Invalid IR: {fault}")
@@ -191,6 +203,11 @@ def _check_unresolved(ir: ProgramIR, report: IRReport) -> None:
                                    suggestion=f"From: \"{text[q.statement]}\". Say " + " or ".join(f"'{a}'" for a in q.answers) + ".")
         if issue not in report.issues:
             report.issues.append(issue)
+    for q in [q for q in ir.questions if q.blocking]:
+        for device in q.devices:
+            report.withhold(device, f"this has to be answered first: {q.text}", "Say it in the instruction and generate again.")
+        for d in [d.id for d in ir.devices if d.role == DeviceRole.OUTPUT]:  # part of a program is no program that could be run
+            report.withhold(d, f"the question about {' and '.join(q.devices)} has to be answered first.")
     for o in ir.operations:
         if o.resolution == Resolution.ASSUMED:
             for note in o.notes:
@@ -279,9 +296,6 @@ def _report_readings(ir: ProgramIR, report: IRReport) -> None:
         if any(not o.trigger and not ir.timer_of(o) for o in ir.operations_on(d, ActionType.TURN_ON)):
             report.warn(f"{d} is switched on without saying when: it is on as soon as the PLC runs, also when power returns.",
                         f"Say what starts it, for example 'Start {d.replace('_', ' ').title()} when Start is pressed'.")
-        for t in [t for o in ir.operations_on(d, ActionType.TURN_ON) if (t := ir.timer_of(o)) and not t.enabled_by]:
-            report.warn(f"The delay of {d} has no beginning: '{t.text}' counts from the moment the PLC runs, also when power returns.",
-                        "Say what it counts from, for example '5 seconds after Start is pressed'.")
 
 
 def _check_events(ir: ProgramIR, report: IRReport) -> None:
@@ -313,7 +327,8 @@ def _check_automatic_restart(ir: ProgramIR, report: IRReport) -> None:
 
     skipped = {*report.withheld, *report.sequences.managed}
     for d in (d for d in ir.devices if d.role == DeviceRole.OUTPUT and d.id not in skipped):
-        for stop in stops(d.id):
+        inhibit = ir.restart_inhibit(d.id)
+        for stop in [o for o in stops(d.id) if not inhibit or o.id not in inhibit.stopped_by]:
             for start in ir.operations_on(d.id, ActionType.TURN_ON):
                 sources = [ir.condition(c) for alt in ir.device_trigger(start) for c in alt]
                 if any(needs_new_event(c, stop) for c in sources):

@@ -35,6 +35,7 @@ SCENARIO = (
     "turn OFF both motors and reset the timer.")
 START_STOP = "Start the motor when Start is pressed and keep it running until Stop is pressed."
 LATCHED = "Start Motor 1 when Start is pressed or Sensor 1 is active and keep it running until Stop is pressed."
+TWO_BUTTONS = "Start Motor 1 when Start is pressed or the push button is pressed and keep it running until Stop is pressed."
 DELAYED = "Start the motor 5 seconds after Start is pressed. Reset the timer when Stop is pressed."
 COUNTED = "Count 3 pieces with Sensor 1 then turn on the lamp. Reset the counter when Reset is pressed or Sensor 2 is active."
 SEQUENCE = (
@@ -56,7 +57,7 @@ RUNGS = {
     "1 start/stop": (START_STOP, {"MOTOR": "/STOP_BUTTON [START_BUTTON | MOTOR]"}),
     "2 two independent motors": (
         "Start Motor 1 when Start is pressed and keep it running until Stop is pressed. "
-        "Start Motor 2 when Sensor 1 is active and keep it running until Sensor 2 is active.",
+        "Independently, start Motor 2 when Sensor 1 is active and keep it running until Sensor 2 is active.",
         {"MOTOR_1": "/STOP_BUTTON [START_BUTTON | MOTOR_1]", "MOTOR_2": "/SENSOR_2 [SENSOR_1 | MOTOR_2]"}),
     "3 series": (
         "Start Motor 1 when Start is pressed and Sensor 1 is active and the safety door is closed.",
@@ -93,7 +94,8 @@ RUNGS = {
     "11 every stop in series": (
         "Start Motor 1 when Start is pressed or Sensor 1 is active and keep it running until Stop is pressed or the "
         "emergency stop is pressed.",
-        {"MOTOR_1": "/STOP_BUTTON /EMERGENCY_STOP [START_BUTTON | SENSOR_1 | MOTOR_1]"}),
+        {"MOTOR_1_LOCK": "SENSOR_1 /START_BUTTON [STOP_BUTTON | EMERGENCY_STOP | MOTOR_1_LOCK]",
+         "MOTOR_1": "/STOP_BUTTON /EMERGENCY_STOP /MOTOR_1_LOCK [START_BUTTON | SENSOR_1 | MOTOR_1]"}),
     "11 a stop that needs two signals": (
         "Start Motor 1 when Start is pressed and keep it running. Stop Motor 1 when Sensor 1 and Sensor 2 are active. "
         "Stop Motor 1 when Sensor 3 and Sensor 4 are active.",
@@ -162,8 +164,10 @@ def test_set_and_reset_coils():
     result = process_text(LATCHED, "SET_RESET")
     assert [(r["outputs"][0]["coil"].value, r["outputs"][0]["name"], notation(r["network"]), r["expression"])
             for r in result["program"]["rungs"]] == [
+        ("SET", "MOTOR_1_LOCK", "STOP_BUTTON", "SET MOTOR_1_LOCK WHEN STOP_BUTTON"),
+        ("RESET", "MOTOR_1_LOCK", "[/SENSOR_1 | START_BUTTON]", "RESET MOTOR_1_LOCK WHEN NOT SENSOR_1 OR START_BUTTON"),
         ("SET", "MOTOR_1", "[START_BUTTON | SENSOR_1]", "SET MOTOR_1 WHEN START_BUTTON OR SENSOR_1"),
-        ("RESET", "MOTOR_1", "STOP_BUTTON", "RESET MOTOR_1 WHEN STOP_BUTTON")]
+        ("RESET", "MOTOR_1", "[STOP_BUTTON | MOTOR_1_LOCK]", "RESET MOTOR_1 WHEN STOP_BUTTON OR MOTOR_1_LOCK")]
     assert "controlled by both" not in messages(result, "warning")
 
 
@@ -586,7 +590,7 @@ def multiplied_out(rungs):
 
 WRONG_RUNGS = {
     "missing contact": (START_STOP, without("STOP_BUTTON"), "an NC contact of STOP_BUTTON is missing"),
-    "missing branch": (LATCHED, lambda r: r[0].network.items[1].branches.pop(0), "an NO contact of START_BUTTON is missing"),
+    "missing branch": (TWO_BUTTONS, lambda r: r[0].network.items[1].branches.pop(0), "an NO contact of START_BUTTON is missing"),
     "open instead of closed": (START_STOP, change_contact("STOP_BUTTON", contact=ContactType.NO),
                                "the contact of STOP_BUTTON is NO instead of NC"),
     "contact of another device": (LATCHED, change_contact("SENSOR_1", name="START_BUTTON", address="I0"),
@@ -727,7 +731,7 @@ WRONG_DRAWINGS = {
     "closed drawn as open": (START_STOP, put("contact", {"contactType": "NO"}, name="STOP_BUTTON"),
                              "connected differently from the rung"),
     "two contacts exchanged": (
-        LATCHED, lambda e: (put("contact", {"name": "?"}, name="STOP_BUTTON")(e),
+        TWO_BUTTONS, lambda e: (put("contact", {"name": "?"}, name="STOP_BUTTON")(e),
                             put("contact", {"name": "STOP_BUTTON", "address": "I2"}, name="MOTOR_1")(e),
                             put("contact", {"name": "MOTOR_1", "address": "Q0"}, name="?")(e)), "connected differently"),
     "other name": (START_STOP, put("contact", {"name": "SENSOR_1"}, name="START_BUTTON"), "names or addresses"),
@@ -738,7 +742,7 @@ WRONG_DRAWINGS = {
     "coil that ends before the right rail": (START_STOP, put("coil", {"width": 80}), "not connected to the right rail"),
     "contact left out": (START_STOP, lambda e: e.remove(find(e, "contact", name="MOTOR")), "names or addresses"),
     "contact drawn twice": (START_STOP, lambda e: e.append(dict(find(e, "contact", name="MOTOR"))), "overlap"),
-    "contacts on top of each other": (LATCHED, move("contact", by_x=30, name="STOP_BUTTON"), "overlap"),
+    "contacts on top of each other": (TWO_BUTTONS, move("contact", by_x=30, name="STOP_BUTTON"), "overlap"),
     "outside the rails": (START_STOP, move("contact", by_x=-60, name="STOP_BUTTON"), "outside the space"),
     "name longer than its symbol": (START_STOP, put("contact", {"width": 40}, name="STOP_BUTTON"), "does not fit"),
     "logic cut off": (START_STOP, lambda e: e.remove(find(e, "text", role="expression")), "logic written above"),
@@ -771,7 +775,8 @@ def test_checker_rejects_rungs_on_top_of_each_other():
 
 # ── A wrong rung must not reach the user ──
 
-TWO = "Start Motor 1 when Start is pressed and keep it running until Stop is pressed. Turn on the fan when Sensor 1 is active."
+TWO = ("Start Motor 1 when Start is pressed and keep it running until Stop is pressed. "
+       "Independently, turn on the fan when Sensor 1 is active.")
 
 
 def test_wrongly_drawn_rung_is_withheld(monkeypatch):
@@ -805,7 +810,7 @@ def test_wrong_layout_is_withheld_with_everything_that_depends_on_it(bit, monkey
         return diagram
 
     monkeypatch.setattr(pipeline, "generate_diagram", broken)
-    result = process_text(SCENARIO + " Turn on the fan when Sensor 2 is active.")
+    result = process_text(SCENARIO + " Independently, turn on the fan when Sensor 2 is active.")
     assert outputs_on_rungs(result) == ["FAN"]
     assert set(result["ir_validation"]["withheld"]) == {"MOTOR_1", "MOTOR_2"}
 

@@ -5,6 +5,7 @@
 # M1 = TON 5: START and S1              on after the condition has been true for 5 s
 # M1 = TON 5: (START or HELD) and ...   HELD: the condition of this timer was already true
 # T1 = TON 5: START; M1 = T1 and S1    T1 is a time and no output
+# T1 = (STOP or T1) and S1             T1 is a stored bit and no output
 # RISE(S1), FALL(S1)                    true only in the moment of the change
 # REFUSE                                no logic may be generated; the user must be told why
 #
@@ -16,6 +17,10 @@
 #
 # "Before the semantic rules:" lines mark labels changed because the requirement changed: a delay counts from its event, and what is
 # only required ("only if", "as long as") holds the output back without beginning the delay again.
+#
+# "Before the final decisions:" lines mark labels changed because the requirement changed. After a stop, what a sensor starts stays off
+# until its signal has ended and come again. And if a button starts one output and a sensor another one, and nothing says whether the
+# second belongs to the first, the user is asked instead of getting a ladder.
 #
 # First run of each set, before anything was changed because of it (correct / refused / wrong):
 #   A 54/1/5 of 60   B 36/7/7 of 50   C 21/3/6 of 30   D 21/3/6 of 30   E 19/7/4 of 30
@@ -58,10 +63,12 @@ Start Motor 1 with a seal-in when Start is pressed. Stop it when Stop is pressed
 When Start is pressed, start Motor 1 and keep it running until Sensor 1 detects a box or Stop is pressed. => M1 = (START or M1) and not S1 and not STOP
 Start Motor 1 when Start is pressed and Sensor 1 is active and keep it running until Stop is pressed. => M1 = ((START and S1) or M1) and not STOP
 Start Motor 1 when Start is pressed and keep it running. Stop Motor 1 when Stop is pressed. Stop Motor 1 when the emergency stop is pressed. Reset Motor 1 when Reset is pressed. => M1 = (START or M1) and not STOP and not ESTOP and not RESET
-Start Motor 1 when either Start is pressed or Sensor 1 is active and keep it running until Stop or Emergency Stop is pressed. => M1 = (START or S1 or M1) and not STOP and not ESTOP
+# Before the final decisions: M1 = (START or S1 or M1) and not STOP and not ESTOP
+Start Motor 1 when either Start is pressed or Sensor 1 is active and keep it running until Stop or Emergency Stop is pressed. => T1 = (STOP or ESTOP or T1) and S1 and not START; M1 = (START or S1 or M1) and not STOP and not ESTOP and not T1
 Start Motor 1 when Start is pressed and keep it running. Turn it off when both Sensor 1 and Sensor 2 are active. => M1 = (START or M1) and not (S1 and S2)
 Start Motor 1 when Start is pressed and keep it running until Stop is pressed. Motor 1 must only run if the safety door is closed. => M1 = (START or M1) and not STOP and SAFETY_DOOR
-Start Motor 1 when Start is pressed. Start Motor 2 when Sensor 1 is active. => M1 = START; M2 = S1
+# Before the final decisions: M1 = START; M2 = S1
+Start Motor 1 when Start is pressed. Start Motor 2 when Sensor 1 is active. => REFUSE
 Start Motor 1 when Sensor 1 or Sensor 2 is active. Start Motor 2 when Sensor 1 and Sensor 2 are active. => M1 = S1 or S2; M2 = S1 and S2
 Start Motor 1 when Sensor 1 is active and start Motor 2 when Sensor 1 is not active. => M1 = S1; M2 = not S1
 Press Start to run Motor 1 and Motor 2 together and keep them running until Stop is pressed. => M1 = (START or M1) and not STOP; M2 = (START or M2) and not STOP
@@ -106,8 +113,10 @@ Turn on the pump when Sensor 1 is active and neither Sensor 2 nor Sensor 3 is ac
 Turn on the pump if Sensor 1 is on and either Sensor 2 is off or Sensor 3 is on. => PUMP = S1 and (not S2 or S3)
 Start Motor 1 when Start is pressed. Stop Motor 1 when Sensor 1 or Sensor 2 detects a jam. Keep Motor 1 running after Start is released. => M1 = (START or M1) and not S1 and not S2
 Press the start button to run the fan. Press the stop button to stop the fan. The fan must keep running after the start button is released. => FAN = (START or FAN) and not STOP
-Whenever Stop is pressed, both Motor 1 and Motor 2 must stop. Start Motor 1 when Sensor 1 is active and Motor 2 when Sensor 2 is active. => M1 = S1 and not STOP; M2 = S2 and not STOP
-Start Motor 1 when Start is pressed and keep it running. Start Motor 2 when Sensor 1 is active and keep it running. Stop all motors when Stop is pressed. => M1 = (START or M1) and not STOP; M2 = (S1 or M2) and not STOP
+# Before the final decisions: M1 = S1 and not STOP; M2 = S2 and not STOP
+Whenever Stop is pressed, both Motor 1 and Motor 2 must stop. Start Motor 1 when Sensor 1 is active and Motor 2 when Sensor 2 is active. => T1 = (STOP or T1) and S1; T2 = (STOP or T2) and S2; M1 = S1 and not STOP and not T1; M2 = S2 and not STOP and not T2
+# Before the final decisions: M1 = (START or M1) and not STOP; M2 = (S1 or M2) and not STOP
+Start Motor 1 when Start is pressed and keep it running. Start Motor 2 when Sensor 1 is active and keep it running. Stop all motors when Stop is pressed. => REFUSE
 Start Motor 1 when Start is pressed and keep it running. Start Motor 2 when Sensor 1 is active and Motor 1 is running. Stop Motor 1 when Stop is pressed. => M1 = (START or M1) and not STOP; M2 = S1 and M1
 Turn on Motor 1 when Sensor 1 and not Sensor 2 is active. => M1 = S1 and not S2
 Turn on the alarm when Sensor 1 is active and Sensor 2 is not, or when the emergency stop is pressed. => ALARM = (S1 and not S2) or ESTOP
@@ -215,7 +224,8 @@ Start the mixer motor when the start button is pressed and the lid switch is clo
 The pump runs if Sensor 1 or Sensor 2 is on, provided that the emergency stop has not been pressed. => PUMP = (S1 or S2) and not ESTOP
 When the start button is pushed and no overload is present, start the motor and maintain it until the stop button is pushed. => MOTOR = ((START and not OVERLOAD_RELAY) or MOTOR) and not STOP
 Motor 2 may run only while Motor 1 is running. Start Motor 1 when Sensor 1 is active. Start Motor 2 when Sensor 2 is active. => M1 = S1; M2 = S2 and M1
-Turn on the heater if the temperature sensor is off and the safety door is closed; turn it off if Stop is pressed. => HEATER = not TEMPERATURE_SENSOR and SAFETY_DOOR and not STOP
+# Before the final decisions: HEATER = not TEMPERATURE_SENSOR and SAFETY_DOOR and not STOP
+Turn on the heater if the temperature sensor is off and the safety door is closed; turn it off if Stop is pressed. => T1 = (STOP or T1) and not TEMPERATURE_SENSOR and SAFETY_DOOR; HEATER = not TEMPERATURE_SENSOR and SAFETY_DOOR and not STOP and not T1
 Both Sensor 1 and Sensor 2 must be active for Motor 1 to start. => M1 = S1 and S2
 Start Motor 1 when Sensor 1, Sensor 2, or Start is active. => M1 = S1 or S2 or START
 The fan comes on when Motor 1 is off and Sensor 2 is on. Motor 1 runs when Sensor 1 is on. => M1 = S1; FAN = not M1 and S2
@@ -227,7 +237,8 @@ Start the conveyor when Start is pressed. Keep it running until Stop is pressed 
 Start Motor 1 when Start is pressed and keep it running. It must stop when Sensor 1 and Sensor 2 are both inactive. => M1 = (START or M1) and not (not S1 and not S2)
 The buzzer should sound when Sensor 1 is active and Reset is not pressed. => ALARM = S1 and not RESET
 Turn on Motor 1 when all sensors are active. => REFUSE
-Open the valve if either the level sensor or the flow sensor is active, but close it if Stop is pressed. => SOLENOID = (LEVEL_SENSOR or FLOW_SENSOR) and not STOP
+# Before the final decisions: SOLENOID = (LEVEL_SENSOR or FLOW_SENSOR) and not STOP
+Open the valve if either the level sensor or the flow sensor is active, but close it if Stop is pressed. => T1 = (STOP or T1) and (LEVEL_SENSOR or FLOW_SENSOR); SOLENOID = (LEVEL_SENSOR or FLOW_SENSOR) and not STOP and not T1
 Start Motor 1 when Start is pressed and Motor 2 is not running. Start Motor 2 when Sensor 2 is active and Motor 1 is not running. => M1 = START and not M2; M2 = S2 and not M1
 Turn on the lamp for as long as Sensor 1 and Sensor 2 disagree. => INDICATOR_LAMP = S1 != S2
 Run the fan when it is not the case that both Sensor 1 and Sensor 2 are active. => FAN = not (S1 and S2)
@@ -251,7 +262,8 @@ Motor 1 must not run while the safety door is open. Start Motor 1 when Start is 
 Press Start and the conveyor starts and stays on. Press Stop and it turns off. => CONVEYOR = (START or CONVEYOR) and not STOP
 Energize the solenoid only if both Sensor 1 and Sensor 2 are on. => SOLENOID = S1 and S2
 Turn on the alarm if Sensor 1 is active while the pump is off. Run the pump when Sensor 2 is active. => PUMP = S2; ALARM = S1 and not PUMP
-Switch the heater on when the temperature sensor is inactive, and switch it off when Stop is pressed. => HEATER = not TEMPERATURE_SENSOR and not STOP
+# Before the final decisions: HEATER = not TEMPERATURE_SENSOR and not STOP
+Switch the heater on when the temperature sensor is inactive, and switch it off when Stop is pressed. => T1 = (STOP or T1) and not TEMPERATURE_SENSOR; HEATER = not TEMPERATURE_SENSOR and not STOP and not T1
 If Sensor 1 or Sensor 2 trips, shut down Motor 1. Motor 1 starts with the Start button and latches. => M1 = (START or M1) and not S1 and not S2
 When I press Start, Motor 1 and the fan both come on and remain on until I press Stop. => M1 = (START or M1) and not STOP; FAN = (START or FAN) and not STOP
 Start Motor 2 only when Motor 1 is running. Start Motor 1 when Sensor 1 is active. => M1 = S1; M2 = M1
@@ -291,8 +303,10 @@ Turn on the heater when Start is pressed. The heater must stay on until the temp
 Momentarily pressing Start runs the pump. Stop turns the pump off. => PUMP = (START or PUMP) and not STOP
 Once started with the start button, Motor 1 keeps running until Sensor 1 or Stop is active. => M1 = (START or M1) and not S1 and not STOP
 Motor 1 should only run while both Start and Sensor 1 are active. => M1 = START and S1
-Set Motor 1 when Start is pressed. Set Motor 2 when Sensor 1 is active. Reset both motors when Stop is pressed. => M1 = (START or M1) and not STOP; M2 = (S1 or M2) and not STOP
-Start Motor 1 when Start is pressed and stop it when Stop is pressed. Start Motor 2 when Sensor 1 is active and keep it on until Sensor 2 is active. => M1 = (START or M1) and not STOP; M2 = (S1 or M2) and not S2
+# Before the final decisions: M1 = (START or M1) and not STOP; M2 = (S1 or M2) and not STOP
+Set Motor 1 when Start is pressed. Set Motor 2 when Sensor 1 is active. Reset both motors when Stop is pressed. => REFUSE
+# Before the final decisions: M1 = (START or M1) and not STOP; M2 = (S1 or M2) and not S2
+Start Motor 1 when Start is pressed and stop it when Stop is pressed. Start Motor 2 when Sensor 1 is active and keep it on until Sensor 2 is active. => REFUSE
 The alarm must stay on after Sensor 1 has been active, until Reset is pressed. => ALARM = (S1 or ALARM) and not RESET
 Energize the solenoid valve when Start is pressed and de-energize it when limit switch 1 is made. => SOLENOID = (START or SOLENOID) and not LIMIT_SWITCH_1
 Hold down the start button to run the conveyor. => CONVEYOR = START

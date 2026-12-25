@@ -6,6 +6,9 @@ import re
 from .parser import ParsedInstruction, ParsedEntity, ParsedAction, named_outputs
 
 
+# "Independently, start Motor 2 after 5 seconds" does not count from the step before it, but from something that has to be said.
+_ON_ITS_OWN = re.compile(r"\bindependently\b(?!\s+(?:of|from)\b)")
+
 _SEQUENTIAL_MARKERS = [
     r"\bthen\b", r"\bnext\b", r"\bafter\s+that\b", r"\bfollowing\s+this\b",
     r"\bsubsequently\b", r"\bfinally\b",
@@ -316,7 +319,7 @@ def _extract_relationships(instructions: list[ParsedInstruction]) -> None:
             continue
 
         is_sequential = any(re.search(p, text) for p in _SEQUENTIAL_MARKERS)
-        if is_sequential or inst.timer is not None:
+        if (is_sequential or inst.timer is not None) and not _ON_ITS_OWN.search(text):
             previous = next((p.outputs[0].canonical for p in reversed(instructions[:i]) if p.outputs), "")
             if is_sequential or not inst.inputs:
                 inst.depends_on_output = previous

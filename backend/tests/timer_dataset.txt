@@ -310,8 +310,9 @@
   START! 59 => CONVEYOR ; 1.6 => - ; START! => CONVEYOR ; STOP! => -
 > When Start is pressed, the pump runs for 6 seconds, then the heater runs for 4 seconds.
   START! 5.6 => PUMP ; 0.8 => HEATER ; 4.2 => -
+# Before the final decisions: the motor went on without Sensor 1 until Stop. A stop alone does not make it do that any more.
 > Wait until Sensor 1 is on, then wait another 2 seconds and start the motor. Stop the motor with Stop.
-  +S1 1.7 => - ; 0.6 => MOTOR ; -S1 => MOTOR ; STOP! => -
+  +S1 1.7 => - ; 0.6 => MOTOR ; STOP! 5 => - ; -S1 => - ; +S1 2.3 => MOTOR ; -S1 => -
 > The alarm sounds 5 seconds after Sensor 1 goes off, unless Reset is pressed.
   +S1 => - ; -S1 4.6 => - ; 0.8 => ALARM
 > After Stop is pressed the cooling fan runs on for 15 seconds. The fan is switched on by Start.

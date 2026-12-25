@@ -106,7 +106,8 @@ EXPRESSIONS = {
          "MOTOR_2": "(START_BUTTON or MOTOR_2) and not STOP_BUTTON"}),
     "11 stop over parallel branches": (
         "Start Motor 1 when Sensor 1 is active or Sensor 2 is active or Start is pressed. Stop Motor 1 when Stop is pressed.",
-        {"MOTOR_1": "(SENSOR_1 or SENSOR_2 or START_BUTTON) and not STOP_BUTTON"}),
+        {"MOTOR_1": "(SENSOR_1 or SENSOR_2 or START_BUTTON) and not STOP_BUTTON and not MOTOR_1_LOCK",
+         "MOTOR_1_LOCK": "(STOP_BUTTON or MOTOR_1_LOCK) and (SENSOR_1 or SENSOR_2) and not START_BUTTON"}),
     "13 several stops and a reset": (
         "Start Motor 1 when Start is pressed and keep it running. Stop Motor 1 when Stop is pressed or the emergency stop "
         "is pressed or Sensor 3 is active or Reset is pressed.",
@@ -528,7 +529,7 @@ def test_rejected_equations_never_reach_the_ladder(monkeypatch):
     real = ir_validator.build_equations
     damage = on_target("MOTOR_1", blocks=())
     monkeypatch.setattr(ir_validator, "build_equations", lambda *a: [damage(e) or e for e in real(*a)])
-    result = process_text(LATCHED + " Turn on the fan when Sensor 3 is active.")
+    result = process_text(LATCHED + " Independently, turn on the fan when Sensor 3 is active.")
     assert [r["outputs"][0]["name"] for r in result["program"]["rungs"]] == ["FAN"]
     assert "MOTOR_1" in result["ir_validation"]["withheld"] and "MOTOR_1" in messages(result, "error")
 

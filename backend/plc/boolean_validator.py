@@ -12,8 +12,8 @@ from dataclasses import dataclass, field
 from typing import Iterable, Mapping
 
 from .boolean_engine import (
-    FIRST_SCAN_DONE, OFF_ACTIONS, BlockKind, Equation, Role, edge_memory, expand_edges, output_targets, timer_instances,
-    waits_behind_the_delay,
+    FIRST_SCAN_DONE, OFF_ACTIONS, BlockKind, Equation, Role, edge_memory, expand_edges, lock_bit, momentary, output_targets,
+    timer_instances, waits_behind_the_delay,
 )
 from .expressions import (
     FALSE, TRUE, CounterDone, Edge, Equal, Expression, Memory, NotEqual, TimerDone, all_of, any_of, satisfying_values,
@@ -261,7 +261,8 @@ class _Asked:
     delay: Timer | None                   # between the start and the output
     run_on: Timer | None                  # between the late stop and the output
     needed: list[tuple[str, Expression]]  # requirements that act behind the delay: they hold the output off, but not the time
-    follows: bool                         # the output lasts as long as its signal, so its start must not be stored
+    stored: bool                          # the output goes on after its start signal, and only then may that be stored
+    lock: tuple[Expression, Expression, Expression] | None  # after a stop: the stop, the signal that has to end, a new start
 
     @classmethod
     def of(cls, ir: ProgramIR, device: str) -> _Asked:
@@ -276,13 +277,25 @@ class _Asked:
         run_on = next((t for o in stops if (t := ir.timer_of(o))), None)
         needed = [o for o in stops if waits_behind_the_delay(o, [delay] if delay else [], run_on)]
         blocks = [(o.trace.normalized, when(o)) for o in stops if not ir.timer_of(o) and o not in needed]
+        late = [(o.trace.normalized, when(o)) for o in stops if ir.timer_of(o)]
         if state and state.while_conditions:
             level = trigger_expression(ir, state.while_conditions)
             blocks.append((f"run only while {to_text(level)}", negate(level)))
-        return cls(any_of(when(o) for o in starts) if starts else None, bool(state and state.held), blocks,
-                   [(o.trace.normalized, when(o)) for o in stops if ir.timer_of(o)], delay, run_on,
-                   [(o.trace.normalized, when(o)) for o in needed],
-                   bool(starts) and all(o.role == OperationRole.LEVEL for o in starts))
+        start = any_of(when(o) for o in starts) if starts else None
+        held = bool(state and state.held)
+        # "Run it while S, and 5 seconds longer" ends with S. Any other output that has an end in the order of things runs until then, and so
+        # do a step of a process and what a button starts, if there is a time to wait for.
+        longer = bool(start and late) and not delay and not blocks and all(end == negate(start) for _, end in late)
+        roles, ends = {o.role for o in starts}, {o.role for o in stops if o.action in OFF_ACTIONS}
+        goes_on = roles != {OperationRole.LEVEL} and (OperationRole.STOP in ends or OperationRole.STEP in roles and bool(ends))
+        waits = bool(delay and delay.type == TimerType.TON or late)
+        stored = start not in (None, TRUE) and not longer and (held or bool(delay or late) and (goes_on or momentary(start) and waits))
+        if late and not longer and not stored and start not in (None, TRUE):
+            blocks.append((f"the end of {to_text(start)}", negate(start)))
+        return cls(start, held, blocks, late, delay, run_on, [(o.trace.normalized, when(o)) for o in needed], stored,
+                   (any_of(when(o) for o in ir.operations if o.id in inhibit.stopped_by), trigger_expression(ir, inhibit.signal),
+                    trigger_expression(ir, inhibit.released_by) if inhibit.released_by else FALSE)
+                   if starts and (inhibit := ir.restart_inhibit(device)) else None)
 
     def timers(self) -> list[tuple[Timer, TimerType]]:
         """What the output waits for, in this order. A stop after a delay is an off-delay."""
@@ -351,9 +364,16 @@ def _check_device(ir: ProgramIR, scan: Scan, device: str, report: LogicReport) -
             report.fail([device], f"{'its delay' if stage.timer else bit} does not follow {to_text(stage.start)} ({example(broken)}).")
             return
     value = Memory(id=enabled(control) if scan.equations[control].timer else control)
-    remembered = scan.equations[control].held and not asked.follows
+    if control != device and scan.equations[control].held and not asked.stored:
+        report.fail([device], f"{control} would store its start signal, which no instruction asks for.")
+        return
 
     blocks = asked.blocks + asked.late
+    if asked.lock:
+        if fault := _lock_fault(scan, lock_bit(device), *asked.lock):
+            report.fail([device], fault)
+            return
+        blocks = [*blocks, ("a stop, until its start signal has ended and come again,", Memory(id=lock_bit(device)))]
     for name, when in blocks:
         broken = scan.find(all_of([scan.read_by(when, control), value]))
         if broken:
@@ -363,7 +383,7 @@ def _check_device(ir: ProgramIR, scan: Scan, device: str, report: LogicReport) -
     # Without any start command the rung only shows when the output must be off; the IR validator says so.
     shows_stop_only = not asked.held or scan.equations[control].timer
     started = scan.read_by(asked.start, control) if asked.start else TRUE if shows_stop_only else FALSE
-    was_on = Memory(id=before(control)) if asked.held or remembered else FALSE
+    was_on = Memory(id=before(control)) if asked.held or asked.stored else FALSE
     broken = scan.find(all_of([value, negate(any_of([started, was_on]))]))
     if broken:
         report.fail([device], f"it could switch on without its start condition ({example(broken)}).")
@@ -374,6 +394,18 @@ def _check_device(ir: ProgramIR, scan: Scan, device: str, report: LogicReport) -
         return
     if late or asked.blocks and any(kind != TimerType.TON for _, kind in wanted):
         _check_run_on(scan, device, asked, late, report)
+
+
+def _lock_fault(scan: Scan, bit: str, stop: Expression, signal: Expression, anew: Expression) -> str | None:
+    """The bit must be on exactly from a stop until the signal has ended, or a new start is given. Without it, a sensor that stayed on
+    during the stop would start the output again; with a longer one, the output would miss a signal that did come again."""
+    if bit not in scan.equations:
+        return "it would start again by itself when the stop ends, because its start signal can still be there."
+    stop, signal, anew = (scan.read_by(e, bit) for e in (stop, signal, anew))
+    wanted = all_of([any_of([stop, Memory(id=before(bit))]), signal, negate(anew)])
+    if broken := scan.find(NotEqual(left=Memory(id=bit), right=wanted)):
+        return f"{bit} does not wait for a new start signal after a stop ({example(broken)})."
+    return None
 
 
 def _check_run_on(scan: Scan, device: str, asked: _Asked, late: str | None, report: LogicReport) -> None:
@@ -482,9 +514,10 @@ def _check_endless_count(ir: ProgramIR, device: str, report: LogicReport) -> Non
         for c in ir.counters_of(o):
             if not any(r.target == c.id for r in ir.operations):
                 starts = o.action == ActionType.TURN_ON
+                after_a_stop = " and cannot start again after a stop" if ir.restart_inhibit(device) else ""
                 report.warnings.append((
                     f"The counter of {device} is never reset, so {device} "
-                    + (f"stays on after {c.preset} counts." if starts else f"cannot start again after {c.preset} counts."),
+                    + (f"stays on after {c.preset} counts{after_a_stop}." if starts else f"cannot start again after {c.preset} counts."),
                     "Say what resets it, for example 'Reset the counter when Reset is pressed'."))
 
 

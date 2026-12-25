@@ -998,11 +998,14 @@ def test_places_and_manners_are_no_conditions(plc, words):
     assert p.press("START_BUTTON") == {"INDICATOR_LAMP"} and p.press("STOP_BUTTON") == set()
 
 
-def test_a_delay_that_begins_with_nothing_is_reported():
-    def reported(text: str) -> bool:
-        return any("has no beginning" in i["message"] for i in process_text(text)["program"]["issues"])
-    assert reported("Turn on the alarm after 3 seconds.")
-    assert not reported("Turn on the alarm 3 seconds after Start is pressed.")
+def test_a_delay_that_begins_with_nothing_is_refused():
+    def asked(text: str) -> bool:
+        result = process_text(text)
+        found = any(i["message"].startswith("What starts the 3 seconds") and i["severity"] == "error" for i in result["program"]["issues"])
+        assert found != bool(result["program"]["rungs"]), "a question or a ladder, never both"
+        return found
+    assert asked("Turn on the alarm after 3 seconds.")
+    assert not asked("Turn on the alarm 3 seconds after Start is pressed.")
 
 
 def test_an_unclear_reset_of_an_off_delay_is_refused():
@@ -1180,9 +1183,7 @@ def test_labelled_dataset(section):
     faults = {text: fault for _, text, expected in cases if (fault := check(text, expected, "SET_RESET"))}
     refusals = [t for t, f in faults.items() if f.startswith("REFUSED")]
     wrong = {t: f for t, f in faults.items() if t not in refusals}
-    # "Start the pump 5 after Start is pressed" is read as pump number 5, and a delay that begins with nothing counts from
-    # the moment the PLC runs. Both are said in a warning.
-    known = {"U": ["Start the pump 5 after Start is pressed."], "V": ["Turn on the alarm after 3 seconds."],
-             "W": ["Start the fan 5 after Start is pressed."]}.get(section, [])
+    # "Start the pump 5 after Start is pressed" is read as pump number 5, which is said in a warning.
+    known = {"U": ["Start the pump 5 after Start is pressed."], "W": ["Start the fan 5 after Start is pressed."]}.get(section, [])
     assert list(wrong) == known, wrong
     assert len(refusals) <= {"G": 1, "H": 1, "U": 2, "W": 4, "X": 7}.get(section, 0), refusals

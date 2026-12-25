@@ -395,19 +395,23 @@ def test_motor_that_follows_a_sensor_does_not_become_a_step(style):
     plc = Program("Run the fan while Sensor 2 is active. 5 seconds after the fan starts, start the pump only if Sensor 1 is not active and "
                   "stop the pump when Stop is pressed.", style)
     assert plc.run(6, SENSOR_2=True) == {"FAN", "PUMP"}
-    assert plc.run(1, SENSOR_2=False) == {"PUMP"}, "the fan follows its sensor, the pump runs until Stop"
-    assert plc.run(STOP_BUTTON=True) == set()
+    assert plc.run(1, SENSOR_2=False) == set(), "the fan follows its sensor and the pump the fan; its stop does not store it"
+    assert plc.run(6, SENSOR_2=True) == {"FAN", "PUMP"}
+    assert plc.run(STOP_BUTTON=True) == {"FAN"}, "the stop was only given for the pump"
+    assert plc.run(12, STOP_BUTTON=False) == {"FAN"}, "and the pump needs a new start of the fan"
 
 
 def test_sensor_named_as_the_start_is_one(style):
-    plc = Program("Press Start to run Motor 1. When Sensor 2 is active, start Motor 2 after 5 seconds. Press Stop to stop everything.", style)
+    plc = Program("Press Start to run Motor 1. Independently, when Sensor 2 is active, start Motor 2 after 5 seconds. Press Stop to stop "
+                  "everything.", style)
     assert not seen(plc, 12)
     assert plc.run(5.2, SENSOR_2=True) == {"MOTOR_2"}
 
 
 def test_motor_without_any_start_is_reported():
-    text = "Press Start to run Motor 1. Start Motor 2 only if Sensor 1 is not active. Press Stop to stop everything."
-    assert "MOTOR_2 does not wait for START_BUTTON" in messages(process_text(text), "warning")
+    text = "Press Start to run Motor 1. {} Motor 2 only if Sensor 1 is not active. Press Stop to stop everything."
+    assert "Does MOTOR_2 belong to the sequence that START_BUTTON begins" in messages(process_text(text.format("Start")), "error")
+    assert "MOTOR_2 does not wait for START_BUTTON" in messages(process_text(text.format("Independently, start")), "warning")
     assert "does not wait for" not in messages(process_text(TASK), "warning")
 
 

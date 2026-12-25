@@ -3,8 +3,10 @@
 1. A stop for the whole process acts at any moment, whatever gives its signal.
 2. "Only if" has to stay true while the output runs, "if" is looked at once, "while" is said to last. With and without a delay.
 3. An output that a sensor runs follows the sensor. It is only stored when the instruction says so.
-4. What follows a step is linked to it, what has a trigger of its own is not, and what could be either is asked.
+4. What follows a step is linked to it, what has a trigger of its own is not, and what could be either is asked before there is a ladder.
 5. A delay begins with an event. A condition that is already true when the PLC starts is none.
+
+What a stop does to a sensor that stays on, and what it must not do, is in `test_triggers_and_stops.py`.
 
 The IR says each of these once (`Operation.role`), and every later stage reads it there. The programs run as equations, rungs and drawing
 side by side (see `ladder_reader`), in both latch styles.
@@ -47,6 +49,11 @@ def ir_of(text: str) -> ProgramIR:
 
 def role(ir: ProgramIR, target: str, *actions: ActionType) -> set[OperationRole]:
     return {o.role for o in ir.operations_on(target, *actions)}
+
+
+def stored(plc: Program) -> set[str]:
+    """What keeps a state of its own. A lock only remembers that the output was stopped, see `RestartInhibit`."""
+    return {e["target"] for e in plc.result["logic"] if e["held"]}
 
 
 def refused(text: str) -> tuple[set[str], str]:
@@ -358,7 +365,7 @@ def test_motor_follows_the_sensor(text, style):
     for _ in range(3):
         assert plc.run(2, SENSOR_2=True) == ONE and plc.run(2, SENSOR_2=False) == NONE
     assert role(ir_of(text), "MOTOR_1", ActionType.TURN_ON) == {OperationRole.LEVEL}
-    assert not any(e["held"] for e in plc.result["logic"])
+    assert stored(plc) <= {"MOTOR_1_LOCK"}
 
 
 KEPT = [
@@ -394,7 +401,7 @@ def test_what_follows_a_sensor_is_not_stored_by_a_delay_and_a_stop(style):
     assert plc.run(SENSOR_2=False) == NONE
     plc.run(2, SENSOR_2=True)
     assert seen(plc, 8, SENSOR_2=False) == NONE, "the delay needs the sensor as well"
-    assert not any(e["held"] for e in plc.result["logic"])
+    assert stored(plc) == {"MOTOR_1_LOCK"}
 
 
 @pytest.mark.parametrize("first", ["Run Motor 1 while Sensor 2 is active", "When Sensor 2 is active, run Motor 1"])
@@ -417,7 +424,7 @@ def test_what_runs_with_a_motor_that_follows_a_sensor_is_not_stored(second, styl
     """The common stop does not mean that Motor 2 goes on without Motor 1."""
     plc = Program(f"Run Motor 1 while Sensor 2 is active. {second} Press Stop to stop both motors.", style)
     assert plc.run(1, SENSOR_2=True) == BOTH and plc.run(SENSOR_2=False) == NONE
-    assert not any(e["held"] for e in plc.result["logic"])
+    assert stored(plc) <= {"MOTOR_1_LOCK"}
 
 
 def test_motor_that_starts_with_a_motor_that_follows_a_sensor(style):
@@ -498,10 +505,13 @@ def test_a_wait_belongs_to_the_sequence(words, style):
     assert role(ir_of(words + STOP), "MOTOR_2", ActionType.TURN_ON) == {OperationRole.STEP}
 
 
-def test_a_wait_ends_with_an_event_and_not_with_a_state(style):
-    plc = Program("Wait until Sensor 1 is on, then wait another 2 seconds and start Motor 1. Stop Motor 1 with Stop.", style)
-    plc.run(1, SENSOR_1=True)
-    assert plc.run(1.3, SENSOR_1=False) == ONE and plc.run(20) == ONE and plc.run(STOP_BUTTON=True) == NONE
+def test_a_wait_for_a_sensor_does_not_store_the_motor(style):
+    """Until the final decisions the stop made it run on. Now it has to be said, as with every other sensor."""
+    text = "Wait until Sensor 1 is on, then wait another 2 seconds and start Motor 1{}. Stop Motor 1 with Stop."
+    plc = Program(text.format(""), style)
+    assert plc.run(1.8, SENSOR_1=True) == NONE and plc.run(0.5) == ONE and plc.run(SENSOR_1=False) == NONE
+    plc = Program(text.format(" and keep it running even after Sensor 1 turns off"), style)
+    assert plc.run(2.3, SENSOR_1=True) == ONE and plc.run(20, SENSOR_1=False) == ONE and plc.run(STOP_BUTTON=True) == NONE
 
 
 @pytest.mark.parametrize("rest", ["5 seconds after Motor 1 stops, start Motor 2.", "When Motor 1 stops, start Motor 2 for 5 seconds.",
@@ -522,8 +532,9 @@ UNCLEAR = "Press Start to run Motor 1. When Sensor 1 is active, start Motor 2."
 def test_b_is_asked_and_nothing_is_invented(text):
     result = process_text(text)
     other = "PUMP" if "pump" in text else "MOTOR_2"
-    said = messages(result, "warning")
+    said = messages(result, "error")
     assert f"Does {other} belong to the sequence that START_BUTTON begins, or does SENSOR_1 start it at any time?" in said
+    assert not result["program"]["rungs"] and set(result["ir_validation"]["withheld"]) == {"MOTOR_1", other}
     ir = ProgramIR.model_validate(result["ir"])
     question, = ir.questions
     assert question.devices == [other] and len(question.answers) == 2
@@ -607,11 +618,13 @@ def test_sensor_that_turns_off_is_an_event_and_not_the_state_at_power_up(text, s
     assert seen(plc, 4.5, SENSOR_1=False) == NONE, "a new event counts from the beginning"
 
 
-def test_event_with_a_stop_goes_on_until_the_stop(style):
+def test_event_with_a_stop_still_follows_its_sensor(style):
+    """Until the final decisions the stop made the motor go on without its sensor."""
     plc = Program("When Sensor 2 becomes active, start Motor 1 after 5 seconds. Press Stop to stop Motor 1.", style)
     plc.run(1, SENSOR_2=True)
-    assert plc.run(4.6, SENSOR_2=False) == ONE and plc.press("STOP_BUTTON") == NONE and plc.run(8) == NONE
-    assert "MOTOR_1 keeps running after SENSOR_2 is no longer on" in messages(plc.result, "warning")
+    assert seen(plc, 8, SENSOR_2=False) == NONE
+    assert plc.run(5.2, SENSOR_2=True) == ONE and plc.press("STOP_BUTTON") == NONE and seen(plc, 8) == NONE
+    assert "keeps running after" not in messages(plc.result, "warning")
 
 
 def test_condition_after_a_step_counts_from_the_step(style):

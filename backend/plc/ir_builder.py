@@ -5,19 +5,20 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from dataclasses import dataclass, replace
+from itertools import product
 
 from .binding import COUNTED, RUNS_ON, Command, Delay, Fact, FactTrigger, bind, counting_problem
 from .counting import UP_AND_DOWN, Count, cannot_begin, mentions_counting, same_noun, singular
 from .dictionary import ABORT_INPUTS, INPUTS, MOMENTARY_PATTERNS, OUTPUTS
 from .durations import asks_for_pause, is_wait
-from .expressions import negate, paths, to_text
+from .expressions import all_of, negate, paths, satisfying_values, to_text
 from .ir import CounterType, TimerType
 from .memory_grammar import is_retentive, read_rule
 from .parser import ParsedInstruction, named_outputs
 from .program_ir import (
     ActionType, Condition, ConditionKind, ControlKind, Counter, Device, DeviceRole, GivenAmount, MemoryRule, MemoryRuleKind,
-    Operation, OperationRole, ProgramIR, Question, Relationship, Resolution, Sequence, SequenceControl, SignalState, State, StateValue,
-    Statement, Timer, Trace, Trigger, Unresolved, trigger_expression,
+    Operation, OperationRole, ProgramIR, Question, QuestionKind, Relationship, Resolution, RestartInhibit, Sequence, SequenceControl,
+    SignalState, State, StateValue, Statement, Timer, Trace, Trigger, Unresolved, trigger_expression,
 )
 from .relationship_graph import RelationshipEdge, RelationshipGraph, RelType
 
@@ -162,8 +163,8 @@ class _Builder:
                 problems.append(f"it comes after '{unread.strip()}', which could not be read.")
             unread = "" if created or binding.holds else inst.original
             for text, answers in binding.questions:
-                self.ir.questions.append(Question(statement=ids[0], devices=list(dict.fromkeys(o.target for o in created)), text=text,
-                                                  answers=answers, blocking=True))
+                self.ir.questions.append(Question(kind=QuestionKind.MISSING_TRIGGER, statement=ids[0], text=text, answers=answers,
+                                                  devices=list(dict.fromkeys(o.target for o in created)), blocking=True))
             for problem in problems:
                 devices = list(dict.fromkeys(
                     [o.target for o in created if self.ir.device(o.target)]
@@ -207,6 +208,8 @@ class _Builder:
         self._build_relationships()
         self._build_sequences()
         self._assign_roles()
+        self._inhibit_restarts()
+        self._ask_what_begins_the_delay()
         self._ask_what_starts()
         return self.ir
 
@@ -636,7 +639,7 @@ class _Builder:
                                                  happens=True)] for c in conditions]
             for op in starts:
                 self._describe(op)
-                if op.target not in self.held and not self.ir.operations_on(op.target, *_ENDS_ON):
+                if op.target not in self.held and not self._has_an_end_in_order(op.target):
                     self.held[op.target] = lasting
 
     def _hold_after_edges(self) -> None:
@@ -689,7 +692,7 @@ class _Builder:
             if device in self.not_held or _ONLY_AS_LONG.search(words) or any("JOG" in self.ir.condition(c).source
                                                   for o in starts for a in o.trigger for c in a):
                 continue
-            pressed = [self._is_pressed(a) for o in starts for a in o.trigger]
+            pressed = [self._is_pressed(a) for o in starts for a in (self.ir.device_trigger(o) if self.ir.lasting_of(o) else o.trigger)]
             separate = [o for o in ends if not self._is_release(o, starts)]
             if any(re.search(r"\bset", o.trace.phrase) for o in starts) or all(pressed) and _ONE_PRESS.search(words):
                 self.held[device] = []
@@ -702,15 +705,15 @@ class _Builder:
                 if not all(pressed):
                     self.readings[device] = (f"{device} keeps running after {started} is no longer true, because it is meant to "
                                              "run until something else stops it.")
-            elif separate and any(self.ir.lasting_of(o) for o in starts):
+            elif any(self.ir.lasting_of(o) for o in starts) and not all(map(self._interrupts, separate)):
                 self.held[device] = []
                 lasted = " or ".join(dict.fromkeys(
                     f"{to_text(trigger_expression(self.ir, t.enabled_by))} has lasted {t.text}" for o in starts for t in self.ir.lasting_of(o)))
-                self.readings[device] = f"{device} stays on after {lasted}, because a separate command stops it."
+                self.readings[device] = f"{device} stays on after {lasted}, because a separate command switches it off."
             elif separate and all(pressed):
                 self.held[device] = []
                 buttons = " or ".join(dict.fromkeys(
-                    c.source for o in starts for a in o.trigger for c in map(self.ir.condition, a) if "BUTTON" in c.source))
+                    c.source for o in starts for a in self.ir.device_trigger(o) for c in map(self.ir.condition, a) if "BUTTON" in c.source))
                 self.readings[device] = (
                     f"{device} keeps running after {buttons} is released, because a separate command stops it. Say "
                     f"'only while {buttons} is pressed' if it must stop with the button.")
@@ -970,6 +973,7 @@ class _Builder:
             else:
                 op.role = OperationRole.LEVEL if follows else OperationRole.EVENT
                 self._report_stored(op)
+                self._report_delayed(op)
         for op in self.ir.operations_of(ActionType.INHIBIT):
             if self.permissives.get(op.id) == "start" and any(
                     o.role != OperationRole.LEVEL or self.ir.timer_of(o) for o in self.ir.operations_on(op.target, ActionType.TURN_ON)):
@@ -1050,13 +1054,13 @@ class _Builder:
     def _comes_after_a_start(self, op: Operation) -> bool:
         """Whether the start has its place in a process that a button begins: it follows on from it, or shares its order."""
         conditions = [self.ir.condition(c) for a in self.ir.signal_trigger(op) for c in a]
-        if any(c.kind == ConditionKind.DEVICE_STATE and self.ir.device(c.source).role == DeviceRole.OUTPUT for c in conditions) \
-                and not self._follows_signals(op):
+        after_output = any(c.kind == ConditionKind.DEVICE_STATE and self.ir.device(c.source).role == DeviceRole.OUTPUT for c in conditions)
+        if after_output and not self._follows_signals(op):
             return True
         order = next((s for s in self.ir.sequences if any(op.id in step for step in s.steps)), None)
         members = {o for step in order.steps for o in step} if order else set()
         return any(o.id in members and o.order < op.order and self._by_button(o) for o in self.ir.operations_of(ActionType.TURN_ON)) \
-            or self._goes_on_a_process(op)
+            or not after_output and self._goes_on_a_process(op)
 
     def _goes_on_a_process(self, op: Operation) -> bool:
         """Whether instructions that two outputs have in common put this start behind another one: 'When Sensor 1 is active, stop Motor 1 and
@@ -1090,11 +1094,12 @@ class _Builder:
         """Whether the output is on as long as sensors say so, as in "When Sensor 1 is active, run Motor 1", and stores nothing. That
         also goes for what follows such an output, with or without a delay: when Motor 1 stops, the time after it ends as well.
 
-        A button is only pressed for a moment, and a change is over at once. What is held, or gets an end of its own, is stored.
+        A button is only pressed for a moment, and a change is over at once. What is held, or gets an end in the order of a process, is
+        stored. A stop command stores nothing: it says when the output must be off, and not that it goes on without its signal.
         """
         ir, device = self.ir, op.target
         timer = ir.timer_of(op)
-        conditions = [ir.condition(c) for a in ir.signal_trigger(op) for c in a]
+        conditions = [ir.condition(c) for a in self._behind(ir.signal_trigger(op)) for c in a]
         if device in self.held or device in seen or not conditions or timer and timer.type != TimerType.TON or any(
                 c.kind != ConditionKind.DEVICE_STATE or c.edge or "BUTTON" in c.source or c.transition and c.state == SignalState.OFF
                 for c in conditions):
@@ -1104,16 +1109,14 @@ class _Builder:
             starts = ir.operations_on(d, ActionType.TURN_ON)
             if not starts or not all(self._follows_signals(o, (*seen, device)) for o in starts):
                 return False
-        if op.id in self.maintained:
-            return True
-        ends = ir.operations_on(device, *_ENDS_ON)
-        interrupts = [o for o in ends if uses_stop_device(ir, o) or self._stops_the_process(o)]
-        if any(o not in interrupts and self._ends_in_order(o) for o in ends):
-            return False
-        if followed:  # a stop for this output alone says how long it runs
-            shared = [_signature(ir, o) for d in followed for o in ir.operations_on(d, *_ENDS_ON)]
-            return all(o in interrupts and _signature(ir, o) in shared for o in ends)
-        return not (timer and ends and any(c.happens for c in conditions))  # "When S1 becomes active, start it after 5 s": until the stop
+        return op.id in self.maintained or not self._has_an_end_in_order(device)
+
+    def _has_an_end_in_order(self, device: str) -> bool:
+        """Whether an instruction ends the output at its place in a process, as opposed to a stop that interrupts whatever runs."""
+        return any(self._ends_in_order(o) for o in self.ir.operations_on(device, *_ENDS_ON) if not self._interrupts(o))
+
+    def _interrupts(self, end: Operation) -> bool:
+        return uses_stop_device(self.ir, end) or self._stops_the_process(end)
 
     def _ends_in_order(self, end: Operation) -> bool:
         """Whether an end is timed, counted, or has its place in an order: then the output runs until it, whatever its sensor does."""
@@ -1143,9 +1146,100 @@ class _Builder:
         if op.resolution == Resolution.RESOLVED:
             op.resolution = Resolution.ASSUMED
 
+    def _report_delayed(self, op: Operation) -> None:
+        """'When Sensor 1 detects a box, extend the cylinder after 2 seconds. Retract it when Sensor 2 is active': the counterpart of the
+        reading that `_read_unstated_holds` reports for a start without a delay."""
+        ir = self.ir
+        ends = [o for o in ir.operations_on(op.target, *_ENDS_ON) if o.role == OperationRole.STOP
+                and not all(self._ends_with(a, o) for a in ir.signal_trigger(op))]
+        if op.role != OperationRole.LEVEL or not ir.timer_of(op) or op.id in self.maintained or not ends:
+            return
+        started, stopped = (to_text(trigger_expression(ir, t)) for t in (
+            ir.signal_trigger(op), [a for o in ends for a in ir.signal_trigger(o)]))
+        op.notes.append(f"{op.target} runs only while {started} is true, also during the delay, and stops at once when {stopped} is true. Say "
+                        "'keep it running' if it must stay on after its start condition has gone.")
+        if op.resolution == Resolution.RESOLVED:
+            op.resolution = Resolution.ASSUMED
+
+    def _inhibit_restarts(self) -> None:
+        """After a stop for everything that runs, it takes a new start to begin again. A button has to be pressed for that, and a change has to
+        happen. But a sensor, a reached count or another output can still be there when the stop ends, and that is no new start."""
+        ir = self.ir
+        for device in [d.id for d in ir.devices if d.role == DeviceRole.OUTPUT]:
+            stops = [o for o in ir.operations_on(device) if o.role == OperationRole.GLOBAL_STOP and ir.signal_trigger(o)]
+            signal: Trigger = []
+            fresh: Trigger = []
+            stopped_by: list[str] = []
+            for alternative in [a for o in ir.operations_on(device, ActionType.TURN_ON) for a in self._behind(ir.signal_trigger(o))]:
+                if any(c.edge or c.kind == ConditionKind.DEVICE_STATE and "BUTTON" in c.source and c.state == SignalState.ON
+                       for c in map(ir.condition, alternative)):
+                    fresh.append(alternative)
+                elif outlasted := [o.id for o in stops if not self._ends_with(alternative, o)]:
+                    signal.append(alternative)
+                    stopped_by += outlasted
+            if signal:
+                ir.restart_inhibits.append(RestartInhibit(
+                    device=device, signal=signal, stopped_by=list(dict.fromkeys(stopped_by)), released_by=fresh))
+
+    def _behind(self, trigger: Trigger) -> Trigger:
+        """The trigger with the condition itself in place of 'it has lasted 5 seconds': the time alone is no new signal."""
+        found: Trigger = []
+        for alternative in trigger:
+            parts = [self.ir.timer(c.source).enabled_by if c.kind == ConditionKind.LASTED else [[c.id]]
+                     for c in map(self.ir.condition, alternative)]
+            for choice in product(*parts):
+                ids = list(dict.fromkeys(c for part in choice for c in part))
+                if ids not in found:
+                    found.append(ids)
+        return found
+
+    def _ends_with(self, alternative: list[str], stop: Operation) -> bool:
+        """Whether the signal cannot outlast the stop: they exclude each other, or the stop also ends the output that is the signal."""
+        ir = self.ir
+        followed = [c.source for c in map(ir.condition, alternative) if c.kind == ConditionKind.DEVICE_STATE and c.state == SignalState.ON
+                    and ir.device(c.source).role == DeviceRole.OUTPUT]
+        both = all_of([trigger_expression(ir, [alternative]), trigger_expression(ir, ir.signal_trigger(stop))])
+        return any(_signature(ir, o) == _signature(ir, stop) for d in followed for o in ir.operations_on(d) if o.role == stop.role) \
+            or satisfying_values(both) is None
+
+    def _ask_what_begins_the_delay(self) -> None:
+        """'Start Motor 2 after 5 seconds': after what? The time must not simply begin when the PLC does. The same goes for a delay after
+        something that is off from the beginning, because nothing ever switches it on."""
+        ir = self.ir
+
+        def never_ran(alternative: list[str]) -> bool:
+            return all(c.kind == ConditionKind.DEVICE_STATE and c.state == SignalState.OFF and not c.edge
+                       and ir.device(c.source).role == DeviceRole.OUTPUT and c.source not in self.held
+                       and not ir.operations_on(c.source, ActionType.TURN_ON) for c in map(ir.condition, alternative))
+
+        asked = {q.statement for q in ir.questions}
+        text = {s.id: s.text for s in ir.statements}
+        for timer in ir.timers:
+            waiting = [o for o in ir.operations_of(ActionType.TURN_ON) if ir.timer_of(o) is timer]
+            if not waiting or not all(map(never_ran, timer.enabled_by)) or set(waiting[0].trace.statements) & asked:
+                continue
+            statements = waiting[0].trace.statements
+            devices = list(dict.fromkeys(o.target for o in waiting))
+            said = text[statements[0]] if len(statements) == 1 else f"start {' and '.join(map(_spoken, devices))} after {timer.text}"
+            question = f"What starts the {timer.text} before {' and '.join(devices)} start{'s' if len(devices) == 1 else ''}?"
+            said = _continued(said)
+            apart = re.match(r"independently,?\s+", said)
+            answers = [f"Independently, when {event}, {said[apart.end():]}." if apart else f"When {event}, {said}."
+                       for event in ("Start is pressed", "Sensor 1 becomes active")]
+            if never := list(dict.fromkeys(ir.condition(c).source for a in timer.enabled_by for c in a)):
+                question += (f" It would count from {' and '.join(never)} being off, but no instruction ever switches {' or '.join(never)} on, so "
+                             "that is already so when the PLC starts.")
+                answers = [f"When {event}, start {' and '.join(map(_spoken, devices))} after {timer.text}."
+                           for event in ("Start is pressed", "Sensor 1 becomes active")]
+            ir.questions.append(Question(
+                kind=QuestionKind.MISSING_TRIGGER, statement=statements[0], devices=devices, blocking=True, text=question, answers=answers))
+            for op in waiting:
+                op.resolution = Resolution.UNRESOLVED
+
     def _ask_what_starts(self) -> None:
-        """'Press Start to run Motor 1. When Sensor 1 is active, start Motor 2': the next step, or a start of its own? Nothing says it. The
-        ladder does what is said literally, and the user is asked."""
+        """'Press Start to run Motor 1. When Sensor 1 is active, start Motor 2': the next step, or a start of its own? Nothing says it, so
+        the user is asked, and there is no ladder until it is said. 'While Sensor 1 is active, run Motor 2' does say what the output
+        follows. Then the ladder does that, and the question only points out the other reading."""
         ir = self.ir
         text = {s.id: s.text for s in ir.statements}
         for op in ir.operations_of(ActionType.TURN_ON):
@@ -1162,12 +1256,14 @@ class _Builder:
             if not earlier:
                 continue
             button = next(c.source for a in ir.device_trigger(earlier[0]) for c in map(ir.condition, a) if "BUTTON" in c.source)
-            sensors = " and ".join(dict.fromkeys(c.source for c in conditions))
-            said = words.strip().rstrip(".")
-            said = said[:1].lower() + said[1:]
+            sensors = list(dict.fromkeys(c.source for c in conditions))
+            open_ = op.id not in self.maintained
             ir.questions.append(Question(
-                statement=op.trace.statements[0], devices=[op.target], answers=[f"Then {said}.", f"Independently, {said}."],
-                text=f"Does {op.target} belong to the sequence that {button} begins, or does {sensors} start it at any time?"))
+                kind=QuestionKind.UNCLEAR_DEPENDENCY, statement=op.trace.statements[0], devices=[op.target], between=[button, *sensors],
+                answers=[f"Then {_continued(words)}.", f"Independently, {_continued(words)}."], blocking=open_,
+                text=f"Does {op.target} belong to the sequence that {button} begins, or does {' and '.join(sensors)} start it at any time?"))
+            if open_:
+                op.resolution = Resolution.UNRESOLVED
 
     # -- relationships -------------------------------------------------
 
@@ -1241,6 +1337,16 @@ class _Builder:
             self.ir.sequences.append(Sequence(id=sid, steps=steps))
             self._state(sid, StateValue.RUNNING, steps[0], steps[-1])
             self._state(sid, StateValue.COMPLETED, steps[-1], [])
+
+
+def _spoken(device: str) -> str:
+    return device.replace("_", " ").title()
+
+
+def _continued(statement: str) -> str:
+    """The sentence as it reads after 'Then' or 'When Start is pressed,'."""
+    said = statement.strip().rstrip(".")
+    return said[:1].lower() + said[1:]
 
 
 def _pulse_parts(command: Command) -> list[Command]:

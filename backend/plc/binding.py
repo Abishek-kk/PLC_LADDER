@@ -225,8 +225,8 @@ _AFTER_RELEASE = re.compile(r"\bafter\s+releasing\s+(?:the\s+)?$")
 _STAYS_AFTER = re.compile(r"\b(?:stay|remain|keep|continue|hold|latch|runn?)(?:s|ing|ed)?\b[^.]*"
                           r"\b(?:(?:even\s+)?(?:after|when|once|if)|although|though)\s+(?:the\s+)?$")
 # "keep it running even after | Sensor 1 turns off": the output outlasts the sensor. "For 5 seconds after ..." is a run-on instead.
-_OUTLASTS = re.compile(r"\b(?:stay|remain|keep|continue|hold|latch|runn?)(?:s|ing|ed)?\b[^.]*"
-                       r"\b(?:(?:even\s+)?after|even\s+(?:when|once|if|though|while)|although|though)\s+(?:the\s+)?$")
+_HOLDS = re.compile(r"\b(?:stay|remain|keep|continue|hold|latch|runn?)(?:s|ing|ed)?\b")
+_OUTLASTS = re.compile(_HOLDS.pattern + r"[^.]*\b(?:(?:even\s+)?after|even\s+(?:when|once|if|though|while)|although|though)\s+(?:the\s+)?$")
 _OWN_CLAUSE = re.compile(r"\s+(?:then\s+|also\s+)?(?!is\b|has\b|was\b)[a-z]+s\b(?:\s+(?:on|off))?\s+(?:when|if|once|after|as\s+soon\s+as)\b")
 # "it stays on once started"
 _ONCE_ON = re.compile(r"\s+(?:(?:i|you|we|the\s+operator)\s+)?(?:lets?|letting)\s+go\b|\s+(?:it\s+(?:is|has(?:\s+been)?)\s+)?(?:started|running|on|activated|energi[sz]ed)\b\s*(?:$|[,.])")
@@ -563,9 +563,12 @@ class _Binder:
 
     def _is_outlasted(self, m: _Mention) -> bool:
         """'keep Motor 1 running even after Sensor 2 becomes inactive': says that the motor is stored, not when something happens."""
-        hold = _OUTLASTS.search(self.text[:m.start]) if m.is_input and not m.count else None
+        before = self.text[:m.start]
+        # "run it after 5 seconds and keep it running even after ...": the first verb has a time of its own and is not the one that holds.
+        verbs = [v.start() for v in _HOLDS.finditer(before) if not any(v.start() <= d.start < m.start for d in self.durations)]
+        hold = next(filter(None, (_OUTLASTS.match(before, v) for v in verbs)), None) if m.is_input and not m.count else None
         state = _PREDICATE.match(self.text, m.end) if hold and not _NOT_HELD.search(self.text[:hold.start()]) else None
-        if not state or any(hold.start() <= d.start < m.start or "even" not in hold.group() for d in self.durations):
+        if not state or self.durations and "even" not in hold.group():
             return False
         off = _context_word_is_off(state.group("context"), m.devices[0], True) if state.group("context") else bool(state.group("off"))
         if off == bool(state.group("neg")):

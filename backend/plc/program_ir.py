@@ -217,13 +217,29 @@ class Unresolved(_Strict):
     affects_stop: bool = False
 
 
+class QuestionKind(str, Enum):
+    MISSING_TRIGGER = "MISSING_TRIGGER"          # "Start Motor 2 after 5 seconds": nothing says what the delay counts from
+    UNCLEAR_DEPENDENCY = "UNCLEAR_DEPENDENCY"    # the next step of a sequence, or something with a start of its own
+
+
 class Question(_Strict):
     """Something that the instructions leave open and that nobody but the user can decide."""
+    kind: QuestionKind
     statement: str
     devices: list[str]
     text: str
     answers: list[str]
-    blocking: bool = False  # without an answer there is no rung; otherwise the ladder does what was said literally
+    between: list[str] = Field(default_factory=list)  # the signals that could be the start; empty if none was named
+    blocking: bool = False  # without an answer there is no ladder at all; otherwise it does what was said literally
+
+
+class RestartInhibit(_Strict):
+    """A stop only lasts while its button is pressed, but a sensor can stay on for as long as it likes. When the stop ends, the output
+    must not start again by that: the signal has to end first and come again."""
+    device: str
+    signal: Trigger                                     # what started the output and can still be there when the stop ends
+    stopped_by: list[str]                               # the GLOBAL_STOP operations after which it stays off
+    released_by: Trigger = Field(default_factory=list)  # a button that starts the output as well: pressing it is a new start
 
 
 class ProgramIR(_Strict):
@@ -241,6 +257,7 @@ class ProgramIR(_Strict):
     memory_rules: list[MemoryRule] = Field(default_factory=list)
     unresolved: list[Unresolved] = Field(default_factory=list)
     questions: list[Question] = Field(default_factory=list)
+    restart_inhibits: list[RestartInhibit] = Field(default_factory=list)  # one per output at most
 
     def device(self, device_id: str) -> Optional[Device]:
         return next((d for d in self.devices if d.id == device_id), None)
@@ -268,6 +285,9 @@ class ProgramIR(_Strict):
     def on_state(self, device_id: str) -> Optional[State]:
         return next((s for s in self.states
                      if s.subject == device_id and s.value == StateValue.ON), None)
+
+    def restart_inhibit(self, device_id: str) -> Optional[RestartInhibit]:
+        return next((r for r in self.restart_inhibits if r.device == device_id), None)
 
     def timer_of(self, op: Operation) -> Optional[Timer]:
         for cond in (self.condition(c) for alternative in op.trigger for c in alternative):

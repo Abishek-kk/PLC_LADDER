@@ -84,9 +84,9 @@ def elements(text: str, **options) -> dict[str, dict]:
 LATCH = "Press Start once to turn ON Motor 1. Keep it running until Stop is pressed."
 UNTIL_SENSOR = "Press Start to activate Motor 1. When Sensor 1 detects an object, turn OFF Motor 1."
 TWO = ("Start Motor 1 when Start is pressed and keep it running until Stop is pressed. "
-       "Start Motor 2 when Sensor 1 is active and keep it running until Sensor 2 is active.")
+       "Independently, start Motor 2 when Sensor 1 is active and keep it running until Sensor 2 is active.")
 TWO_DELAYS = ("Start Motor 1 five seconds after Start is pressed and keep it running until Stop is pressed. "
-              "Start Motor 2 five seconds after Sensor 1 is active and keep it running until Sensor 2 is active.")
+              "Independently, start Motor 2 five seconds after Sensor 1 is active and keep it running until Sensor 2 is active.")
 SEQUENCE = ("Press Start to activate Motor 1. After 5 seconds, activate Motor 2 while keeping Motor 1 running. "
             "When Sensor 1 detects an object, turn OFF Motor 2. Keep Motor 1 running until Stop is pressed.")
 FINITE = ("Start Motor 1 when Start is pressed. After 5 seconds stop Motor 1 and start Motor 2. After 3 seconds stop "
@@ -486,7 +486,7 @@ FAULTS = {
         TWO_DELAYS, lambda e: altered([x for x in e if x.target != "RUN_SEQ_2"], "MOTOR_2", start=Memory(id="RUN_SEQ")),
         "the memory bit RUN_SEQ would be shared by MOTOR_1 and MOTOR_2"),
     "13 a step used by a stranger": (
-        FINITE + " Turn on the fan when Sensor 1 is active.", lambda e: altered(e, "FAN", start=Memory(id="SEQ1_STEP1")),
+        FINITE + " Independently, turn on the fan when Sensor 1 is active.", lambda e: altered(e, "FAN", start=Memory(id="SEQ1_STEP1")),
         "the memory bit SEQ1_STEP1 would be shared"),
     "14 a bit nobody reads": (
         LATCH, lambda e: [*e, bit("MOTOR_1_FLAG", start=START)], None),

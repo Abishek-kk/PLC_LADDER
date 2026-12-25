@@ -475,11 +475,11 @@ class TestNumberWordConversion:
     """Number-word-to-digit conversion for timer durations."""
 
     @pytest.mark.parametrize("text,expected_preset", [
-        ("Start the motor after five seconds.", 5.0),
-        ("Wait for ten seconds then start the fan.", 10.0),
-        ("Start the pump after fifteen seconds.", 15.0),
-        ("Delay the motor by twenty seconds.", 20.0),
-        ("Turn on the fan after thirty seconds.", 30.0),
+        ("When Start is pressed, start the motor after five seconds.", 5.0),
+        ("When Start is pressed, wait for ten seconds then start the fan.", 10.0),
+        ("When Start is pressed, start the pump after fifteen seconds.", 15.0),
+        ("When Start is pressed, delay the motor by twenty seconds.", 20.0),
+        ("When Start is pressed, turn on the fan after thirty seconds.", 30.0),
     ])
     def test_word_to_number(self, text, expected_preset):
         result = process_text(text)
@@ -491,9 +491,9 @@ class TestNumberWordConversion:
     def test_numeric_formats(self):
         """Standard numeric format still works."""
         for text, expected in [
-            ("Start the motor after 5 seconds.", 5.0),
-            ("Start the motor after 5000 milliseconds.", 5.0),
-            ("Start the motor after 0.5 minutes.", 30.0),
+            ("When Start is pressed, start the motor after 5 seconds.", 5.0),
+            ("When Start is pressed, start the motor after 5000 milliseconds.", 5.0),
+            ("When Start is pressed, start the motor after 0.5 minutes.", 30.0),
         ]:
             result = process_text(text)
             rungs = result["program"]["rungs"]
@@ -506,7 +506,7 @@ class TestTimerSequenceMerge:
     """Cross-sentence timer context merging."""
 
     def test_timer_absorbs_output_from_neighbor(self):
-        text = "Wait for 5 seconds. Then turn ON the motor."
+        text = "When Start is pressed, wait for 5 seconds. Then turn ON the motor."
         result = process_text(text)
         rungs = result["program"]["rungs"]
         assert any(r["logic"].get("timer") for r in rungs)
@@ -849,7 +849,7 @@ class TestSequentialRelationships:
         assert any(i["name"] == "MOTOR_1" for i in rungs[1]["inputs"])
 
     def test_timer_delay_sequence(self):
-        text = "Start Motor 1 after 5 seconds."
+        text = "Start Motor 1 5 seconds after Sensor 1 turns on."
         result = process_text(text)
         rungs = result["program"]["rungs"]
         assert len(rungs) == 1
@@ -858,7 +858,7 @@ class TestSequentialRelationships:
         assert rungs[0]["outputs"][0]["name"] == "MOTOR_1"
 
     def test_dependency_with_timer(self):
-        text = "After Motor 1 stops, wait 3 seconds and activate Motor 2."
+        text = "Press Start to run Motor 1. Stop Motor 1 when Sensor 1 is active. After Motor 1 stops, wait 3 seconds and activate Motor 2."
         result = process_text(text)
         rungs = result["program"]["rungs"]
         assert len(rungs) >= 1

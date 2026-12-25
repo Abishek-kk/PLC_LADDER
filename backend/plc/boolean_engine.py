@@ -18,7 +18,8 @@ from .expressions import (
 )
 from .ir import CounterType, TimerType
 from .program_ir import (
-    ActionType, Counter, DeviceRole, Operation, OperationRole, ProgramIR, Timer, condition_expression, trigger_expression,
+    ActionType, Counter, DeviceRole, Operation, OperationRole, ProgramIR, RestartInhibit, Timer, condition_expression,
+    trigger_expression,
 )
 from .sequence_engine import Implementation, SequencePlan, Step, Transition
 
@@ -35,6 +36,7 @@ class BlockKind(str, Enum):
     RESET = "RESET"
     INHIBIT = "INHIBIT"    # must not run while this is true
     PERMIT = "PERMIT"      # may only run while something else is true
+    RESTART = "RESTART"    # it was stopped, and what started it has not ended since: see `RestartInhibit`
     SEQUENCE = "SEQUENCE"  # the order of the steps
     TIME = "TIME"          # the time that the target runs on after its stop is over
     POWER_UP = "POWER_UP"  # the first scan after power-up, see `clear_in_first_scan`
@@ -115,7 +117,7 @@ class Equation(_Node):
 
     @property
     def stops(self) -> bool:
-        return any(b.kind in (BlockKind.STOP, BlockKind.RESET) for b in self.blocks)
+        return any(b.kind in (BlockKind.STOP, BlockKind.RESET, BlockKind.TIME) for b in self.blocks)
 
 
 # ── Edges ──
@@ -330,10 +332,16 @@ class _Generator:
         def equation(name: str, role: Role, title: str, **parts) -> None:
             self.equations.append(Equation(target=name, role=role, title=title, operations=tuple(operations), **parts))
 
-        if start and run_on and not delays and not blocks and all(b.when == negate(start) for b in delayed):
+        inhibit = ir.restart_inhibit(target) if start else None
+        if inhibit:
+            self.equations.append(self._restart_lock(inhibit, retain=target in self.retained))
+        locked = [Block(kind=BlockKind.RESTART, when=Memory(id=lock_bit(target)))] if inhibit else []
+
+        natural = bool(start and run_on) and not delays and not blocks and all(b.when == negate(start) for b in delayed)
+        if natural:
             delayed = []  # "run it while S, and 5 seconds longer": the timer alone does both
             held = False
-        network = {"start": start, "blocks": tuple(dict.fromkeys(blocks + delayed))}
+        network = {"start": start, "blocks": tuple(dict.fromkeys(blocks + delayed + locked))}
         retain = target in self.retained
         if not delays and not run_on and held and retain:
             # An output cannot be relied on to keep its state without power, so a bit of its own does.
@@ -347,15 +355,20 @@ class _Generator:
 
         delay = self._own_timer(self._timer(delays[0]), target) if delays else None
         run_on = self._own_timer(self._timer(run_on, TimerType.TOF), target) if run_on else None
+        # What starts it may be over before the time is, or before the instruction that ends it. A stop command is no reason to store what a
+        # signal starts: without that signal the output would not have gone on either. Only a step of a process goes on until the stop.
+        roles, ends = {o.role for o in starts}, {o.role for o in blocking if o.action in OFF_ACTIONS}
+        goes_on = roles != {OperationRole.LEVEL} and (OperationRole.STOP in ends or OperationRole.STEP in roles and bool(ends))
+        stored = start not in (None, TRUE) and (
+            held or not natural and (goes_on or momentary(start) and (bool(delayed) or (delay or run_on).type == TimerType.TON)))
+        if delayed and not stored and start not in (None, TRUE):
+            # "Stop it 3 seconds after Stop is pressed": that time belongs to the stop. When its signal ends, the output ends at once.
+            blocks = [*blocks, Block(kind=BlockKind.PERMIT, when=negate(start))]
         separate = bool(run_on) and bool(delay or blocks)  # an output can only follow one block directly
-        stops = any(b.kind in (BlockKind.STOP, BlockKind.RESET) for b in network["blocks"])
-        follows = bool(starts) and all(o.role == OperationRole.LEVEL for o in starts)  # as long as its signal lasts, so nothing is stored
-        needs_run_bit = held or stops and not follows or _momentary(start) and (delay or run_on).type == TimerType.TON if start else False
-        if start not in (None, TRUE) and needs_run_bit or separate:
-            # The trigger may be released before the timer finishes, so a run bit holds the enable.
+        if stored or separate:
             self.run_bits += 1
             bit = "RUN_SEQ" if self.run_bits == 1 else f"RUN_SEQ_{self.run_bits}"
-            equation(bit, Role.MEMORY, f"Sequence activation for {target}", held=True, **network)
+            equation(bit, Role.MEMORY, f"Sequence activation for {target}", held=stored, **network)
             network = {"start": Memory(id=bit)}
         if separate and delay:
             equation(done_bit(delay.id), Role.MEMORY, f"Delay before {target} starts ({delay.type.value}, {delay.preset}s)",
@@ -377,6 +390,17 @@ class _Generator:
                      blocks=tuple(dict.fromkeys(needed)))
             return
         equation(target, Role.OUTPUT, f"Timer control for {target} ({timer.type.value}, {timer.preset}s)", timer=timer, **network)
+
+    def _restart_lock(self, inhibit: RestartInhibit, retain: bool) -> Equation:
+        """On from a stop until the signal that started the output has ended, or a button starts it anew. It stores that the output was
+        stopped, never that it runs: the output still ends with its signal."""
+        signal = trigger_expression(self.ir, inhibit.signal)
+        stop = any_of(self._when(o) for o in self.ir.operations if o.id in inhibit.stopped_by)
+        ends = [Block(kind=BlockKind.PERMIT, when=negate(signal))]
+        ends += [Block(kind=BlockKind.RESET, when=trigger_expression(self.ir, inhibit.released_by))] if inhibit.released_by else []
+        return Equation(target=lock_bit(inhibit.device), role=Role.MEMORY, start=stop, held=True, retain=retain, blocks=tuple(ends),
+                        operations=tuple(inhibit.stopped_by),
+                        title=f"After a stop, {inhibit.device} waits until {to_text(signal)} has ended and comes again")
 
     @staticmethod
     def _title(target: str, network: dict, held: bool) -> str:
@@ -538,6 +562,11 @@ def done_bit(block_id: str) -> str:
     return f"{block_id}_Q"
 
 
+def lock_bit(device: str) -> str:
+    """The bit that keeps the device off after a stop, until its start signal has ended."""
+    return f"{device}_LOCK"
+
+
 def _counter_title(c: Counter) -> str:
     things = f" ({c.noun})" if c.noun else ""
     return f"count down from {c.preset}{things}" if c.type == CounterType.CTD else f"count to {c.preset}{things}"
@@ -588,7 +617,8 @@ def clear_in_first_scan(equations: list[Equation]) -> list[Equation]:
     return [*result, _first_scan_over()]
 
 
-def _momentary(start: Expression) -> bool:
+def momentary(start: Expression) -> bool:
+    """Whether the signal is over before a delay is: a button is released, and a change lasts one scan."""
     return any(isinstance(s, Edge) or "BUTTON" in s.id for s in signals(start))
 
 
