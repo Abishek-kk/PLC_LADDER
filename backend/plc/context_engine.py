@@ -191,7 +191,7 @@ def _both_group(
         known = list(dict.fromkeys(c for c, _ in history if base in c))
         return known or [f"{base}_1", f"{base}_2"], named
 
-    follows = re.match(r"(when|if|after|until|once|at|and|or|are)\b|[.,]|$", text[m.end():])
+    follows = re.match(r"(when|if|after|until|once|at|and|or|are|on|off)\b|[.,]|$", text[m.end():])
     if not follows:
         return [], None
     kind = "input" if follows.group(1) == "are" else "output"

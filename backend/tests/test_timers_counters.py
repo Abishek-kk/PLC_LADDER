@@ -713,6 +713,15 @@ def test_a_count_that_stops_something(plc):
     assert any("cannot start again after 5 counts" in i["message"] for i in p.result["program"]["issues"])
 
 
+def test_a_count_or_a_button(plc):
+    """Unlike "at Sensor 1 or Sensor 2", the button counts nothing."""
+    p = plc("Start the conveyor when Start is pressed. Stop the conveyor after 3 parts at Sensor 1 or the stop button. "
+            "Reset the counter when Reset is pressed.")
+    assert p.press("START_BUTTON") == {"CONVEYOR"} and p.press("STOP_BUTTON") == set()
+    p.press("START_BUTTON")
+    assert p.press("SENSOR_1") == p.press("SENSOR_1") == {"CONVEYOR"} and p.press("SENSOR_1") == set()
+
+
 def test_a_count_for_two_devices(plc):
     p = plc("Count 3 pieces with Sensor 1 then turn on the lamp and the fan.")
     assert [p.press("SENSOR_1") for _ in range(3)] == [set(), set(), {"INDICATOR_LAMP", "FAN"}]
@@ -730,6 +739,227 @@ def test_a_count_down_that_leads_to_the_next_step(plc):
     assert [p.press("SENSOR_1") for _ in range(3)] == [set(), set(), {"INDICATOR_LAMP"}]
 
 
+# ── A signal that has to last ──
+
+HELD_START = "Start the motor when Start is held for 3 seconds. Stop the motor when Stop is pressed."
+HELD_STOP = "Start the pump when Start is pressed. Stop the pump when Stop is held for 3 seconds."
+
+
+def test_a_signal_that_has_to_last_is_measured_itself(plc):
+    p = plc("If Sensor 1 has been active for 10 seconds, turn on the alarm. Turn off the alarm when Reset is pressed.")
+    timer = p.block("TMR1")
+    assert (timer["type"], timer["preset"], timer["enable"], timer["outputs"]) == ("TON", 10.0, "SENSOR_1", ["ALARM"])
+    assert p.run(9, SENSOR_1=True) == set() and p.state("TMR1") == "RUNNING"
+    assert p.run(0.2, SENSOR_1=False) == set() and p.state("TMR1") == "IDLE" and p.pins("TMR1")["ET"] == 0
+    assert p.run(9.7, SENSOR_1=True) == set(), "the first nine seconds must not count"
+    assert p.run(0.6) == {"ALARM"} and p.state("TMR1") == "DONE"
+    assert p.run(5, SENSOR_1=False) == {"ALARM"} and p.press("RESET_BUTTON") == set()
+
+
+def test_a_short_press_does_not_replace_a_long_one(plc):
+    p = plc(HELD_START)
+    p.press("START_BUTTON")
+    assert p.run(10) == set()
+    assert p.run(2.7, START_BUTTON=True) == set() and p.run(0.6) == {"MOTOR"}
+    assert p.run(5, START_BUTTON=False) == {"MOTOR"} and p.press("STOP_BUTTON") == set()
+
+    p = plc(HELD_STOP)
+    assert p.press("START_BUTTON") == {"PUMP"} and p.press("STOP_BUTTON") == {"PUMP"}
+    assert p.run(10) == {"PUMP"}
+    assert p.run(2.7, STOP_BUTTON=True) == {"PUMP"} and p.run(0.6) == set()
+
+
+def test_two_signals_have_to_last_together(plc):
+    p = plc("When Sensor 1 and Sensor 2 have been active for 4 seconds, turn on the lamp. Turn off the lamp when Reset is pressed.")
+    assert p.run(3, SENSOR_1=True) == set() and p.run(3.7, SENSOR_2=True) == set()
+    assert p.run(0.6) == {"INDICATOR_LAMP"}
+
+
+def test_equal_times_of_the_same_signal_are_two_timers(plc):
+    p = plc("Turn on Lamp 1 when Sensor 1 has been active for 5 seconds. Turn on Lamp 2 when Sensor 1 has been active for 5 seconds.")
+    assert [(t["id"], t["outputs"]) for t in p.result["timers_counters"]] == [
+        ("TMR1", ["INDICATOR_LAMP_1"]), ("TMR2", ["INDICATOR_LAMP_2"])]
+    assert p.run(4.7, SENSOR_1=True) == set() and p.run(0.6) == {"INDICATOR_LAMP_1", "INDICATOR_LAMP_2"}
+
+
+def test_one_lasting_signal_for_two_devices_is_one_timer(plc):
+    p = plc("Start the conveyor when Start is pressed. When Sensor 1 has been active for 3 seconds, stop the conveyor and start the fan. "
+            "Stop everything when Stop is pressed.")
+    assert blocks(p.result) == [("TON", 3.0)]
+    p.press("START_BUTTON")
+    assert p.run(2.7, SENSOR_1=True) == {"CONVEYOR"} and p.run(0.6) == {"FAN"}
+    assert p.press("STOP_BUTTON") == set()
+
+
+# ── A wait between two steps, and two commands in one sentence ──
+
+def test_a_wait_after_a_stop_does_not_delay_the_stop(plc):
+    p = plc("Press Start to run the conveyor. When Sensor 1 is active, stop the conveyor and wait 2 seconds, then extend the cylinder. "
+            "Stop cancels everything.")
+    assert p.press("START_BUTTON") == {"CONVEYOR"}
+    assert p.press("SENSOR_1") == set() and p.run(1.5) == set() and p.run(0.8) == {"CYLINDER"}
+    assert p.press("STOP_BUTTON") == set()
+
+
+@pytest.mark.parametrize("text", [
+    "Turn on the lamp when Start is pressed and wait 5 seconds.",
+    "Start the conveyor with Start. Stop the conveyor and wait 5 seconds.",
+    "Start the conveyor with Start. Stop the conveyor when Sensor 1 is active and wait 5 seconds.",
+])
+def test_a_wait_with_nothing_after_it_delays_nothing(text):
+    result = process_text(text)
+    assert not result["timers_counters"] and result["ir_validation"]["status"] != "valid"
+    assert any("Nothing follows this wait" in i["suggestion"] for i in result["program"]["issues"])
+
+
+def test_a_time_or_a_button_stops_it_whichever_comes_first(plc):
+    p = plc("Turn on the heater when Start is pressed. Turn it off 2 minutes later or when Stop is pressed.")
+    p.press("START_BUTTON")
+    assert p.run(119) == {"HEATER"} and p.run(1.6) == set()
+    assert p.press("START_BUTTON") == {"HEATER"} and p.press("STOP_BUTTON") == set()
+
+
+def test_a_chain_told_in_one_sentence_has_a_timer_for_each_link(plc):
+    p = plc("Start Motor 1 with Start. Motor 2 starts 2 seconds after Motor 1, and Motor 3 starts 4 seconds after Motor 2. "
+            "Stop switches all motors off.")
+    assert blocks(p.result) == [("TON", 2.0), ("TON", 4.0)]
+    assert p.press("START_BUTTON") == {"MOTOR_1"} and p.run(2.3) == {"MOTOR_1", "MOTOR_2"}
+    assert p.run(3.4) == {"MOTOR_1", "MOTOR_2"} and p.run(1) == {"MOTOR_1", "MOTOR_2", "MOTOR_3"}
+    assert p.press("STOP_BUTTON") == set()
+
+
+def test_two_counts_in_one_sentence(plc):
+    p = plc("Sensor 1 counts boxes and Sensor 2 counts bottles. Turn on Lamp 1 after 2 boxes and Lamp 2 after 3 bottles. "
+            "Reset both counters when Reset is pressed.")
+    assert [(t["enable"], t["preset"], t["outputs"]) for t in p.result["timers_counters"]] == [
+        ("SENSOR_1", 2.0, ["INDICATOR_LAMP_1"]), ("SENSOR_2", 3.0, ["INDICATOR_LAMP_2"])]
+
+
+@pytest.mark.parametrize("text", [
+    "When Start is pressed, run the pump for 5 seconds and then start the conveyor. Stop stops everything.",
+    "When Start is pressed, run the pump for 5 seconds, then start the conveyor. Stop stops everything.",
+    "When Start is pressed, the pump runs for 5 seconds and then the conveyor starts. Stop stops everything.",
+    "When Start is pressed, run the pump for 5 seconds before starting the conveyor. Stop stops everything.",
+    "When Start is pressed, start the pump and keep it running for 5 seconds and then start the conveyor. Stop stops everything.",
+    "When Start is pressed, run the pump for 5 seconds and then stop the pump and start the conveyor. Stop stops everything.",
+])
+def test_what_follows_a_run_begins_at_its_end(plc, text):
+    """"Run A for 5 seconds and then start B" started both at once, because only a comma made the time belong to A alone."""
+    p = plc(text)
+    assert p.press("START_BUTTON") == {"PUMP"} and p.run(4.6) == {"PUMP"}
+    assert p.run(0.8) == {"CONVEYOR"} and p.run(9) == {"CONVEYOR"}
+    assert p.press("STOP_BUTTON") == set()
+
+
+@pytest.mark.parametrize("begin, button", [("When Start is pressed", "START_BUTTON"), ("When Sensor 2 is active", "SENSOR_2")])
+def test_a_then_inside_a_sentence_does_not_tie_it_to_the_one_before(plc, begin, button):
+    p = plc(f"Turn on the fan when Sensor 1 is active. {begin}, run the pump for 5 seconds and then start the conveyor.")
+    assert p.press(button) == {"PUMP"} and p.run(5.4) == {"CONVEYOR"}
+    assert p.run(0.2, SENSOR_1=True) == {"CONVEYOR", "FAN"}
+
+
+def test_ending_a_run_early_does_not_stop_another_device(plc):
+    p = plc("Start Motor 1 when Sensor 1 is active. When Start is pressed run the pump for 6 seconds. "
+            "Pressing Stop ends it early by stopping the pump.")
+    assert p.run(0.2, SENSOR_1=True) == {"MOTOR_1"} and p.press("START_BUTTON") == {"MOTOR_1", "PUMP"}
+    assert p.run(0.2, STOP_BUTTON=True) == {"MOTOR_1"}, "Stop only ends the run of the pump"
+
+
+def test_a_chain_of_runs_in_one_sentence(plc):
+    p = plc("When Start is pressed, run the pump for 5 seconds and then the fan for 3 seconds and then start the conveyor. "
+            "Stop stops everything.")
+    assert p.press("START_BUTTON") == {"PUMP"} and p.run(5.4) == {"FAN"} and p.run(2.4) == {"FAN"} and p.run(1) == {"CONVEYOR"}
+    p.press("STOP_BUTTON")
+    assert p.press("START_BUTTON") == {"PUMP"} and p.press("STOP_BUTTON") == set() and p.run(10) == set()
+
+
+def test_a_run_that_is_said_to_end_is_stopped_once(plc):
+    p = plc("When Start is pressed, run the pump for 5 seconds and then stop it.")
+    assert len(p.result["timers_counters"]) == 1
+    assert p.press("START_BUTTON") == {"PUMP"} and p.run(4.6) == {"PUMP"} and p.run(0.8) == set()
+
+
+@pytest.mark.parametrize("words", ["stop Motor 1 immediately and Motor 2 after 4 seconds", "stop Motor 1 at once and Motor 2 4 seconds later"])
+def test_one_stops_at_once_and_the_other_later(plc, words):
+    p = plc(f"When Stop is pressed, {words}. Start Motor 1 and Motor 2 when Start is pressed.")
+    assert blocks(p.result) == [("TOF", 4.0)]
+    assert p.press("START_BUTTON") == {"MOTOR_1", "MOTOR_2"} and p.press("STOP_BUTTON") == {"MOTOR_2"}
+    assert p.run(3.6) == {"MOTOR_2"} and p.run(0.8) == set()
+
+
+@pytest.mark.parametrize("words", [
+    "10 minutes after the fan has started, stop it", "When the fan has run for ten minutes, stop it", "Stop the fan 10 minutes after it has started"])
+def test_it_is_the_device_that_the_sentence_is_about(plc, words):
+    p = plc(f"Start the pump when Sensor 1 is active. Start the fan when Start is pressed. {words}.")
+    assert p.press("START_BUTTON") == {"FAN"} and p.run(598) == {"FAN"} and p.run(3) == set()
+
+
+@pytest.mark.parametrize("words", ["Hold Start for 2 seconds to start the pump", "Press and hold Start for 2 seconds to start the pump"])
+def test_a_button_to_hold(plc, words):
+    p = plc(f"{words}. Press Stop to stop the pump.")
+    p.press("START_BUTTON")
+    assert p.run(5) == set() and p.run(1.7, START_BUTTON=True) == set() and p.run(0.6) == {"PUMP"}
+    assert p.run(1, START_BUTTON=False) == {"PUMP"} and p.press("STOP_BUTTON") == set()
+
+
+@pytest.mark.parametrize("words", [
+    "Momentarily pressing Start runs the pump", "Briefly press Start to run the pump", "When Start is pressed briefly, start the pump"])
+def test_how_a_button_is_pressed_is_no_duration(plc, words):
+    p = plc(f"{words}. Stop turns the pump off.")
+    assert p.press("START_BUTTON") == {"PUMP"} and p.press("STOP_BUTTON") == set()
+
+
+# ── What a button does ──
+
+@pytest.mark.parametrize("on, off, device", [
+    ("Pressing Start opens the valve", "Pressing Stop closes it", "SOLENOID"),
+    ("Start opens the valve", "Stop closes it", "SOLENOID"),
+    ("Pressing Start starts the motor", "Pressing Stop stops it", "MOTOR"),
+    ("By pressing Start, the motor starts", "By pressing Stop, it stops", "MOTOR"),
+    ("The start button extends the cylinder", "The stop button retracts it", "CYLINDER"),
+])
+def test_what_a_button_does_to_a_device_is_not_the_state_of_the_button(plc, on, off, device):
+    """'closes' and 'opens' are also said of contacts: Stop would have opened the valve instead of closing it."""
+    p = plc(f"{on}. {off}.")
+    assert p.run(1) == set() and p.press("STOP_BUTTON") == set()
+    assert p.press("START_BUTTON") == {device} and p.run(2) == {device}
+    assert p.press("STOP_BUTTON") == set() and p.run(2) == set()
+
+
+def test_on_with_one_button_and_off_with_another(plc):
+    p = plc("Turn on the lamp with Start and off with Stop.")
+    assert p.press("START_BUTTON") == {"INDICATOR_LAMP"} and p.press("STOP_BUTTON") == set()
+
+
+def test_stop_turns_off_both(plc):
+    p = plc("When Start is pressed, turn on the lamp, and 6 seconds later turn on the heater. Stop turns off both.")
+    assert p.press("START_BUTTON") == {"INDICATOR_LAMP"} and p.run(6.3) == {"HEATER", "INDICATOR_LAMP"}
+    assert p.press("STOP_BUTTON") == set()
+    p.press("START_BUTTON")
+    assert p.press("STOP_BUTTON") == set() and p.run(10) == set()
+
+
+# ── More ways to say a count ──
+
+@pytest.mark.parametrize("text, block", [
+    ("On the 4th press of Start, turn on the lamp. Reset the counter when Reset is pressed.", ("CTU", 4.0)),
+    ("The counter starts at 3 and goes down by one whenever Sensor 1 detects a part. The lamp comes on at zero. Reset loads the counter again.",
+     ("CTD", 3.0)),
+    ("With the 4th part at Sensor 1, turn on the lamp. Reset the counter when Reset is pressed.", ("CTU", 4.0)),
+    ("Turn on the lamp when Sensor 1 is triggered for the third time. Reset the counter when Reset is pressed.", ("CTU", 3.0)),
+    ("Count down from 5 each time Sensor 1 sees a box. At zero, turn on the lamp. Reset reloads the counter.", ("CTD", 5.0)),
+    ("Begin with 6 and count down by one for each part at Sensor 1. When nothing is left, turn on the lamp. Reset the counter with Reset.",
+     ("CTD", 6.0)),
+])
+def test_counts_said_in_other_words(plc, text, block):
+    p = plc(text)
+    assert blocks(p.result) == [block]
+    counted = p.block("CTR1")["enable"]
+    for _ in range(int(block[1]) - 1):
+        assert p.press(counted) == set()
+    assert p.press(counted) == {"INDICATOR_LAMP"} and p.press("RESET_BUTTON") == set()
+
+
 # ── What is not offered ──
 
 @pytest.mark.parametrize("text, reason", [
@@ -742,9 +972,37 @@ def test_a_count_down_that_leads_to_the_next_step(plc):
     ("Count products with Sensor 1. Turn on the lamp after 2.5 products.", "no whole number"),
     ("Count products with Sensor 1. Turn on the lamp after 50000 products.", "at most 32767"),
     ("Turn on the lamp every 10 seconds.", ""),
+    ("Count products at Sensor 1 upwards and at Sensor 2 downwards. When the count is 10, turn on the lamp.", "up/down counter (CTUD)"),
+    ("Turn on the lamp when Sensor 1 or Sensor 2 has counted 10 parts together.", "a counter counts one signal"),
+    ("Turn on the lamp when 10 parts have been counted by Sensor 1 and Sensor 2.", "a counter counts one signal"),
+    ("After 10 parts at Sensor 1 or Sensor 2, turn on the lamp.", "a counter counts one signal"),
+    ("Each time 10 bottles have passed Sensor 1, pulse the cylinder for 1 second.", "starts again by itself"),
+    ("Turn on the pump every morning for 10 minutes.", "a time of the calendar"),
+    ("Turn on the lamp at night.", "'at night' does not refer to a known device"),
+    ("Start the pump without pressure.", "'without pressure' does not refer to a known device"),
+    ("When Start is pressed run the motor for 10 seconds. While Sensor 1 is on, the time should stand still.", "needs a retentive timer"),
+    ("When Sensor 1 has been active for some time, turn on the lamp.", "gives no duration"),
+    ("Start the pump shortly after Start is pressed.", "'shortly' gives no duration"),
+    ("Turn on the lamp briefly when Sensor 1 is active.", "'briefly' gives no duration"),
+    ("Keep the elapsed time of the timer when Sensor 1 goes off. Turn on the lamp 10 seconds after Sensor 1 is active.", "needs a retentive timer"),
+    ("Accumulate the running time of the motor and turn on the lamp after 100 hours. The motor runs while Sensor 1 is on.", "needs a retentive timer"),
 ])
 def test_unsupported_or_unclear_requests_are_refused_with_the_reason(text, reason):
     assert reason in refused(text)
+
+
+@pytest.mark.parametrize("words", ["above the door", "at full speed", "at once", "without delay", "at the exit"])
+def test_places_and_manners_are_no_conditions(plc, words):
+    p = plc(f"When Start is pressed, turn on the lamp {words}. Stop turns it off.")
+    assert not p.result["timers_counters"]
+    assert p.press("START_BUTTON") == {"INDICATOR_LAMP"} and p.press("STOP_BUTTON") == set()
+
+
+def test_a_delay_that_begins_with_nothing_is_reported():
+    def reported(text: str) -> bool:
+        return any("has no beginning" in i["message"] for i in process_text(text)["program"]["issues"])
+    assert reported("Turn on the alarm after 3 seconds.")
+    assert not reported("Turn on the alarm 3 seconds after Start is pressed.")
 
 
 def test_an_unclear_reset_of_an_off_delay_is_refused():
@@ -812,12 +1070,17 @@ FAULTS = {
     "sensor instead of count": (SHARED_COUNT, lambda e: e.model_copy(update={"counter": None}) if e.counter else on_target(
         e.target, start=Device(id="SENSOR_1"))(e), "does not wait for the count"),
     "reset missing": (COUNT_UP, on_target("CTR1_Q", counter=lambda e: e.counter.model_copy(update={"reset": None})), "does not set its counter back"),
+    "lasting time wrong": (HELD_STOP, on_target("TMR1_Q", timer=lambda e: e.timer.model_copy(update={"preset": 2.0})), "does not wait for the time"),
+    "lasting time stored": (HELD_STOP, on_target("TMR1_Q", held=True), "does not measure how long STOP_BUTTON lasts"),
+    "lasting time of another signal": (HELD_STOP, on_target("TMR1_Q", start=Device(id="START_BUTTON")), "does not measure how long STOP_BUTTON lasts"),
+    "lasting time bypassed": (HELD_STOP, on_target("PUMP", blocks=lambda e: tuple(
+        b.model_copy(update={"when": Device(id="STOP_BUTTON")}) for b in e.blocks)), "would stay off although it should be on"),
     "down counter never loaded": (COUNT_DOWN, lambda e: e.counter and e.model_copy(update={
         "counter": e.counter.model_copy(update={"reset": Device(id="RESET_BUTTON")})}), "finished before it is loaded"),
 }
 
 
-@pytest.mark.parametrize("text", [ON_DELAY, LATE, LATE_AND_AT_ONCE, SHARED_COUNT, COUNT_UP, COUNT_DOWN])
+@pytest.mark.parametrize("text", [ON_DELAY, LATE, LATE_AND_AT_ONCE, SHARED_COUNT, COUNT_UP, COUNT_DOWN, HELD_START, HELD_STOP])
 def test_correct_blocks_pass(text):
     assert checked_equations(text) == {}
 
@@ -851,7 +1114,8 @@ def test_every_block_is_complete_and_belongs_to_one_operation():
             assert t["preset"] > 0 and t["enable"] and t["starts"] and t["interruption"] and t["power_up"], (text, t)
             assert t["type"] in ("TON", "TOF", "TP", "CTU", "CTD")
             assert t["instructions"] and set(t["instructions"]) <= set(statements.values()), (text, t)
-            assert t["kind"] == "COUNTER" or len(t["outputs"]) == 1 or t["step"], (text, t)
+            # A timer serves two devices only if one sentence commands both.
+            assert t["kind"] == "COUNTER" or len(t["outputs"]) == 1 or t["step"] or len(t["instructions"]) == 1, (text, t)
             assert t["kind"] == "COUNTER" or t["given"], (text, t)
             assert t["operations"] or not t["outputs"], (text, t)
     assert seen > 60
@@ -908,7 +1172,7 @@ def test_durations_are_found_once_each():
         ("5 seconds", 5.0, False), ("1 minute 30 seconds", 90.0, True)]
 
 
-@pytest.mark.parametrize("section", list("ABCDEFGHU"))
+@pytest.mark.parametrize("section", list("ABCDEFGHUVWXLT"))
 def test_labelled_dataset(section):
     """No sentence may get a ladder that behaves differently from its label. Some are refused although they are possible."""
     from pathlib import Path
@@ -916,7 +1180,9 @@ def test_labelled_dataset(section):
     faults = {text: fault for _, text, expected in cases if (fault := check(text, expected, "SET_RESET"))}
     refusals = [t for t, f in faults.items() if f.startswith("REFUSED")]
     wrong = {t: f for t, f in faults.items() if t not in refusals}
-    # "Start the pump 5 after Start is pressed" is read as pump number 5, with a warning.
-    known = {"U": ["Start the pump 5 after Start is pressed."]}.get(section, [])
+    # "Start the pump 5 after Start is pressed" is read as pump number 5, and a delay that begins with nothing counts from
+    # the moment the PLC runs. Both are said in a warning.
+    known = {"U": ["Start the pump 5 after Start is pressed."], "V": ["Turn on the alarm after 3 seconds."],
+             "W": ["Start the fan 5 after Start is pressed."]}.get(section, [])
     assert list(wrong) == known, wrong
-    assert len(refusals) <= {"G": 1, "H": 1, "U": 2}.get(section, 0), refusals
+    assert len(refusals) <= {"G": 1, "H": 1, "U": 2, "W": 4, "X": 7}.get(section, 0), refusals

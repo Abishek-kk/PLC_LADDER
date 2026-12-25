@@ -8,7 +8,7 @@ zero'). Numbers that are missing, vague or impossible are reported, never replac
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Iterable
 
 from .durations import NUMBER, number_value
@@ -56,7 +56,7 @@ _CONDITIONS = tuple(re.compile(p) for p in (
     rf"{_THE}(?:{_COUNT_NOUN}|(?:target|preset|set|required|desired)\s+(?:count|value|number|quantity)(?:\s+of\s+[a-z]+)?)\s+(?:is|has)\s+(?:been\s+)?"
     r"(?P<done>reached|complete|completed|finished|done|over|full|elapsed|expired|counted\s+down)\b",
     # none are left, there are no products left
-    r"(?:there\s+(?:is|are)\s+)?(?P<empty>(?:none|no\s+(?:more\s+)?[a-z]+)\s+(?:(?:is|are)\s+)?(?:left|remaining|remain|remains))\b",
+    r"(?:there\s+(?:is|are)\s+)?(?P<empty>(?:none|nothing|no\s+(?:more\s+)?[a-z]+)\s+(?:(?:is|are)\s+)?(?:left|remaining|remain|remains))\b",
 ))
 
 _VERB_START = r"(?:^|(?<=[,.;:(])\s*|(?<=\band)\s+|(?<=\bthen)\s+|(?<=\bto)\s+|(?<=\balso)\s+|(?<=\bmust)\s+|(?<=\bshould)\s+|(?<=\bshall)\s+|(?<=\bwill)\s+)"
@@ -87,6 +87,51 @@ _ABOUT_COUNT = re.compile(r"\bcount|\bdecreas|\bsubtract|\bdecrement|\bincrement
 
 _GENERIC = {"product", "part", "piece", "item", "object", "unit", "count", "good", "thing", "time", "detection", "activation", "pulse", "signal", "event",
             "workpiece", "component", ""}
+
+
+_ORDINAL_WORDS = {
+    **{w: i for i, w in enumerate("second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth fourteenth fifteenth "
+                                  "sixteenth seventeenth eighteenth nineteenth twentieth".split(), 2)},
+    "thirtieth": 30, "fortieth": 40, "fiftieth": 50, "hundredth": 100}
+_ORDINAL = r"(?P<ordinal>\d+(?:st|nd|rd|th)|" + "|".join(sorted(_ORDINAL_WORDS, key=len, reverse=True)) + ")"
+_COUNTED_ONE = r"(?P<one>product|part|piece|item|object|box|bottle|unit|detection|activation|signal|pulse|press|workpiece|component|{0})"
+_REACHES = r"(?:is\s+at|is|equals|hits|gets\s+to|gets|comes\s+to|reach(?:es|ed)?|has\s+reached)"
+
+
+def plain_counting(text: str) -> str:
+    """Says counting in the words that the patterns above read, before the text is cut into sentences.
+
+    'With the 5th part' is 'after 5 parts', 'for the third time' is '3 times', 'at zero' is 'when the count reaches zero'.
+    """
+    def number(m: re.Match) -> int:
+        words = m.group("ordinal")
+        return int(words[:-2]) if words[0].isdigit() else _ORDINAL_WORDS[words]
+
+    def parts(m: re.Match) -> str:
+        noun = m.group("one")
+        many = noun + ("es" if re.search(r"(?:x|ch|sh|ss)$", noun) else "s")
+        intro = m.group("intro") or ""
+        return ("after " if re.match(r"(?:on|with|at|upon)\b", intro) else intro) + f"{m.group('every') or ''}{number(m)} {many}"
+
+    text = re.sub(rf"\b(?:for\s+)?the\s+{_ORDINAL}\s+time\b(?!\s+(?:that\s+)?(?!when\b|if\b|then\b)[a-z])", lambda m: f"{number(m)} times", text)
+    text = re.sub(rf"(?:\bwhen\s+)?\bthe\s+{_ORDINAL}\s+time\s+(?:that\s+)?(?P<event>[^,.;]+)", lambda m: f"when {m.group('event')} {number(m)} times", text)
+    counted = {singular(c.group("noun")) for c in re.finditer(rf"\bcount\w*\s+(?:(?:the|every|each|all)\s+)*{_ANY_NOUN}\b", text)} - {""}
+    one = _COUNTED_ONE.format("|".join(map(re.escape, sorted(counted))) or "product")
+    text = re.sub(rf"(?P<intro>\b(?:on|with|at|upon|after|when|once|until|if|as\s+soon\s+as)\s+)?(?:\bthe\s+|(?P<every>\bevery\s+)){_ORDINAL}\s+{one}\b", parts, text)
+    # "the counter starts at 3 and goes down by one whenever ..." is one command to count
+    text = re.sub(rf"\b(?:the\s+)?count(?:er)?\s+(?:starts|begins)\s+(?:at|with|from)\s+(?P<n>{NUMBER})\s+and\s+(?:is\s+)?"
+                  r"(?:goes\s+down|counts\s+down|decreas(?:es|ed)|decrement(?:s|ed)|reduced)(?:\s+by\s+(?:one|1))?\b", r"count down from \g<n>", text)
+    text = re.sub(r"\bloads(?=\s+(?:the|its)\s+count(?:er)?\b(?!\s+(?:with|to|at)\b))", "reloads", text)
+    if mentions_counting(text):
+        end = r"(?=\s*(?:[,.;]|$|(?:then|stop|start|turn|switch|activate|sound|open|close)\b))"
+        bare = rf"(?P<n>{NUMBER}){end}"
+        text = re.sub(rf"(^|[.;,]\s*)at\s+{bare}", r"\1when the count reaches \g<n>", text)
+        text = re.sub(r"(?<!\bcount )(?<!\bcounter )(?<!\bcounting )\b(on|off|starts?|stops?|opens?|closes?|sounds?)\s+at\s+(zero|0)(?=\s*(?:[.;,]|$))", r"\1 when the count reaches \2", text)
+        text = re.sub(rf"\b(when|once|if|after|until|as\s+soon\s+as)\s+(?:it|this|that)\s+{_REACHES}\s+{bare}", r"\1 the count reaches \g<n>", text)
+        # "count parts at Sensor 1 downwards from 10"
+        text = re.sub(rf"\bcount\b(?P<what>(?:(?!\b(?:up|down)(?:wards?)?\b)[^.,;])*?)\s+(?P<way>up|down)wards?\b(?P<from>\s+from\s+{NUMBER}\b)?"
+                      r"(?![^.,;]*\b(?:up|down)(?:wards?)?\b)", lambda m: f"count {m.group('way')}{m.group('from') or ''}{m.group('what')}", text)
+    return text
 
 
 @dataclass(frozen=True)
@@ -203,6 +248,8 @@ def find_counts(text: str, inputs: Spans, outputs: Spans = ()) -> list[CountPhra
                 continue
             phrase = _phrase(text, m, i)
             if phrase:
+                if not phrase.problem and phrase.count.number not in (None, 1) and re.search(r"\b(?:each|every)\s+time\s+(?:that\s+)?(?:the\s+)?$", text[:phrase.start]):
+                    phrase = replace(phrase, problem=_limited(None, "every", f"each time {text[phrase.start:phrase.end]}")[1])
                 found.append(phrase)
                 taken.append((phrase.start, phrase.end))
     return sorted(found, key=lambda p: p.start)
@@ -231,6 +278,10 @@ def _phrase(text: str, m: re.Match, kind: int) -> CountPhrase | None:
         m.start(), m.end(),
         Count(number or None, noun, zero=number == 0 and not problem, more=bool(_group(m, "another", "more")), own=bool(where)),
         where, bool(re.search(r"\b(?:off|inactive|released|deactivated|clears?|cleared)\b", event)), problem)
+
+
+UP_AND_DOWN = "Counting up and down with the same counter needs an up/down counter (CTUD), which is not generated yet."
+_OTHER_WAY = re.compile(r"\b(up|down)(?:wards?\b|\s+(?=(?:with|by|at|using|when(?:ever)?|on|if|each|every|for)\b))")
 
 
 def cannot_begin(at: int) -> str:
@@ -276,6 +327,10 @@ def find_counting(text: str, inputs: Spans, outputs: Spans = ()) -> list[Countin
         elif subject := _SUBJECT.search(masked[:start]):
             noun = subject.group("noun")
         noun = singular(noun)
+        next_one = _COUNTING.search(masked, end)
+        ways = set(_OTHER_WAY.findall(masked[start:next_one.start() if next_one else len(masked)])) | ({"down"} if down else set())
+        if ways == {"up", "down"}:  # "count up with Sensor 1 and down with Sensor 2"
+            problem = problem or UP_AND_DOWN
         found.append(Counting(start, end, down, number, "" if noun in ("time", "counter", "count", "one", "the") else noun, problem))
     return found
 

@@ -39,6 +39,7 @@ class ConditionKind(str, Enum):
     DEVICE_STATE = "DEVICE_STATE"
     TIMER_DONE = "TIMER_DONE"
     COUNTER_DONE = "COUNTER_DONE"
+    LASTED = "LASTED"  # what enables the timer has been so, without a break, for its preset
 
 
 class SignalState(str, Enum):
@@ -241,6 +242,18 @@ class ProgramIR(_Strict):
                 return self.timer(cond.source)
         return None
 
+    def lasting_in(self, trigger: Trigger) -> list[Timer]:
+        """The timers that measure how long a condition of the trigger has lasted. They belong to the condition, not to an output."""
+        conditions = [self.condition(c) for alternative in trigger for c in alternative]
+        return [self.timer(i) for i in dict.fromkeys(c.source for c in conditions if c and c.kind == ConditionKind.LASTED)]
+
+    def lasting_of(self, op: Operation) -> list[Timer]:
+        return self.lasting_in(self.signal_trigger(op))
+
+    def blocks_of(self, op: Operation) -> list[Timer | Counter]:
+        """Every timer and counter that the operation waits for."""
+        return [b for b in (self.timer_of(op), *self.lasting_of(op), *self.counters_of(op)) if b]
+
     def counters_in(self, trigger: Trigger) -> list[Counter]:
         conditions = [self.condition(c) for alternative in trigger for c in alternative]
         return [self.counter(i) for i in dict.fromkeys(
@@ -259,6 +272,8 @@ class ProgramIR(_Strict):
         """The devices behind the trigger, looking through any timer and counter. For descriptions, not for logic."""
         def behind(cid: str) -> Trigger:
             c = self.condition(cid)
+            if c.kind == ConditionKind.LASTED:
+                return self.timer(c.source).enabled_by or [[]]
             return self.counter(c.source).counts or [[]] if c.kind == ConditionKind.COUNTER_DONE else [[cid]]
         found: Trigger = []
         for alternative in self.signal_trigger(op):
@@ -270,7 +285,7 @@ class ProgramIR(_Strict):
 
 
 def condition_expression(c: Condition) -> Expression:
-    if c.kind == ConditionKind.TIMER_DONE:
+    if c.kind in (ConditionKind.TIMER_DONE, ConditionKind.LASTED):
         return TimerDone(id=c.source)
     if c.kind == ConditionKind.COUNTER_DONE:
         return literal(CounterDone(id=c.source), c.state == SignalState.ON)

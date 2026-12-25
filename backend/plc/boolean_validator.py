@@ -43,6 +43,7 @@ def check_equations(ir: ProgramIR, equations: list[Equation], sequences: Iterabl
     plans = [p for p in sequences if p.implementation == Implementation.STEP_BITS and set(p.outputs) & driven]
     managed = {d for p in plans for d in p.outputs}
     _check_counters(ir, scan, plans, report)
+    _check_lasting(ir, scan, report)
     for plan in plans:
         _check_sequence(ir, scan, plan, report)
     for device in [d for d in output_targets(ir) if d in driven and d not in managed]:
@@ -226,6 +227,24 @@ def _counter_fault(ir: ProgramIR, scan: Scan, e: Equation, counter: Counter | No
     return None
 
 
+# ── Conditions that must last ──
+
+def _check_lasting(ir: ProgramIR, scan: Scan, report: LogicReport) -> None:
+    """The timer of 'Sensor 1 has been active for 5 seconds' runs exactly while that is so. A stored start would hide a break."""
+    for e in [e for e in scan.equations.values() if e.lasting]:
+        affected = [e.target] if e.role == Role.OUTPUT else outputs_using(e.target, list(scan.equations.values()))
+        timer = ir.timer(e.timer.id)
+        if not timer or (e.timer.type, e.timer.preset) != (TimerType.TON, timer.preset):
+            report.fail(affected, "its logic does not wait for the time that was asked for.")
+            continue
+        resets = [scan.read_by(trigger_expression(ir, o.trigger), e.target) for o in ir.operations
+                  if o.action == ActionType.RESET and o.target == timer.id and o.trigger]
+        asked = all_of([scan.read_by(trigger_expression(ir, timer.enabled_by), e.target), *map(negate, resets)])
+        if broken := scan.find(NotEqual(left=Memory(id=enabled(e.target)), right=asked)):
+            report.fail(affected, f"its timer does not measure how long {to_text(trigger_expression(ir, timer.enabled_by))} lasts "
+                                  f"({example(broken)}).")
+
+
 # ── Outputs with logic of their own ──
 
 @dataclass
@@ -265,7 +284,7 @@ def control_of(scan: Scan, device: str) -> list[str]:
     """The bits from the one where starts and stops come together to the device: stored start, delays, device."""
     chain = [device]
     while isinstance(start := scan.equations[chain[0]].start, (Memory, TimerDone)) and scan.bit(start) in scan.equations:
-        if scan.bit(start) in chain:
+        if scan.bit(start) in chain or scan.equations[scan.bit(start)].lasting:
             break
         chain.insert(0, scan.bit(start))
     return chain
@@ -284,6 +303,10 @@ def _check_device(ir: ProgramIR, scan: Scan, device: str, report: LogicReport) -
         if asked.start != CounterDone(id=e.counter.id) or asked.blocks or asked.late or asked.held or asked.delay:
             report.fail([device], "its logic does not wait for the count that was asked for.")
         return  # `_check_counters` looks at the rest
+    if e.lasting:
+        if asked.start != TimerDone(id=e.timer.id) or asked.blocks or asked.late or asked.held or asked.delay:
+            report.fail([device], "its logic does not wait for the time that was asked for.")
+        return  # `_check_lasting` looks at the rest
 
     awaited = {s.id for x in (asked.start, *(when for _, when in asked.blocks + asked.late)) if x
                for s in signals(x) if isinstance(s, CounterDone)}

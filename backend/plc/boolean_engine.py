@@ -70,6 +70,7 @@ class Equation(_Node):
     blocks: tuple[Block, ...] = ()
     timer: Optional[TimerBlock] = None  # the target follows the timer; `condition` enables it
     counter: Optional[CounterBlock] = None
+    lasting: bool = False               # the timer measures how long a condition lasts; it is no delay of the target
     operations: tuple[str, ...] = ()
 
     @property
@@ -228,8 +229,25 @@ class _Generator:
             resets.insert(0, negate(Memory(id=FIRST_SCAN_DONE)))
         return CounterBlock(id=counter.id, type=counter.type, preset=counter.preset, reset=any_of(resets) if resets else None)
 
-    def _reset_operations(self, counter: Counter) -> list[str]:
-        return [o.id for o in self.ir.operations if o.target == counter.id]
+    def _reset_operations(self, block: Counter | Timer) -> list[str]:
+        return [o.id for o in self.ir.operations if o.target == block.id]
+
+    def add_awaited(self, triggers: Iterable[Trigger]) -> None:
+        """The bits of the counts and of the lasting conditions that the triggers wait for."""
+        for trigger in triggers:
+            self.add_counters(self.ir.counters_in(trigger))
+            for t in self.ir.lasting_in(trigger):
+                if t.id not in self.timers_in_use:
+                    self.equations.append(self._lasting(t, done_bit(t.id), Role.MEMORY))
+
+    def _lasting(self, timer: Timer, target: str, role: Role) -> Equation:
+        """Its input is the condition itself, never a stored one: as soon as the condition breaks off, the time begins again."""
+        self.timers_in_use.add(timer.id)
+        resets = tuple(Block(kind=BlockKind.RESET, when=self._when(o)) for o in self.ir.operations
+                       if o.action == ActionType.RESET and o.target == timer.id and o.trigger)
+        states = trigger_expression(self.ir, timer.enabled_by)
+        return Equation(target=target, role=role, lasting=True, timer=self._timer(timer), start=states, blocks=resets,
+                        title=f"{to_text(states)} for {timer.preset:g} s without a break", operations=tuple(self._reset_operations(timer)))
 
     def add_counters(self, counters: Iterable[Counter]) -> None:
         """One bit per counter, on while the count is reached. Whatever waits for the count reads this bit."""
@@ -241,16 +259,17 @@ class _Generator:
                     start=trigger_expression(self.ir, c.counts), operations=tuple(self._reset_operations(c)),
                     retain=c.id in self.retained))
 
-    def _drives_alone(self, target: str) -> Counter | None:
-        """The counter whose output can switch the device directly: nothing else decides about either of them."""
+    def _drives_alone(self, target: str) -> Counter | Timer | None:
+        """The counter or the timer of a lasting condition whose output can switch the device directly: nothing else decides about
+        either of them."""
         ir = self.ir
         starts, state = ir.operations_on(target, ActionType.TURN_ON), ir.on_state(target)
         others = ir.operations_on(target, *OFF_ACTIONS, ActionType.INHIBIT)
         if len(starts) != 1 or others or ir.timer_of(starts[0]) or state and (state.held or state.while_conditions):
             return None
-        counters = ir.counters_of(starts[0])
-        alone = len(counters) == 1 and trigger_expression(ir, starts[0].trigger) == CounterDone(id=counters[0].id)
-        return counters[0] if alone and sum(counters[0] in ir.counters_of(o) for o in ir.operations) == 1 else None
+        blocks = ir.blocks_of(starts[0])
+        alone = len(blocks) == 1 and trigger_expression(ir, starts[0].trigger) in (CounterDone(id=blocks[0].id), TimerDone(id=blocks[0].id))
+        return blocks[0] if alone and sum(blocks[0] in ir.blocks_of(o) for o in ir.operations) == 1 else None
 
     # -- devices with logic of their own -------------------------------
 
@@ -266,7 +285,11 @@ class _Generator:
         state = ir.on_state(target)
         held = bool(state and state.held)
         starts = ir.operations_on(target, ActionType.TURN_ON)
-        if counter := self._drives_alone(target):
+        if isinstance(alone := self._drives_alone(target), Timer):
+            equation = self._lasting(alone, target, Role.OUTPUT)
+            self.equations.append(equation.model_copy(update={"operations": (starts[0].id, *equation.operations)}))
+            return
+        if counter := alone:
             self.counters_in_use.add(counter.id)
             self.equations.append(Equation(
                 target=target, role=Role.OUTPUT, title=f"Counter control for {target} ({counter.type.value}, preset={counter.preset})",
@@ -278,7 +301,7 @@ class _Generator:
         blocking = ir.operations_on(target, *OFF_ACTIONS, ActionType.INHIBIT)
         blocking += [o for o in ir.operations if o.action == ActionType.RESET and o.target in {t.id for t in delays}]
         permits = state.while_conditions if state else []
-        self.add_counters(c for trigger in [*map(ir.signal_trigger, starts + blocking), permits] for c in ir.counters_in(trigger))
+        self.add_awaited([*map(ir.signal_trigger, starts + blocking), permits])
         operations = [o.id for o in starts + blocking]
         start = any_of(map(self._when, starts)) if starts else None
 
@@ -367,7 +390,7 @@ class _Generator:
                 timer=self._timer(timer) if timer else None, counter=counter))
 
         own = [ir.signal_trigger(o) for d in plan.outputs for o in ir.operations_on(d, ActionType.INHIBIT)]
-        self.add_counters(c for trigger in [plan.start, plan.stop, plan.reset, *own] for c in ir.counters_in(trigger))
+        self.add_awaited([plan.start, plan.stop, plan.reset, *own, *(t.trigger for s in plan.steps for t in s.transitions)])
 
         def off_while(when: Expression) -> Block:
             return Block(kind=BlockKind.SEQUENCE, when=when)

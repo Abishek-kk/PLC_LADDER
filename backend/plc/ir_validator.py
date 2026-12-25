@@ -101,7 +101,7 @@ def _check_structure(ir: ProgramIR, report: IRReport) -> None:
             faults.append(f"Device '{d.id}' is not a known {d.role.value.lower()} device.")
 
     sources = {ConditionKind.DEVICE_STATE: devices, ConditionKind.TIMER_DONE: timers,
-               ConditionKind.COUNTER_DONE: counters}
+               ConditionKind.LASTED: timers, ConditionKind.COUNTER_DONE: counters}
     for c in ir.conditions:
         if c.source not in sources[c.kind]:
             faults.append(f"Condition {c.id} refers to '{c.source}', which does not exist.")
@@ -185,14 +185,14 @@ def _check_unresolved(ir: ProgramIR, report: IRReport) -> None:
 
 def _check_timers_and_counters(ir: ProgramIR, report: IRReport) -> None:
     for o in ir.operations:
-        timer = ir.timer_of(o)
-        if timer and timer.preset is None:
-            report.withhold(o.target, "the timer has no duration.", "Specify the duration, e.g. '5 seconds'.")
-        elif timer and (not math.isfinite(timer.preset) or timer.preset <= 0):
-            report.withhold(o.target, "the timer preset must be greater than zero.")
-        elif timer and timer.preset < SHORTEST_USEFUL:
-            report.warn(f"The time of {timer.text} for {o.target} is shorter than one scan of many PLCs, so it may last longer.",
-                        "Check the scan time of your PLC.")
+        for timer in [t for t in (ir.timer_of(o), *ir.lasting_of(o)) if t]:
+            if timer.preset is None:
+                report.withhold(o.target, "the timer has no duration.", "Specify the duration, e.g. '5 seconds'.")
+            elif not math.isfinite(timer.preset) or timer.preset <= 0:
+                report.withhold(o.target, "the timer preset must be greater than zero.")
+            elif timer.preset < SHORTEST_USEFUL:
+                report.warn(f"The time of {timer.text} for {o.target} is shorter than one scan of many PLCs, so it may last longer.",
+                            "Check the scan time of your PLC.")
         for counter in ir.counters_of(o):
             if counter.preset is None:
                 report.withhold(o.target, "the counter has no target count.", "Specify the count, e.g. '10 pieces'.")
@@ -264,6 +264,9 @@ def _report_readings(ir: ProgramIR, report: IRReport) -> None:
         if any(not o.trigger and not ir.timer_of(o) for o in ir.operations_on(d, ActionType.TURN_ON)):
             report.warn(f"{d} is switched on without saying when: it is on as soon as the PLC runs, also when power returns.",
                         f"Say what starts it, for example 'Start {d.replace('_', ' ').title()} when Start is pressed'.")
+        for t in [t for o in ir.operations_on(d, ActionType.TURN_ON) if (t := ir.timer_of(o)) and not t.enabled_by]:
+            report.warn(f"The delay of {d} has no beginning: '{t.text}' counts from the moment the PLC runs, also when power returns.",
+                        "Say what it counts from, for example '5 seconds after Start is pressed'.")
 
 
 def _check_events(ir: ProgramIR, report: IRReport) -> None:

@@ -61,7 +61,9 @@ _VAGUE = re.compile(
     rf"certain|x|n)\s+(?:more\s+|extra\s+)?{_LONG_UNIT}"
     r"|\bsome\s+(?:more\s+)?(?:time|delay)\b|\ba\s+(?:(?:little|short|long|small|brief|certain|given|set|specified|fixed)\s+)*(?:while|moment|instant|bit)\b"
     r"|\b(?:an?|the)\s+(?:(?:little|short|long|small|brief|certain|given|set|specified|fixed|preset|required|suitable)\s+)+(?:(?:period|amount)(?:\s+of\s+time)?|"
-    r"time|delay|pause|interval|wait)\b|\ba\s+(?:period|amount)\s+of\s+time\b|\ba\s+split\s+second\b")
+    r"time|delay|pause|interval|wait)\b|\ba\s+(?:period|amount)\s+of\s+time\b|\ba\s+split\s+second\b"
+    # but "briefly pressing Start" and "when Start is briefly pressed" say how the button is pressed, not for how long something runs
+    r"|\bsoon(?=\s+(?:after|before)\b)|\bshortly\b|(?<!\bpressed )(?<!\bpushed )\bbriefly\b(?!\s+(?:press|push|touch|hit|activat|actuat|trigger))")
 _OTHER = re.compile(rf"(?<![\w.])(?:{_SIGN}(?:{NUMBER}|an?|half\s+an?|(?:a\s+)?(?:few|couple\s+of)|several|some)[\s-]*{_MORE}{_OTHER_UNIT})")
 # "4 to 6 seconds". An "and" only joins the two after "between": "Motor 1 and 5 seconds later" is no range.
 _RANGE = re.compile(
@@ -207,13 +209,145 @@ _PAUSE = re.compile(
     r"\b(?![a-z]+\s+all\s+the\s+time)(?:paus|suspend|freez|resum|interrupt|continu|hold|retain)(?:e|es|ed|s|ing)?\s+(?:(?:the|its|this|that|all|both)\s+)*"
     r"(?:(?:elapsed|remaining|running)\s+)?(?:timers?|delays?|countdown|time|timing)\b"
     r"|\b(?:timers?|delays?|countdown)\s+(?:(?:must|should|will|shall|can|is|are|be|gets?|then|also)\s+)*(?:paus|suspend|fr[eo]ez|resum)[a-z]*\b"
-    r"|\b(?:timers?|delays?|countdown)\s+(?:(?:must|should|will|shall)\s+)?(?:continues?|goes\s+on|go\s+on)\s+(?:from\s+)?where\b")
+    r"|\b(?:timers?|delays?|countdown|time|timing)\s+(?:(?:must|should|will|shall)\s+)?(?:stands?\s+still|(?:is|be)\s+(?:frozen|(?:put\s+)?on\s+hold))\b"
+    r"|\b(?:timers?|delays?|countdown)\s+(?:(?:must|should|will|shall)\s+)?(?:continues?|goes\s+on|go\s+on)\s+(?:from\s+)?where\b"
+    r"|\b(?:keep|remember|retain|hold|store|save|accumulat|add\s+up|total)(?:s|es|e|ed|ing)?\s+(?:(?:the|its|all)\s+)*(?:elapsed|measured|accumulated|remaining|running|operating|total)\s+times?\b")
 
 
 def asks_for_pause(text: str) -> str:
     """'pause the timer while ...': the words that ask a timer to stop and go on later, if there are any."""
     m = _PAUSE.search(text)
     return m.group() if m else ""
+
+
+# "Motor 2 follows 2 seconds after Motor 1": it starts then.
+FOLLOWS_AFTER = re.compile(rf"\bfollows(?=\s+(?:after\s+)?(?:another\s+)?(?:{NUMBER}|half\s+an?|an?)[\s-]*{_UNIT})")
+
+# A command at the beginning of a clause. "Start is pressed" is none, and "when Start is pressed" does not begin with one.
+_COMMAND = re.compile(
+    r"(?:^|,\s*|\b(?:and|then|but)\s+)(?:(?:also|then|immediately)\s+)*(?=(?:start|stop|run|turn|switch|shut|power|activate|deactivate|enable|"
+    r"disable|energi[sz]e|de-?energi[sz]e|open|close|extend|retract|advance|clamp|unclamp|release|sound|ring|silence|mute|halt|set|reset|clear|latch|"
+    r"unlatch|keep|begin|operate|pulse|flash)\b(?!\s+(?:is|are|has|was|gets|button|or|and|when)\b|\s*(?:,|$)))")
+_WAIT = re.compile(r"(?:,\s*|\s+)(?:and\s+)?(?:then\s+)?(?=wait\b)")
+_CONDITION = r"(?:when(?:ever)?|if|once|as\s+soon\s+as|upon)\b"
+
+
+_WAIT_UNTIL = re.compile(
+    r"(?:(?:^|(?P<before>[.;,]|\band\b))\s*)(?:and\s+)?(?:then\s+)?wait\s+(?:until|for)\s+(?P<condition>(?!(?:the\s+)?(?:timer|delay)\b)[^.,;]+?)"
+    r"(?:\s*[.,;]\s*(?:and\s+)?(?:then\s+)?|\s+and\s+then\s+|\s+then\s+)(?!(?:when|if|once|after|as|while|until|press|and|then)\b)(?=\S)")
+_OTHER_STATE = re.compile(
+    r"\b(?P<verb>turn|switch)(?P<s>e?s)?\s+(?:(?P<first>on|off)\b|(?:(?!on\b|off\b|and\b|when\b|if\b)[\w-]+\s+){1,4}?(?P<last>on|off)\b)(?P<rest>[^.;]*?)\s+and\s+"
+    r"(?P<then>then\s+)?(?:back\s+)?(?P<other>on|off)(?=\s+(?:again|after|when(?:ever)?|if|once|with|by|as\s+soon\s+as|\d)\b)")
+
+
+_TIME = rf"(?:(?:{NUMBER}|half\s+an?|an?)[\s-]*{_UNIT})"
+# "Hold Start for 2 seconds to start the pump": the button has to be held before anything happens.
+_HOLD_TO = re.compile(
+    rf"(?:(?<=^)|(?<=[.;,]\s))(?:press\s+and\s+)?(?:hold|keep)\s+(?P<what>(?:(?!\b(?:for|to|and|or|when|if|running|on)\b)[^.,;])+?)\s+(?:(?:down|pressed)\s+)?"
+    rf"for\s+(?P<time>(?:at\s+least\s+)?{_TIME})\s+(?:in\s+order\s+)?to\s+(?=[a-z])")
+# "Stop Motor 1 immediately and Motor 2 after 4 seconds": only Motor 2 has the delay.
+_ONE_AT_ONCE = re.compile(
+    rf"\b(?P<verb>(?:start|stop|open|close|activate|deactivate|extend|retract|(?:turn|switch)\s+(?:on|off)))\s+(?P<first>(?:(?!\b(?:and|when|if|after)\b)[^.,;])+?)\s+"
+    rf"(?P<now>immediately|at\s+once|right\s+away|directly|instantly),?\s+and\s+(?P<other>(?!(?:start|stop|open|close|turn|switch|then|it)\b)"
+    rf"(?:(?!\b(?:and|when|if|after)\b)[^.,;])+?\s+(?:after\s+(?:another\s+)?{_TIME}|{_TIME}\s+later)\b)")
+
+
+def say_commands_fully(text: str) -> str:
+    """Before the text is cut into sentences: 'wait until C, then ...' is 'when C, ...', and 'switch the pump on and off again
+    after 20 seconds' has two commands."""
+    def until(m: re.Match) -> str:
+        if find_durations(m.group("condition")) or not re.search(r"\b(?:is|are|has|have|gets|turns|goes|becomes)\b", m.group("condition")):
+            return m.group()
+        return ("" if m.group("before") is None else ". ") + f"when {m.group('condition')}, "
+
+    def other(m: re.Match) -> str:
+        if m.group("other") == (m.group("first") or m.group("last")) or re.search(r"\b(?:turn|switch)(?:e?s)?\b", m.group("rest")):
+            return m.group()
+        return m.group()[:m.start("other") - m.start()].rsplit(" and ", 1)[0] + \
+            f" and {m.group('then') or ''}{m.group('verb')}{m.group('s') or ''} it {m.group('other')}"
+
+    def held(m: re.Match) -> str:
+        return f"when {m.group('what')} is held for {m.group('time')}, "
+
+    def each(m: re.Match) -> str:
+        return f"{m.group('verb')} {m.group('first')} {m.group('now')} and {m.group('verb')} {m.group('other')}"
+
+    text = re.sub(r"\bwithout\s+(?:(?:any|a|further|more|additional)\s+)*delays?\b", "immediately", text)
+    text = _HOLD_TO.sub(held, text)
+    text = _ONE_AT_ONCE.sub(each, text)
+    return _OTHER_STATE.sub(other, _WAIT_UNTIL.sub(until, text))
+
+
+def split_waits(sentence: str) -> list[str]:
+    """'stop A and wait 2 seconds, then start B': the wait is a step of its own and does not delay the stop of A."""
+    for d in find_durations(sentence):  # "stop A for 3 seconds and then start it again"
+        stop = re.match(r"(?P<stop>(?:.*,\s*)?(?:stop|halt|(?:turn|switch|shut)\s+(?:off\s+[^,]+|[^,]+\s+off))\b[^,]*?)\s+for\s+$", sentence[:d.start])
+        again = re.match(r"\s*,?\s*(?:and\s+)?(?P<again>then\s+(?=(?:[^.]*\s(?:again|back\s+on)|restart\b.*)\s*$).+)", sentence[d.end:])
+        if stop and again:
+            return [stop["stop"], f"wait {sentence[d.start:d.end]}", again["again"]]
+    sentence = re.sub(rf"\bpauses?(?=\s+(?:for\s+)?{NUMBER}[\s-]*{_UNIT})", "wait", sentence)
+    for m in _WAIT.finditer(sentence):
+        d = next((d for d in find_durations(sentence) if re.fullmatch(r"wait(?:\s+for)?(?:\s+another)?\s+", sentence[m.end():d.start])), None)
+        rest = sentence[d.end:] if d else ""
+        if d and _COMMAND.search(sentence[:m.start()]) and re.match(r"\s*(?:$|(?:,\s*)?(?:and\s+)?then\b|before\b)", rest):
+            if re.match(r"\s*before\b", rest):
+                return [sentence[:m.start()], sentence[m.end():]]
+            after = re.sub(r"^\s*,?\s*(?:and\s+)?", "", rest)
+            return [sentence[:m.start()], sentence[m.end():d.end], *([after] if after else [])]
+    return [sentence]
+
+
+_TIMED_START = (r"(?:the\s+)?(?!(?:when|if|once|after|as|while|until)\b)[\w-]+(?:\s+[\w-]+){0,2}?\s+(?:starts|stops|runs|(?:turns|switches|comes|goes)\s+(?:on|off)|"
+                r"opens|closes|extends|retracts|sounds)\s+(?:another\s+)?")
+
+
+def split_schedule(sentence: str) -> list[str]:
+    """'Motor 2 starts 2 seconds after Motor 1, and Motor 3 starts 2 seconds after Motor 2': one statement for each."""
+    parts = re.split(rf"\s*(?:,\s*(?:and\s+)?|\band\s+)(?={_TIMED_START}{NUMBER})", sentence)
+    timed = [re.match(rf"{_TIMED_START}(?=(?:{NUMBER}|half|an?)\b)", p) for p in parts]
+    follows = [any(re.match(r"\s+after\b", p[d.end:]) for d in find_durations(p)) for p in parts]
+    return parts if len(parts) > 1 and all(timed) and all(follows) else [sentence]
+
+
+def is_wait(sentence: str) -> bool:
+    """'Wait 5 seconds': a pause between two steps, without a word about what happens before or after it."""
+    durations = find_durations(sentence)
+    return len(durations) == 1 and bool(re.fullmatch(r"(?:then\s+)?wait(?:\s+for)?(?:\s+another)?\s*", sentence[:durations[0].start].lower())) \
+        and not sentence[durations[0].end:].strip(" .")
+
+
+def split_alternatives(sentence: str) -> list[str]:
+    """'stop it after 30 seconds or when Stop is pressed' are two stops, and only one of them has a delay.
+
+    Alternatives that share the delay stay together: '5 seconds after S1 or S2 is active'.
+    """
+    for d in find_durations(sentence):
+        before, after = sentence[:d.start], sentence[d.end:]
+        if re.search(r"\bfor(?:\s+another)?\s+$", before):
+            continue  # a run time
+        intro = re.search(r"\bafter\s+(?:another\s+)?$", before)
+        at = intro.start() if intro else d.start
+        # the delay first: "D [later] or when C", with the command in front of it or behind the comma
+        later = re.match(rf"(?P<own>(?:\s+later|\s+of\s+[a-z]+)?(?:\s+after\s+(?:(?!\bor\b)[^,])+?)?)\s*,?\s+or\s+(?:else\s+)?(?P<other>{_CONDITION}[^,]*)", after)
+        # the condition first: "when C or after D"
+        earlier = re.search(rf"(?P<other>\b{_CONDITION}(?:(?!\b(?:when|if|once|after)\b)[^,])+?)\s*,?\s+or\s+(?:else\s+)?$", sentence[:at])
+        if later:
+            timed, other, tail = sentence[at:d.end] + later["own"], later["other"], after[later.end():]
+            command = sentence[:at]
+        elif earlier:
+            own = re.match(r"(?:\s+later|\s+of\s+[a-z]+)?(?:\s+after\s+[^,]+)?", after).group()
+            timed, other, tail, command = sentence[at:d.end] + own, earlier["other"], after[len(own):], sentence[:earlier.start()]
+        else:
+            continue
+        if not command.strip(" ,") and tail.startswith(","):  # "After D or when C, stop it"
+            command = tail.strip(" ,")
+            return [f"{timed}, {command}", f"{other}, {command}"]
+        last = [m for m in _COMMAND.finditer(command)]
+        if last and not tail.strip():
+            command_only = command[last[-1].end():]
+            if not re.search(rf"\b(?:{_CONDITION}|until|unless|while|after)", command_only):
+                return [command + timed, command_only + other]
+    return [sentence]
 
 
 def join_split_units(text: str) -> str:

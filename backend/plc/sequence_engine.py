@@ -321,7 +321,7 @@ class _Planner:
     def _drops_out(self, events: list[_Event]) -> bool:
         """Whether a button starts a device that later steps need, but nothing keeps it on after the press."""
         for e in events:
-            momentary = any("BUTTON" in c.source for c in e.inputs)
+            momentary = any("BUTTON" in d for c in e.inputs for d in self._devices_of(c))
             unheld = {d for d in e.starts if not ((s := self.ir.on_state(d)) and s.held and not s.reading)}
             followed = any(later.after is e or any(r.source in unheld for r in later.refs) for later in events)
             if momentary and followed:
@@ -385,7 +385,7 @@ class _Planner:
                               for e in events)
             raise _Impossible(f"the sequence can never start ({waits}).",
                               "Say which button or sensor starts the first step.")
-        with_start = [e for e in roots if any(split_device_id(c.source)[0] == "START_BUTTON" for c in e.inputs)]
+        with_start = [e for e in roots if any(split_device_id(d)[0] == "START_BUTTON" for c in e.inputs for d in self._devices_of(c))]
         return (with_start or roots)[0]
 
     @staticmethod
@@ -443,13 +443,13 @@ class _Planner:
             return immediate[0]
         if timed and external:
             raise _NotOneChain(f"the timed step for {_names(timed[0].starts + timed[0].stops)} and the signal from "
-                               f"{_names(c.source for c in external[0].inputs)} can come in either order.")
+                               f"{_names(d for c in external[0].inputs for d in self._devices_of(c))} can come in either order.")
         if timed:
             return min(timed, key=lambda e: self._due(drafts, since, e))
         if len(external) > 1 and not any(e.starts for e in external):
             raise _NotOneChain(f"{_names(d for e in external for d in e.stops)} stop independently of each other.")
         for e in external[1:]:
-            names = _names(c.source for c in e.inputs)
+            names = _names(dict.fromkeys(d for c in e.inputs for d in self._devices_of(c)))
             self.report.warn(
                 f"{names} is only checked after the step for {_names(external[0].starts + external[0].stops)}, "
                 "in the order of the instructions.", f"If {names} can come earlier, say what should happen then.")
@@ -578,7 +578,7 @@ class _Planner:
         started_before = {d for draft in drafts[:-2] for d in draft.on} - set(drafts[-2].on)
         runs_again = sorted(started_before & set(last.entry.starts))
         start_inputs = drafts[0].entry.inputs
-        by_sensor = bool(start_inputs) and not any("BUTTON" in c.source for c in start_inputs)
+        by_sensor = bool(start_inputs) and not any("BUTTON" in d for c in start_inputs for d in self._devices_of(c))
 
         if ControlKind.REPEAT in kinds and needs_memory and not (by_sensor and not last.on):
             target = next((i for i, d in enumerate(drafts[:-2]) if set(d.on) == set(last.on)), None)
@@ -651,8 +651,9 @@ class _Planner:
 
     def _devices_of(self, c: Condition) -> list[str]:
         """The device a condition is about; for a finished counter the devices it counts."""
-        counter = self.ir.counter(c.source) if c.kind == ConditionKind.COUNTER_DONE else None
-        return [self.ir.condition(i).source for a in counter.counts for i in a] if counter else [c.source]
+        behind = self.ir.counter(c.source).counts if c.kind == ConditionKind.COUNTER_DONE else \
+            self.ir.timer(c.source).enabled_by if c.kind == ConditionKind.LASTED else []
+        return [self.ir.condition(i).source for a in behind for i in a] or [c.source]
 
     def _condition_text(self, draft: _Draft) -> str:
         event = draft.exit

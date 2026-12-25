@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import re
 
-from .durations import join_split_units
+from .counting import plain_counting
+from .durations import FOLLOWS_AFTER, join_split_units, say_commands_fully, split_alternatives, split_schedule, split_waits
 from .memory_grammar import split_rules
 
 
@@ -67,7 +68,9 @@ def preprocess(text: str) -> list[str]:
     text = _NUMBER_LIST.sub(lambda m: re.sub(r"\d+", rf"{m.group('noun')} \g<0>", m.group("numbers")), text)
     text = _FOLLOWING_LIST.sub(r"\1 \4 \2 \3", text)
 
-    sentences = _split_sentences(join_split_units(text))
+    text = FOLLOWS_AFTER.sub("starts", text)
+
+    sentences = _split_sentences(say_commands_fully(join_split_units(plain_counting(text))))
     sentences = [s.strip().rstrip(".").strip() for s in sentences if s.strip()]
     sentences = [s for s in sentences if len(s) > 2]
 
@@ -82,5 +85,6 @@ def _split_sentences(text: str) -> list[str]:
     for part in parts:
         part = part.replace("DECIMALDOT", ".")
         sub = re.split(r",\s*(?:and\s+)?(?=(?:then|also(?! (?:when|if)\b)|next|after that|finally|first|second|third)\b)", part)
-        result.extend(rule for s in sub for rule in split_rules(s))
+        steps = [step for s in sub if s.strip() for step in split_waits(s.strip())]
+        result.extend(rule for step in steps for one in split_schedule(step) for s in split_alternatives(one) for rule in split_rules(s))
     return result

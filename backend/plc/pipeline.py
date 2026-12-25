@@ -10,6 +10,7 @@ from .program_ir import DeviceRole, ProgramIR
 from .binding import WHOLE_PROCESS
 from .context_engine import enrich_instructions
 from .counting import mentions_counting
+from .durations import is_wait
 from .ir_builder import build_ir, relationship_graph
 from .ir_validator import IRReport, validate_ir, withhold_rungs
 from .logic_engine import assign_addresses, draw_rungs
@@ -147,10 +148,16 @@ def _merge_incomplete_timers(instructions: list[ParsedInstruction | None]) -> No
         if not needs_output and not needs_input:
             continue
 
+        waits = is_wait(inst.original)
         for j in _neighbor_indices(i, len(instructions)):
             neighbor = instructions[j]
             if neighbor is None:
                 continue
+            if waits and neighbor.outputs and (neighbor.inputs or j < i and not any(n and n.outputs for n in instructions[i + 1:])):
+                # "Start the pump when Start is pressed. Wait 5 seconds.": the pump does not wait, and nothing else follows.
+                inst.ambiguity_reason = ("Nothing follows this wait. Say what should happen after it, and say the condition of the next "
+                                         "step before the wait.")
+                break
 
             if needs_output and neighbor.outputs:
                 if inst.inputs and (neighbor.inputs or neighbor.timer):

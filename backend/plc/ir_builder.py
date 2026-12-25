@@ -7,10 +7,10 @@ from collections import defaultdict
 from dataclasses import dataclass, replace
 
 from .binding import COUNTED, RUNS_ON, Command, Delay, Fact, FactTrigger, bind, counting_problem
-from .counting import Count, cannot_begin, mentions_counting, same_noun, singular
+from .counting import UP_AND_DOWN, Count, cannot_begin, mentions_counting, same_noun, singular
 from .dictionary import ABORT_INPUTS, INPUTS, MOMENTARY_PATTERNS, OUTPUTS
-from .durations import asks_for_pause
-from .expressions import paths, to_text
+from .durations import asks_for_pause, is_wait
+from .expressions import negate, paths, to_text
 from .ir import CounterType, TimerType
 from .memory_grammar import is_retentive, read_rule
 from .parser import ParsedInstruction, named_outputs
@@ -122,6 +122,7 @@ class _Builder:
         self._learn_counting(instructions)
         for inst in instructions:
             ids = self._statements(inst)
+            self.statement = ids[0]
             if self._memory_rule(inst, ids):
                 continue
             if _NO_LATCH.match(inst.original) and inst.outputs and not inst.inputs:
@@ -151,7 +152,8 @@ class _Builder:
             self.count_problems = []
             created = [op for c in usable for op in self._operations(c, inst, ids)]
             problems = list(dict.fromkeys(binding.problems + self.count_problems))
-            if unread and created and _NEXT_STEP.match(inst.original):
+            waited = is_wait(unread) and any(op.action == ActionType.TURN_ON for op in created)
+            if unread and created and (waited or _NEXT_STEP.match(inst.original)):
                 problems.append(f"it comes after '{unread.strip()}', which could not be read.")
             unread = "" if created or binding.holds else inst.original
             for problem in problems:
@@ -189,6 +191,7 @@ class _Builder:
         self._read_run_ons()
         self._read_pulses()
         self._hold_after_edges()
+        self._read_lasting_stops()
         self._read_unstated_holds()
         self._resolve_memory_rules()
         self._build_states()
@@ -272,7 +275,7 @@ class _Builder:
                 elif not known:
                     problem(f"Nothing says what counts the {things}. Add for example 'Count every {count.noun or 'product'} detected by Sensor 1'.")
                 elif {k.down for k in known} == {True, False}:
-                    problem("Counting up and down with the same counter needs an up/down counter (CTUD), which is not generated yet.")
+                    problem(UP_AND_DOWN)
                 else:
                     problem(f"There are {len(known)} things that are counted. Say which count is meant, e.g. 'when Sensor 1 has counted 10 products'.")
                 return None
@@ -404,7 +407,12 @@ class _Builder:
         trigger: Trigger = []
         for alternative in facts:
             ids = []
-            for f in alternative:
+            for lasts in dict.fromkeys(f.lasts for f in alternative if f.lasts):
+                # "Sensor 1 and Sensor 2 have been active for 5 seconds": one timer for both together
+                states = self._trigger([[replace(f, lasts=None, transition=False) for f in alternative if f.lasts == lasts]])
+                timer = self._timer(Delay(lasts.seconds, "TON", lasts.text, lasts.given), states, self.statement)
+                ids.append(self._condition(ConditionKind.LASTED, timer, text=lasts.text))
+            for f in [f for f in alternative if not f.lasts]:
                 if f.count:
                     ids += [cid] if (cid := self._count_condition(f)) else []
                 elif self._device(f.device):
@@ -527,8 +535,9 @@ class _Builder:
             return [[self._condition(ConditionKind.TIMER_DONE, timer_id, text=command.delay.text)]]
         return trigger
 
-    def _timer(self, delay: Delay, trigger: Trigger) -> str:
-        key = (delay.seconds, delay.timer_type, repr(trigger))
+    def _timer(self, delay: Delay, trigger: Trigger, measured_in: str = "") -> str:
+        """`measured_in` is the statement of a condition that must last. It never shares its timer with a delay or another statement."""
+        key = (delay.seconds, delay.timer_type, repr(trigger), measured_in)
         if key not in self.delays:
             self.delays[key] = f"TMR{len(self.ir.timers) + 1}"
             self.ir.timers.append(Timer(id=self.delays[key], type=TimerType(delay.timer_type),
@@ -609,6 +618,18 @@ class _Builder:
                     reason=f"An edge lasts a single PLC scan, and nothing says how long {device} should then stay on. "
                            "Say what stops it or how long it runs."))
 
+    def _read_lasting_stops(self) -> None:
+        """'Run the fan while Sensor 1 is on. Stop it when Sensor 1 has been off for 5 seconds': it runs on after Sensor 1, which is an
+        off-delay of the fan and no separate stop."""
+        for op in [o for o in self.ir.operations if o.action in _ENDS_ON and not self.ir.timer_of(o)]:
+            lasting = self.ir.lasting_of(op)
+            starts = self.ir.operations_on(op.target, ActionType.TURN_ON)
+            if len(lasting) == 1 and len(op.trigger) == 1 == len(op.trigger[0]) and starts and all(
+                    o.trigger and trigger_expression(self.ir, o.trigger) == negate(trigger_expression(self.ir, lasting[0].enabled_by))
+                    for o in starts):
+                op.trigger = [[self._condition(ConditionKind.TIMER_DONE, lasting[0].id, text=lasting[0].text)]]
+                self._describe(op)
+
     def _read_unstated_holds(self) -> None:
         """Whether an output stores its state although nobody said "keep it running".
 
@@ -642,6 +663,11 @@ class _Builder:
                 if not all(pressed):
                     self.readings[device] = (f"{device} keeps running after {started} is no longer true, because it is meant to "
                                              "run until something else stops it.")
+            elif separate and any(self.ir.lasting_of(o) for o in starts):
+                self.held[device] = []
+                lasted = " or ".join(dict.fromkeys(
+                    f"{to_text(trigger_expression(self.ir, t.enabled_by))} has lasted {t.text}" for o in starts for t in self.ir.lasting_of(o)))
+                self.readings[device] = f"{device} stays on after {lasted}, because a separate command stops it."
             elif separate and all(pressed):
                 self.held[device] = []
                 buttons = " or ".join(dict.fromkeys(
@@ -661,7 +687,7 @@ class _Builder:
     def _is_release(self, stop: Operation, starts: list[Operation]) -> bool:
         """'Stop it when Start is released' is how a start without memory ends anyway."""
         started_by = set()
-        for alternative in [a for o in starts for a in o.trigger]:
+        for alternative in [a for o in starts for a in (self.ir.device_trigger(o) if self.ir.lasting_of(o) else o.trigger)]:
             conditions = [self.ir.condition(c) for c in alternative]
             buttons = [c for c in conditions if "BUTTON" in c.source and c.state == SignalState.ON]
             started_by |= {(c.source, c.state) for c in buttons or conditions}
@@ -719,7 +745,7 @@ class _Builder:
                     or [(c.source, c.state) for c in runs] != [(device, SignalState.ON)]:
                 continue
             signals = [self.ir.condition(c) for a in on.trigger for c in a]
-            if not all(c.kind == ConditionKind.COUNTER_DONE or self.ir.device(c.source).role == DeviceRole.INPUT
+            if not all(c.kind in (ConditionKind.COUNTER_DONE, ConditionKind.LASTED) or self.ir.device(c.source).role == DeviceRole.INPUT
                        and (c.state == SignalState.ON or c.edge) for c in signals):
                 continue  # it follows another step, or starts when something is off, which is also so at power-up
             others = [o for o in self.ir.operations if o not in operations]
@@ -874,7 +900,7 @@ class _Builder:
         for device in [d for d in self.ir.devices if d.role == DeviceRole.OUTPUT]:
             on = [o.id for o in self.ir.operations_on(device.id, ActionType.TURN_ON)]
             gates = {gate.id for o in self.ir.operations_on(device.id, ActionType.TURN_ON)
-                     for gate in [self.ir.timer_of(o), *self.ir.counters_of(o)] if gate}
+                     for gate in self.ir.blocks_of(o)}
             off = [o.id for o in self.ir.operations if o.action in _ENDS_ON and o.target in {device.id} | gates]
             if on or device.id in self.held:
                 self._state(device.id, StateValue.ON, on, off, device.id in self.held,
@@ -980,6 +1006,9 @@ def trigger_signature(ir: ProgramIR, trigger: Trigger):
         if c.kind == ConditionKind.TIMER_DONE:
             t = ir.timer(c.source)
             return ("T", t.type.value, t.preset, trigger_signature(ir, t.enabled_by))
+        if c.kind == ConditionKind.LASTED:
+            t = ir.timer(c.source)
+            return ("L", t.preset, trigger_signature(ir, t.enabled_by))
         if c.kind == ConditionKind.COUNTER_DONE:
             k = ir.counter(c.source)
             return ("K", k.type.value, k.preset, k.id if k.from_step else "", c.state.value, trigger_signature(ir, k.counts))
@@ -1002,6 +1031,9 @@ def describe_trigger(ir: ProgramIR, trigger: Trigger) -> str:
             t = ir.timer(c.source)
             enabled = describe_trigger(ir, t.enabled_by)
             return f"{c.source} done ({t.type.value} {t.preset}s" + (f" from {enabled})" if enabled else ")")
+        if c.kind == ConditionKind.LASTED:
+            t = ir.timer(c.source)
+            return f"{describe_trigger(ir, t.enabled_by)} for {t.preset}s"
         if c.kind == ConditionKind.COUNTER_DONE:
             k = ir.counter(c.source)
             down = "down from " if k.type == CounterType.CTD else ""
@@ -1026,7 +1058,7 @@ def relationship_graph(ir: ProgramIR) -> RelationshipGraph:
         target = op.target
         if ir.device(target) is None:
             gated = next((o for o in ir.operations if target in {
-                gate.id for gate in [ir.timer_of(o), *ir.counters_of(o)] if gate}), None)
+                gate.id for gate in ir.blocks_of(o)}), None)
             if not gated:
                 continue  # the reset of a counter that nothing waits for
             target = gated.target

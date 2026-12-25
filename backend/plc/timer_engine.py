@@ -115,7 +115,7 @@ def _asked_timer(ir: ProgramIR, block_id: str) -> Timer:
 def _timer(ir: ProgramIR, equations: list[Equation], e: Equation, steps: dict[str, str], rungs: list[Rung]) -> TimerCounter:
     block, asked = e.timer, _asked_timer(ir, e.timer.id)
     outputs = outputs_using(e.target, equations)
-    operations = [o for o in ir.operations if ir.timer_of(o) is asked and o.target in outputs
+    operations = [o for o in ir.operations if asked in (ir.timer_of(o), *ir.lasting_of(o)) and o.target in outputs
                   or o.target == asked.id and o.id in e.operations]
     enable = to_text(e.condition)
     ends = _ends(equations, e)

@@ -219,8 +219,8 @@ _TRIGGER_VERB = r"(?:(?:press|push)(?:ing)?\s+and\s+hold(?:ing)?(?:\s+down)?|pre
 
 
 # "Stop turns the pump off": what a button does to a device.
-_SWITCHES = (r"(?:turns|switches|shuts|starts|stops|runs|sets|resets|clears|latches|unlatches|activates|deactivates|"
-             r"energi[sz]es|de-?energi[sz]es|enables|disables|cancels|aborts|halts|restarts)")
+_SWITCHES = (r"(?:turns|switches|shuts|starts|stops|runs|sets|resets|clears|reloads|latches|unlatches|activates|deactivates|"
+             r"opens|closes|extends|retracts|sounds|silences|energi[sz]es|de-?energi[sz]es|enables|disables|cancels|aborts|halts|restarts)")
 
 
 def button_words(text: str, word: str) -> list[tuple[int, int]]:
@@ -236,7 +236,7 @@ def button_words(text: str, word: str) -> list[tuple[int, int]]:
         rf"{clause}[^.,]*?\b(?:or|nor)\s+(?:the\s+)?{button}(?=\s*(?:$|[,.)]))",
         rf"\b(?:or|nor|and)\s+(?:the\s+)?{button}(?=\s+(?:is|are)\b)",
         rf"\b(?:with|by)\s+(?:the\s+)?{button}(?=\s*(?:$|[,.)]|\b(?:and|or)\b))",
-        rf"(?:^|[,;]\s*|\b(?:and|but)\s+)(?:the\s+)?{button}(?=\s+{_SWITCHES}\b)",
+        rf"(?:^|[,;]\s*|\b(?:and|but)\s+)(?:the\s+)?{button}(?=\s+(?:(?:also|then|always|immediately)\s+)?{_SWITCHES}\b)",
     )
     return sorted({m.span("at") for p in patterns for m in re.finditer(p, text)})
 

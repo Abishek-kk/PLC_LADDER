@@ -88,8 +88,8 @@ def _owner(e: Equation, plans: list[SequencePlan], followers: dict[str, str]) ->
         return plan.id
     if e.role == Role.OUTPUT or e.target == FIRST_SCAN_DONE:
         return e.target if e.role == Role.OUTPUT else "PLC"
-    if e.counter:
-        return e.counter.id
+    if e.counter or e.lasting:  # a count and a lasting condition belong to nobody: whoever waits for them only reads them
+        return (e.counter or e.timer).id
     return followers.get(e.target) or _edge_input(e.target) or e.target
 
 
@@ -173,8 +173,9 @@ def _check_ownership(equations: list[Equation], plans: list[SequencePlan], reade
     """A stored state belongs to one device or one sequence, and serves nobody else."""
     owner = {e.target: _owner(e, plans, followers) for e in equations}
     members = {d: p.id for p in plans for d in p.outputs}
-    # What an input was one scan ago, or that a count is reached, is the same for everybody. All other bits have one user.
-    shared = {e.target for e in equations if _edge_input(e.target) or e.counter and e.target not in _step_counts(plans)}
+    # What an input was one scan ago, that a count is reached or that a signal has lasted long enough is the same for everybody.
+    # All other bits have one user.
+    shared = {e.target for e in equations if _edge_input(e.target) or e.lasting or e.counter and e.target not in _step_counts(plans)}
     for e in [e for e in equations if e.role == Role.MEMORY and e.target != FIRST_SCAN_DONE and e.target not in shared]:
         strangers = [r for r in readers[e.target] if members.get(r, owner[r]) != owner[e.target]]
         if strangers:
@@ -303,6 +304,7 @@ def apply_power_rules(ir: ProgramIR, plans: Iterable[SequencePlan], withheld: It
 def _starts_without_command(ir: ProgramIR, device: str, plan: SequencePlan | None) -> str:
     """The signal that would start the device as soon as the PLC runs: neither a button, nor a change, nor another output."""
     starts = [plan.start] if plan else [ir.signal_trigger(o) for o in ir.operations_on(device, ActionType.TURN_ON)]
+    starts = [t.enabled_by for trigger in starts for t in ir.lasting_in(trigger)] or starts
     for trigger in starts:
         for alternative in trigger or [[]]:
             conditions = [ir.condition(c) for c in alternative]
@@ -401,6 +403,8 @@ def _kind_and_purpose(e: Equation, plans: list[SequencePlan], owner: str) -> tup
             return MemoryKind.SIGNAL, f"remembers that {owner} was {state} one scan ago, to notice a change"
         if e.counter:
             return MemoryKind.EVENT, f"the count of {e.counter.preset} is reached"
+        if e.lasting:
+            return MemoryKind.EVENT, f"{to_text(e.condition)} has lasted {e.timer.preset:g} s without a break"
         if e.timer:
             over = e.timer.type == TimerType.TON
             return MemoryKind.EVENT, (f"the delay before {owner} starts is over" if over else

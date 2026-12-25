@@ -215,3 +215,267 @@
   refuse LAMP
 > Count up with Sensor 1 and count down with Sensor 2. Turn on the lamp when the count reaches 10.
   refuse LAMP
+
+# The sections V and W were written after Iteration 9, each before the engine had seen a sentence of it.
+# V, first run: 22 correct, 3 refused although possible, 5 wrong of 30.
+# W, first run after the improvements made with V: 25 correct, 8 refused, 7 wrong of 40. Two labels were mistakes
+# and were corrected after that run (with them it was 23, 8 and 9): a door sensor is called SENSOR, and a wait of
+# 30 s was checked too early.
+# Both were then used to improve the engine, so later scores say nothing about unseen sentences.
+
+[V] third blind set
+> Once the start button is pushed, let 7 seconds pass and then turn on the conveyor. The stop button turns it off.
+  START! 6.7 => - ; 0.6 => CONVEYOR ; STOP! => -
+> The pump should come on 4 seconds after Sensor 2 is activated.
+  +S2 3.7 => - ; 0.6 => PUMP ; -S2 => -
+> Delay the start of Motor 1 by 3 seconds after Start is pressed. Stop Motor 1 with the Stop button.
+  START! 2.7 => - ; 0.6 => MOTOR_1 ; STOP! => -
+> When Start is pressed, turn on the lamp, and 6 seconds later turn on the heater. Stop turns off both.
+  START! => LAMP ; 5.7 => LAMP ; 0.6 => HEATER LAMP ; STOP! => -
+> The exhaust fan keeps running for 1.5 minutes after Sensor 1 switches off. It runs while Sensor 1 is on.
+  +S1 5 => FAN ; -S1 89 => FAN ; 1.5 => -
+> Turn on the alarm for 750 milliseconds whenever Sensor 3 is triggered.
+  +S3 0.6 => ALARM ; 0.4 => - ; -S3 => - ; +S3 0.3 => ALARM
+> Whenever Start is pressed, the solenoid valve opens for four seconds.
+  START! 3.6 => VALVE ; 0.7 => -
+> Run the conveyor when Start is pressed. After half a minute, stop it. Stop also stops it.
+  START! 29.6 => CONVEYOR ; 0.8 => -
+> Sensor 1 counts bottles. When 6 bottles have passed, turn on Motor 2. Reset clears the count.
+  S1!x5 => - ; S1! => MOTOR_2 ; RESET! => -
+> Turn on the lamp after Sensor 2 has been triggered 4 times. Pressing Reset sets the counter back to zero.
+  S2!x3 => - ; S2! => LAMP ; RESET! => - ; S2!x3 => -
+> Count down from 5 each time Sensor 1 sees a box. At zero, sound the alarm. Reset reloads the counter.
+  S1!x4 => - ; S1! => ALARM ; RESET! => - ; S1!x4 => -
+> Start the conveyor with Start and keep it running until 8 parts have been counted by Sensor 1. Reset resets the counter.
+  START! => CONVEYOR ; S1!x7 => CONVEYOR ; S1! => - ; RESET! START! => CONVEYOR
+> Press Start to run the conveyor. After 4 boxes are detected by Sensor 1, stop the conveyor and wait 2 seconds, then extend the cylinder. Stop cancels everything.
+  START! => CONVEYOR ; S1!x4 => - ; 1.7 => - ; 0.6 => CYLINDER ; STOP! => -
+> On Start, open the valve. 3 seconds later close the valve and start the mixer motor. 10 seconds later stop the mixer motor. Stop aborts the sequence.
+  START! => VALVE ; 2.7 => VALVE ; 0.6 => MOTOR ; 9.5 => MOTOR ; 0.8 => -
+> Start Motor 1 with Start. Motor 2 follows 2 seconds after Motor 1, and Motor 3 follows 2 seconds after Motor 2. Stop switches all motors off.
+  START! => MOTOR_1 ; 2.3 => MOTOR_1 MOTOR_2 ; 2.1 => MOTOR_1 MOTOR_2 MOTOR_3 ; STOP! => -
+> The motor starts when Start is pressed. When Stop is pressed the motor runs for another 5 seconds and then stops.
+  START! => MOTOR ; STOP! 4.6 => MOTOR ; 0.8 => -
+> If Sensor 1 stays on for more than 3 seconds, turn on the alarm.
+  +S1 2.7 => - ; 0.6 => ALARM ; -S1 => -
+> Turn on the heater when Start is pressed. Turn it off 2 minutes later or when Stop is pressed.
+  START! 119 => HEATER ; 1.6 => - ; START! => HEATER ; STOP! => -
+> Start the pump 0.5 s after Sensor 1 goes high and stop it when Sensor 1 goes low.
+  +S1 0.3 => - ; 0.4 => PUMP ; -S1 => -
+> After Sensor 2 turns off, wait 3 seconds before turning off the fan. The fan is on while Sensor 2 is on.
+  +S2 => FAN ; -S2 2.7 => FAN ; 0.6 => -
+> Turn on Lamp 1 when 3 parts have passed Sensor 1 and Lamp 2 when 5 parts have passed Sensor 1. Reset resets the counters.
+  S1!x3 => LAMP_1 ; S1!x2 => LAMP_1 LAMP_2 ; RESET! => -
+> Start the pump some seconds after Start is pressed.
+  refuse PUMP
+> Start the pump -3 seconds after Start is pressed.
+  refuse PUMP
+> Start the pump 3 lightyears after Start is pressed.
+  refuse PUMP
+> Count the products with Sensor 1 and stop the conveyor when there are enough. Start the conveyor when Start is pressed.
+  refuse CONVEYOR
+> When Sensor 1 is on, run the fan for between 5 and 8 seconds.
+  refuse FAN
+> Count products at Sensor 1 upwards and at Sensor 2 downwards. When the count is 10, turn on the lamp.
+  refuse LAMP
+> Accumulate the running time of the motor and turn on the lamp after 100 hours. The motor runs while Sensor 1 is on.
+  refuse LAMP
+> When Sensor 1 is active, blink the lamp every second.
+  refuse LAMP
+> Turn on the alarm after 3 seconds.
+  refuse ALARM
+
+[W] fourth blind set
+> I want the mixer motor to start ten seconds after somebody presses Start. When Stop is pressed the motor must stop.
+  START! 9.6 => - ; 0.8 => MOTOR ; STOP! => -
+> As soon as Sensor 1 detects a box, wait 1.5 seconds and then extend the cylinder. Retract the cylinder when Sensor 2 is active.
+  +S1 1.2 => - ; 0.6 => CYLINDER ; -S1 +S2 => -
+> The fan must run for 3 minutes after Motor 1 has stopped. Motor 1 runs while Sensor 1 is on. The fan also runs while Motor 1 runs.
+  +S1 => FAN MOTOR_1 ; -S1 178 => FAN ; 3 => -
+> Pressing Start opens the valve for 8 seconds.
+  START! 7.6 => VALVE ; 0.8 => -
+> Switch the pump on with Start and off again after 20 seconds.
+  START! 19.6 => PUMP ; 0.8 => -
+> Motor 1 starts immediately when Start is pressed, Motor 2 starts 4 seconds later and Motor 3 starts 4 seconds after Motor 2. Stop switches everything off.
+  START! => MOTOR_1 ; 4.3 => MOTOR_1 MOTOR_2 ; 4.1 => MOTOR_1 MOTOR_2 MOTOR_3 ; STOP! => -
+> If the level sensor has been active for at least 2 seconds, start the pump. Stop the pump when the level sensor is no longer active.
+  +LEVEL_SENSOR 1.7 => - ; 0.6 => PUMP ; -LEVEL_SENSOR => -
+> Sound the alarm if Sensor 1 stays active longer than 10 seconds. Reset silences the alarm.
+  +S1 9.6 => - ; 0.8 => ALARM ; -S1 RESET! => -
+> When the door sensor turns off, the lamp stays on for another 30 seconds. The lamp is on while the door sensor is on.
+  +SENSOR => LAMP ; -SENSOR 29.6 => LAMP ; 0.8 => -
+> Give a half second pulse to the solenoid valve whenever Sensor 2 turns on.
+  +S2 0.3 => VALVE ; 0.4 => - ; -S2 => - ; +S2 0.3 => VALVE
+> Press Start to start the conveyor. The conveyor stops by itself after one minute. Pressing Stop stops it at once.
+  START! 59 => CONVEYOR ; 1.6 => - ; START! => CONVEYOR ; STOP! => -
+> When Start is pressed, the pump runs for 6 seconds, then the heater runs for 4 seconds.
+  START! 5.6 => PUMP ; 0.8 => HEATER ; 4.2 => -
+> Wait until Sensor 1 is on, then wait another 2 seconds and start the motor. Stop the motor with Stop.
+  +S1 1.7 => - ; 0.6 => MOTOR ; -S1 => MOTOR ; STOP! => -
+> The alarm sounds 5 seconds after Sensor 1 goes off, unless Reset is pressed.
+  +S1 => - ; -S1 4.6 => - ; 0.8 => ALARM
+> After Stop is pressed the cooling fan runs on for 15 seconds. The fan is switched on by Start.
+  START! => FAN ; STOP! 14.6 => FAN ; 0.8 => -
+> Lamp 1 comes on 2 seconds after Start is pressed, and Lamp 2 comes on 5 seconds after Start is pressed. Stop turns off both lamps.
+  START! 2.3 => LAMP_1 ; 3 => LAMP_1 LAMP_2 ; STOP! => -
+> Count the bottles passing Sensor 1. As soon as 12 bottles have been counted, stop the conveyor. Start runs the conveyor and resets the counter.
+  START! => CONVEYOR ; S1!x11 => CONVEYOR ; S1! => - ; START! => CONVEYOR
+> Turn on the lamp once Sensor 1 has seen five parts. Pressing Reset turns the lamp off and clears the counter.
+  S1!x4 => - ; S1! => LAMP ; RESET! => - ; S1!x4 => - ; S1! => LAMP
+> Every time Sensor 2 detects a part, add one to the counter. When the counter hits 7, turn on the alarm. Reset sets the counter to zero.
+  S2!x6 => - ; S2! => ALARM ; RESET! => - ; S2!x6 => -
+> Begin with 6 and count down by one for each part at Sensor 1. When nothing is left, turn on the lamp. Reset the counter with Reset.
+  S1!x5 => - ; S1! => LAMP ; RESET! => -
+> On the 4th press of Start, turn on the lamp. Reset the counter when Reset is pressed.
+  START!x3 => - ; START! => LAMP ; RESET! => -
+> Sensor 1 counts boxes and Sensor 2 counts bottles. Turn on Lamp 1 after 2 boxes and Lamp 2 after 3 bottles. Reset both counters when Reset is pressed.
+  S1!x2 => LAMP_1 ; S2!x2 => LAMP_1 ; S2! => LAMP_1 LAMP_2 ; RESET! => -
+> Run the conveyor with Start. Once 5 parts have gone past Sensor 1, stop the conveyor for 3 seconds and then start it again. Stop ends everything.
+  START! => CONVEYOR ; S1!x5 => - ; 2.6 => - ; 0.8 => CONVEYOR ; STOP! => -
+> After 3 parts at Sensor 1, turn on the fan for 5 seconds.
+  S1!x2 => - ; S1! 4.5 => FAN ; 1 => -
+> Press Start: the valve opens, 5 seconds pass, the valve closes and the pump starts. Stop stops the pump.
+  START! => VALVE ; 4.7 => VALVE ; 0.6 => PUMP ; STOP! => -
+> When both Sensor 1 and Sensor 2 are on for 3 seconds, start the motor. The motor stops as soon as one of them goes off.
+  +S1 +S2 2.7 => - ; 0.6 => MOTOR ; -S2 => -
+> Start the pump when Start is pressed. If Sensor 1 does not come on within 10 seconds, turn on the alarm.
+  refuse ALARM
+> Start the heater a while after Start is pressed.
+  refuse HEATER
+> Turn on the lamp zero seconds after Start is pressed.
+  refuse LAMP
+> Start the fan 5 after Start is pressed.
+  refuse FAN
+> Turn on the lamp after a couple of parts at Sensor 1.
+  refuse LAMP
+> Turn on the lamp after 2.5 parts at Sensor 1.
+  refuse LAMP
+> Turn on the pump every morning for 10 minutes.
+  refuse PUMP
+> Toggle the lamp every 2 seconds while Sensor 1 is on.
+  refuse LAMP
+> Turn on the lamp when Sensor 1 or Sensor 2 has counted 10 parts together.
+  refuse LAMP
+> When Start is pressed run the motor for 10 seconds. While Sensor 1 is on, the time should stand still.
+  refuse MOTOR
+> After minus 4 parts at Sensor 1, turn on the lamp.
+  refuse LAMP
+> When Start is pressed, start the motor after the preset time.
+  refuse MOTOR
+> Each time 10 bottles have passed Sensor 1, pulse the cylinder for 1 second.
+  refuse CYLINDER
+> When Stop is held for 3 seconds, stop the pump. Start the pump when Start is pressed.
+  START! => PUMP ; +STOP 2.6 => PUMP ; 0.8 => -
+
+# X was written last, after everything learned from V and W was in the engine. Its first run is the best estimate for
+# sentences nobody has tried: 16 correct, 9 refused although possible, 5 wrong of 30 (Iteration 9: 15, 8, 7).
+# The five wrong ones were corrected afterwards, with their causes: "for 5 seconds and then", "A at once and B after ...",
+# "after the fan has started, stop it", "shortly", and keeping an elapsed time.
+[X] fifth blind set
+> Four seconds after the start button is pushed, the mixer should switch on. The stop button switches the mixer off.
+  START! 3.7 => - ; 0.6 => MIXER ; STOP! => -
+> Hold Start for 2 seconds to start the pump. Press Stop to stop the pump.
+  START! 4 => - ; +START 1.7 => - ; 0.6 => PUMP ; -START 1 => PUMP ; STOP! => -
+> The heater should not start until 5 seconds after the pump has started. Start the pump when Start is pressed. Stop both when Stop is pressed.
+  START! 4.6 => PUMP ; 0.8 => HEATER PUMP ; STOP! => -
+> If nothing is detected by Sensor 1 for 10 seconds, stop the conveyor. Start the conveyor when Start is pressed.
+  +S1 START! 12 => CONVEYOR ; -S1 9.6 => CONVEYOR ; 0.8 => -
+> Run the pump for 30 seconds each time Start is pressed.
+  START! 29.6 => PUMP ; 0.8 => - ; START! 29.6 => PUMP ; 0.8 => -
+> The lamp lights up for 3 seconds as soon as Sensor 1 is triggered.
+  S1! 2.7 => LAMP ; 0.6 => -
+> Leave the lamp on for 20 seconds after the door sensor turns off. Turn the lamp on when the door sensor turns on.
+  +SENSOR 3 => LAMP ; -SENSOR 19.6 => LAMP ; 0.8 => -
+> When Start is pressed, start Motor 1, wait 3 seconds, start Motor 2, wait 3 seconds, start Motor 3. Stop stops all motors.
+  START! 2.6 => MOTOR_1 ; 0.8 => MOTOR_1 MOTOR_2 ; 3 => MOTOR_1 MOTOR_2 MOTOR_3 ; STOP! => -
+> After Start is pressed, the alarm sounds for 5 seconds and then the conveyor starts. Stop stops the conveyor.
+  START! 4.6 => ALARM ; 0.8 => CONVEYOR ; 9 => CONVEYOR ; STOP! => -
+> Start the fan when Start is pressed. Ten minutes after the fan has started, stop it.
+  START! 598 => FAN ; 3 => -
+> Shut the valve 0.75 minutes after it was opened. Open the valve when Sensor 2 is active.
+  S2! 44.6 => VALVE ; 0.8 => -
+> When Stop is pressed, stop Motor 1 immediately and Motor 2 after 4 seconds. Start Motor 1 and Motor 2 when Start is pressed.
+  START! => MOTOR_1 MOTOR_2 ; STOP! 3.6 => MOTOR_2 ; 0.8 => -
+> Turn on the alarm if Sensor 2 has been on for longer than 1 minute, and turn it off when Sensor 2 goes off.
+  +S2 59 => - ; 1.6 => ALARM ; -S2 => -
+> The pump starts when the level sensor is on and stops 6 seconds after the level sensor goes off.
+  +LEVEL_SENSOR 2 => PUMP ; -LEVEL_SENSOR 5.6 => PUMP ; 0.8 => -
+> Stop the conveyor when 9 cartons have passed Sensor 1. Start the conveyor with Start. Clear the count with Reset.
+  START! S1!x8 => CONVEYOR ; S1! => - ; RESET! => - ; START! => CONVEYOR
+> Sensor 1 counts up to 4. When it is done, turn on the lamp. Reset sets everything back.
+  S1!x3 => - ; S1! => LAMP ; RESET! => -
+> Count the presses of Start. After the second press, turn on the fan. Reset clears the counter.
+  START! => - ; START! => FAN ; RESET! => - ; START! => -
+> The counter starts at 3 and goes down by one whenever Sensor 1 detects a part. The lamp comes on at zero. Reset loads the counter again.
+  S1!x2 => - ; S1! => LAMP ; RESET! => -
+> When 3 parts have been counted by Sensor 1, wait 2 seconds and extend the cylinder. Reset resets the counter.
+  S1!x3 1.6 => - ; 0.8 => CYLINDER ; RESET! => -
+> After 2 parts at Sensor 1, open the valve for 4 seconds, then start the pump. Stop aborts everything and resets the counter.
+  S1!x2 3.6 => VALVE ; 0.8 => PUMP ; STOP! => -
+> If 5 parts are counted by Sensor 1 or Stop is pressed, stop the conveyor. Start the conveyor when Start is pressed. Reset the counter when Start is pressed.
+  START! S1!x4 => CONVEYOR ; S1! => - ; START! => CONVEYOR ; STOP! => -
+> Start the pump when Start is pressed, but only if Sensor 1 has been active for 2 seconds. Stop the pump when Stop is pressed.
+  +S1 1 START! => - ; 2 START! => PUMP ; STOP! => -
+> Stop the motor 5 seconds after Stop is pressed, but stop it immediately when Sensor 1 is active. Start the motor when Start is pressed.
+  START! => MOTOR ; STOP! 4.6 => MOTOR ; 0.8 => - ; START! => MOTOR ; +S1 => -
+> Start the pump shortly after Start is pressed.
+  refuse PUMP
+> Start the pump 5 fortnights after Start is pressed.
+  refuse PUMP
+> When Start is pressed, run the pump for minus 10 seconds.
+  refuse PUMP
+> Turn on the lamp after about 5 to 10 parts at Sensor 1.
+  refuse LAMP
+> Alternate Motor 1 and Motor 2 every 10 minutes while Start is active.
+  refuse MOTOR_1 MOTOR_2
+> Keep the elapsed time of the timer when Sensor 1 goes off and continue when it comes back. Turn on the lamp after 10 seconds of Sensor 1.
+  refuse LAMP
+> Turn on the lamp when the counter is full. Count parts with Sensor 1.
+  refuse LAMP
+
+# A signal that has to last ("has been active for 5 seconds") is no signal with a delay after it. Before this was
+# distinguished: 3 correct, 1 refused, 9 wrong of 13.
+
+[L] signals that have to last
+> If Sensor 1 has been active for 10 seconds, turn on the alarm. Turn off the alarm when Reset is pressed.
+  +S1 2 => - ; -S1 12 => - ; +S1 9.7 => - ; 0.6 => ALARM ; -S1 5 => ALARM ; RESET! => -
+> Start the motor when Start is held for 3 seconds. Stop the motor when Stop is pressed.
+  START! 5 => - ; +START 2.7 => - ; 0.6 => MOTOR ; -START 1 => MOTOR ; STOP! => -
+> Start the pump when Start is pressed. Stop the pump when Stop is held for 3 seconds.
+  START! => PUMP ; STOP! 5 => PUMP ; +STOP 2.7 => PUMP ; 0.6 => - ; -STOP 1 => -
+> Start the conveyor when Start is pressed. When Sensor 1 has been active for 3 seconds, stop the conveyor and start the fan. Stop everything when Stop is pressed.
+  START! => CONVEYOR ; S1! 5 => CONVEYOR ; +S1 2.7 => CONVEYOR ; 0.6 => FAN ; STOP! => -
+> When Start is held for 3 seconds, start Motor 1. 5 seconds later start Motor 2. Stop everything when Stop is pressed.
+  START! 6 => - ; +START 2.7 => - ; 0.6 => MOTOR_1 ; -START 4.2 => MOTOR_1 ; 1 => MOTOR_1 MOTOR_2 ; STOP! => -
+> When Sensor 1 and Sensor 2 have been active for 4 seconds, turn on the lamp. Turn off the lamp when Reset is pressed.
+  +S1 2 => - ; +S2 3.7 => - ; -S1 0.5 +S1 3.7 => - ; 0.6 => LAMP ; -S1 -S2 1 => LAMP ; RESET! => -
+> When Sensor 1 has been active for 4 seconds and Sensor 2 is active, turn on the lamp.
+  +S2 5 => - ; +S1 3.7 => - ; 0.6 => LAMP ; -S2 => - ; +S2 => LAMP ; -S1 => -
+> Run the fan while Sensor 1 is on. Stop the fan when Sensor 1 has been off for 5 seconds.
+  +S1 => FAN ; -S1 4.6 => FAN ; 0.8 => -
+> When Sensor 1 has been active for 5 seconds, sound the alarm for 2 seconds.
+  S1! 7 => - ; +S1 4.7 => - ; 0.6 => ALARM ; 2.2 => - ; 5 => -
+> Run the motor when Start is pressed until Sensor 1 has been active for 3 seconds.
+  START! => MOTOR ; S1! 5 => MOTOR ; +S1 2.7 => MOTOR ; 0.7 => -
+> Turn on the lamp when Sensor 1 has been off for 6 seconds.
+  +S1 7 => - ; -S1 5.6 => - ; 0.8 => LAMP ; +S1 => -
+> Turn on the lamp when Sensor 1 or Sensor 2 has been active for 3 seconds. Turn off the lamp when Reset is pressed.
+  +S1 2 => - ; -S1 +S2 2.7 => - ; 0.6 => LAMP ; -S2 1 => LAMP ; RESET! => -
+> When Sensor 1 has been active for 5 seconds, turn on the lamp. Reset the timer when Reset is pressed.
+  +S1 4 => - ; RESET! 4.5 => - ; 0.9 => LAMP ; RESET! => -
+
+[T] two things in one sentence
+> Turn on Lamp 1 after 2 parts at Sensor 1 and Lamp 2 after 4 parts at Sensor 1. Reset the counters when Reset is pressed.
+  S1!x2 => LAMP_1 ; S1!x2 => LAMP_1 LAMP_2 ; RESET! => -
+> Turn on Lamp 1 after 2 parts at Sensor 1 and Lamp 2 when Sensor 2 is active. Reset the counter when Reset is pressed.
+  S1!x2 => LAMP_1 ; +S2 => LAMP_1 LAMP_2 ; -S2 => LAMP_1 ; RESET! => -
+> Count parts with Sensor 1. Turn on Lamp 1 and Lamp 2 after 3 parts. Reset the counter when Reset is pressed.
+  S1!x2 => - ; S1! => LAMP_1 LAMP_2 ; RESET! => -
+> When Start is pressed, turn on Lamp 1 after 2 seconds and Lamp 2 after 5 seconds. Stop turns off both lamps.
+  START! 2.3 => LAMP_1 ; 3 => LAMP_1 LAMP_2 ; STOP! => -
+> When Start is pressed, open the valve and wait 4 seconds, then start the pump. Stop closes the valve and stops the pump.
+  START! 3.6 => VALVE ; 0.8 => VALVE PUMP ; STOP! => -
+> Start the heater with Start. Switch it off after 10 seconds or when Sensor 1 is active.
+  refuse HEATER
+> Turn the pump on when Sensor 1 has been on for 2 seconds and off when Sensor 1 has been off for 4 seconds.
+  +S1 1.7 => - ; 0.6 => PUMP ; -S1 3.6 => PUMP ; +S1 1 => PUMP ; -S1 3.6 => PUMP ; 0.8 => -
