@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .ir import ClarificationIssue, LadderProgram, Rung, LogicType
+from .ir import ClarificationIssue, CoilType, LadderProgram, Rung, LogicType
 
 
 def validate(program: LadderProgram) -> list[ClarificationIssue]:
@@ -88,6 +88,8 @@ def _check_duplicate_outputs(program: LadderProgram) -> list[ClarificationIssue]
 
     for rung in program.rungs:
         for out in rung.outputs:
+            if out.coil == CoilType.RESET:
+                continue  # the other half of the (S) coil before it
             if out.name in seen:
                 issues.append(ClarificationIssue(
                     message=f"Output '{out.name}' is controlled by both rung {seen[out.name]} and rung {rung.number}. This may cause conflicts.",
@@ -106,7 +108,7 @@ def _check_missing_stop_conditions(program: LadderProgram) -> list[Clarification
     for rung in program.rungs:
         if rung.logic.latching and not rung.logic.stop_conditions:
             for out in rung.outputs:
-                if out.address.startswith("M"):
+                if out.address.startswith("M") or out.coil == CoilType.RESET:
                     continue
                 issues.append(ClarificationIssue(
                     message=f"Output '{out.name}' has a latching circuit but no explicit stop condition.",

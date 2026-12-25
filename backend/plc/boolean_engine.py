@@ -54,6 +54,7 @@ class CounterBlock(_Node):
     id: str
     type: CounterType
     preset: int
+    reset: Optional[Expression] = None  # while this is true the count is zero; None: nothing ever resets it
 
 
 class Equation(_Node):
@@ -93,7 +94,8 @@ class Equation(_Node):
         if self.timer:
             return f"{self.target} = {self.timer.type.value} {self.timer.preset:g} s of ({condition})"
         if self.counter:
-            return f"{self.target} = {self.counter.preset} counts of ({condition})"
+            reset = f", reset by {to_text(self.counter.reset)}" if self.counter.reset else ""
+            return f"{self.target} = {self.counter.preset} counts of ({condition}){reset}"
         return f"{self.target} = {condition}"
 
     @property
@@ -141,6 +143,10 @@ def unsupported_devices(ir: ProgramIR, managed: set[str] | frozenset[str] = froz
         timed_on = [o for o in on if ir.timer_of(o)]
         timed_off = [o for o in blocks if ir.timer_of(o)]
         own_timers = {ir.timer_of(o).id for o in timed_on}
+        runs_on = [t for o in timed_on if (t := ir.timer_of(o)).type != TimerType.TON]
+        counters = [c for o in on if (c := ir.counter_of(o))]
+        resets = [o for o in ir.operations
+                  if o.action == ActionType.RESET and o.target in {*own_timers, *(c.id for c in counters)}]
 
         waits_on_itself = any(
             ir.condition(c).source == target for o in on + blocks for alt in ir.device_trigger(o) for c in alt)
@@ -150,14 +156,16 @@ def unsupported_devices(ir: ProgramIR, managed: set[str] | frozenset[str] = froz
             reasons[target] = "it needs more than one start or stop delay, and a rung can hold only one timer."
         elif timed_off and (len(blocks) > 1 or (state and state.while_conditions)):
             reasons[target] = "a delayed stop cannot be combined with an immediate stop on the same rung."
-        elif any(ir.counter_of(o) for o in on) and (len(on) > 1 or blocks or (state and state.held)):
+        elif counters and (len(on) > 1 or blocks or (state and state.held)):
             reasons[target] = "a counter cannot yet be combined with other start or stop conditions."
-        for o in ir.operations:
-            if o.action == ActionType.RESET and any(
-                    ir.counter_of(x) and ir.counter_of(x).id == o.target for x in on):
-                reasons[target] = "the counter reset cannot be generated yet."
-            if o.action == ActionType.RESET and o.target in own_timers and not o.trigger:
-                reasons[target] = "the timer reset does not say when it applies."
+        elif any(c.type == CounterType.CTD for c in counters):
+            reasons[target] = ("a down counter (CTD) counts as finished from power-up until it is loaded, so the output "
+                               "would be on at once. Leave out 'down' to count up to the same number.")
+        elif runs_on and (blocks or resets or (state and state.while_conditions)):
+            reasons[target] = (f"a {runs_on[0].type.value} timer keeps its output on after its input has ended, "
+                               "so a stop could not switch it off at once.")
+        if any(not o.trigger for o in resets):
+            reasons[target] = f"the {'counter' if counters else 'timer'} reset does not say when it applies."
     return reasons
 
 
@@ -212,7 +220,10 @@ class _Generator:
             operations.append(op.id)
             timer = self._timer(t) if (t := ir.timer_of(op)) else timer
             if c := ir.counter_of(op):
-                counter = CounterBlock(id=c.id, type=c.type, preset=c.preset)
+                resets = ir.operations_on(c.id, ActionType.RESET)
+                operations += [o.id for o in resets]
+                counter = CounterBlock(id=c.id, type=c.type, preset=c.preset,
+                                       reset=any_of(map(self._when, resets)) if resets else None)
         start = any_of(self._when(op) for op in starts) if starts else None
 
         blocking = ir.operations_on(target, *OFF_ACTIONS, ActionType.INHIBIT)

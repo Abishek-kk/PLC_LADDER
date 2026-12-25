@@ -1,21 +1,23 @@
-"""End-to-end pipeline: text → preprocessor → parser → context → semantic IR → validated Boolean equations → rungs → diagram."""
+"""End-to-end pipeline: text → preprocessor → parser → context → semantic IR → validated Boolean equations → rungs →
+diagram. The rungs and the diagram are compared with the equations before anything is returned."""
 
 from __future__ import annotations
 
 from .preprocessor import preprocess
 from .parser import parse_compound_instruction, ParsedInstruction, ParsedEntity
-from .ir import ClarificationIssue, ComponentType, LadderProgram, PLCComponent, Rung
+from .ir import ClarificationIssue, ComponentType, LadderProgram, LatchStyle, PLCComponent, Rung
 from .program_ir import DeviceRole, ProgramIR
 from .binding import WHOLE_PROCESS
 from .context_engine import enrich_instructions
 from .ir_builder import build_ir, relationship_graph
-from .ir_validator import validate_ir
+from .ir_validator import IRReport, validate_ir, withhold_rungs
 from .logic_engine import assign_addresses, draw_rungs
 from .ladder_generator import generate_diagram
+from .ladder_validator import check_ladder
 from .validator import validate
 
 
-def process_text(text: str) -> dict:
+def process_text(text: str, latching: LatchStyle | str = LatchStyle.SEAL_IN) -> dict:
     """Full pipeline: takes raw transcript text and returns ladder program + diagram."""
 
     sentences = preprocess(text)
@@ -29,7 +31,7 @@ def process_text(text: str) -> dict:
                     suggestion="Please provide clear PLC instructions, e.g. 'Start the motor when the start button is pressed.'",
                 )]
             ).model_dump(),
-            "diagram": {"elements": [], "rungs": [], "width": 700, "height": 100, "railX": 40, "rightRailX": 660},
+            "diagram": generate_diagram(LadderProgram()),
             "parsed_sentences": [],
         }
 
@@ -44,10 +46,8 @@ def process_text(text: str) -> dict:
     ir = build_ir(all_parsed)
     report = validate_ir(ir)
     sequences = report.sequences.plans
-    rungs = draw_rungs(ir, report.equations)
-
-    program = LadderProgram(rungs=rungs)
-    program.all_inputs, program.all_outputs = _component_lists(ir, rungs)
+    program, diagram = _checked_ladder(ir, report, LatchStyle(latching))
+    program.all_inputs, program.all_outputs = _component_lists(ir, program.rungs)
     program.issues = validate(program) + report.issues
 
     parsed_info = []
@@ -65,20 +65,32 @@ def process_text(text: str) -> dict:
 
     return {
         "program": program.model_dump(),
-        "diagram": generate_diagram(program),
+        "diagram": diagram,
         "parsed_sentences": parsed_info,
         "relationship_graph": relationship_graph(ir).to_dict() if report.structurally_valid else {
             "nodes": [], "edges": [], "issues": []},
         "ir": ir.model_dump(mode="json"),
         "ir_validation": {"status": report.status, "withheld": report.withheld},
+        "ladder_validation": {"checked_rungs": len(program.rungs), "notation": program.notation},
         "sequences": [p.model_dump(mode="json") for p in sequences],
         "logic": [e.model_dump(mode="json") for e in report.equations],
     }
 
 
+def _checked_ladder(ir: ProgramIR, report: IRReport, latching: LatchStyle) -> tuple[LadderProgram, dict]:
+    """The rungs and their drawing. Whatever does not say the same as its equation is taken out and never shown."""
+    while True:
+        program = LadderProgram(rungs=draw_rungs(ir, report.equations, latching))
+        diagram = generate_diagram(program)
+        faults = check_ladder(ir, report.equations, program.rungs, diagram)
+        if not faults:
+            return program, diagram
+        withhold_rungs(ir, report, {f.target: f.reason for f in reversed(faults)})  # the first reason counts
+
+
 def _component_lists(ir: ProgramIR, rungs: list[Rung]) -> tuple[list[PLCComponent], list[PLCComponent]]:
     """Components used on rungs, plus identified devices whose rung was withheld."""
-    contacts = [c for r in rungs for c in r.inputs + [x for b in r.branches for x in b]]
+    contacts = [c for r in rungs for c in r.contacts]
     coils = [c for r in rungs for c in r.outputs]
     addresses = assign_addresses(ir)
     operated = {o.target for o in ir.operations} | {s.subject for s in ir.states if s.held}

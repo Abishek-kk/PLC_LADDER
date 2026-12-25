@@ -7,7 +7,8 @@ joined by AND, OR, NOT, EQUAL and NOT_EQUAL. Every rewrite here keeps the truth 
 from __future__ import annotations
 
 from itertools import product
-from typing import Annotated, Iterable, Iterator, Literal, Mapping, Union
+from math import prod
+from typing import Annotated, Callable, Iterable, Iterator, Literal, Mapping, Union
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -249,7 +250,10 @@ def _unique(found: Iterable[list[Literal_]]) -> Paths:
 
 
 def from_paths(alternatives: Paths) -> Expression:
-    """The shortest grouping this can find for an OR of ANDs, e.g. START AND (S1 OR S2)."""
+    """The shortest grouping this can find for an OR of ANDs, e.g. START AND (S1 OR S2).
+
+    As long as no signal is used twice, this gives the brackets back that the OR of ANDs was made from.
+    """
     if not alternatives:
         return FALSE
     if any(not p for p in alternatives):
@@ -259,8 +263,8 @@ def from_paths(alternatives: Paths) -> Expression:
     outer = [literal(*item) for item in common]
     if len(rest) == 1 or [] in rest:
         return all_of(outer + [literal(*i) for i in (rest[0] if len(rest) == 1 else [])])
-    return all_of([*outer, _comparison(rest) or _two_groups(rest) or any_of(
-        all_of(literal(*i) for i in p) for p in rest)])
+    inner = _comparison(rest) or _grouped(rest)
+    return all_of([*outer, *(inner.args if isinstance(inner, And) else [inner])])
 
 
 def _comparison(alternatives: Paths) -> Expression | None:
@@ -274,17 +278,30 @@ def _comparison(alternatives: Paths) -> Expression | None:
     return Equal(left=a, right=b) if x == y else NotEqual(left=a, right=b)
 
 
-def _two_groups(alternatives: Paths) -> Expression | None:
-    """(A AND C) OR (A AND D) OR (B AND C) OR (B AND D) is (A OR B) AND (C OR D)."""
-    if any(len(p) != 2 for p in alternatives):
-        return None
-    left = [alternatives[0][0]]
-    right = [i for p in alternatives if left[0] in p for i in p if i != left[0]]
-    left += [i for p in alternatives if right[0] in p for i in p if i not in (left[0], right[0])]
-    pairs = {frozenset((a, b)) for a in left for b in right}
-    if len(left) < 2 or len(right) < 2 or pairs != {frozenset(p) for p in alternatives}:
-        return None
-    return all_of([any_of(literal(*i) for i in left), any_of(literal(*i) for i in right)])
+def _grouped(alternatives: Paths) -> Expression:
+    """(A AND C) OR (A AND D) OR (B AND C) OR (B AND D) is (A OR B) AND (C OR D), at any depth."""
+    items = list(dict.fromkeys(i for p in alternatives for i in p))
+    # Signals that never occur together belong to one bracket. The brackets are joined by AND if every
+    # combination of them is there.
+    brackets = _clusters(items, lambda a, b: not any(a in p and b in p for p in alternatives))
+    parts = [_unique([i for i in p if i in bracket] for p in alternatives) for bracket in brackets]
+    if len(parts) > 1 and prod(map(len, parts)) == len(alternatives):
+        return all_of(map(from_paths, parts))
+    # Alternatives without a common signal can be grouped on their own.
+    separate = _clusters(alternatives, lambda p, q: any(i in q for i in p))
+    if len(separate) > 1:
+        parts = [from_paths(group) for group in separate]
+        return any_of(e for part in parts for e in (part.args if isinstance(part, Or) else [part]))
+    return any_of(all_of(literal(*i) for i in p) for p in alternatives)
+
+
+def _clusters(items: list, linked: Callable[..., bool]) -> list[list]:
+    """The items split into groups without links between them, everything in its original order."""
+    clusters: list[list[int]] = []
+    for i, item in enumerate(items):
+        near = [c for c in clusters if any(linked(item, items[j]) for j in c)]
+        clusters = [c for c in clusters if c not in near] + [sorted(sum(near, [i]))]
+    return [[items[i] for i in c] for c in sorted(clusters)]
 
 
 # ── Text ──

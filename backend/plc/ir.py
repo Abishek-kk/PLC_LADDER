@@ -1,11 +1,20 @@
-"""Rung-level models: the ladder generated from the semantic IR in `program_ir.py`."""
+"""Rung-level models: the ladder generated from the semantic IR in `program_ir.py`.
+
+A rung is a network of contacts, in series and in parallel branches nested to any depth, that
+drives a coil directly or through a timer or counter block. No PLC vendor has been chosen, so
+symbols and blocks are those of the standard: IEC 61131-3, ladder diagram (LD).
+"""
 
 from __future__ import annotations
 
 from enum import Enum
-from typing import Optional
+from functools import cached_property
+from itertools import product
+from typing import Annotated, Iterator, Literal, Optional, Union
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
+
+NOTATION = "IEC 61131-3 ladder diagram (LD)"
 
 
 class ComponentType(str, Enum):
@@ -13,11 +22,24 @@ class ComponentType(str, Enum):
     DIGITAL_OUTPUT = "DIGITAL_OUTPUT"
     ANALOG_INPUT = "ANALOG_INPUT"
     ANALOG_OUTPUT = "ANALOG_OUTPUT"
+    MEMORY = "MEMORY"  # an internal bit: it exists in the PLC only and has no terminal
 
 
 class ContactType(str, Enum):
     NO = "NO"
     NC = "NC"
+
+
+class CoilType(str, Enum):
+    NORMAL = "NORMAL"  # ( ) is on exactly while the rung conducts
+    SET = "SET"        # (S) switches on and stays on when the rung opens again
+    RESET = "RESET"    # (R) switches off and stays off
+
+
+class LatchStyle(str, Enum):
+    """How an output that has to stay on is held."""
+    SEAL_IN = "SEAL_IN"      # by a contact of itself, so it drops out when the PLC stops
+    SET_RESET = "SET_RESET"  # by a (S) coil, with an (R) coil on the very next rung
 
 
 class TimerType(str, Enum):
@@ -51,16 +73,66 @@ class PLCComponent(BaseModel):
     description: str = ""
 
 
+# ── What a rung conducts through ──
+
+class Contact(PLCComponent):
+    kind: Literal["CONTACT"] = "CONTACT"
+
+
+class Series(BaseModel):
+    """Conducts when every item does. Without items it is a plain wire."""
+    kind: Literal["SERIES"] = "SERIES"
+    items: list[Network] = Field(default_factory=list)
+
+
+class Parallel(BaseModel):
+    """Conducts when any branch does. Without branches it never does."""
+    kind: Literal["PARALLEL"] = "PARALLEL"
+    branches: list[Network] = Field(default_factory=list)
+
+
+Network = Annotated[Union[Contact, Series, Parallel], Field(discriminator="kind")]
+Series.model_rebuild()
+Parallel.model_rebuild()
+
+
+def contacts(network: Network) -> Iterator[Contact]:
+    if isinstance(network, Contact):
+        yield network
+    else:
+        for part in network.items if isinstance(network, Series) else network.branches:
+            yield from contacts(part)
+
+
+def _paths(network: Network) -> list[list[Contact]]:
+    """Every way through the network, as contacts in series."""
+    if isinstance(network, Contact):
+        return [[network]]
+    if isinstance(network, Parallel):
+        return [p for branch in network.branches for p in _paths(branch)]
+    return [[c for part in choice for c in part] for choice in product(*map(_paths, network.items))]
+
+
+# ── What it drives ──
+
+class Coil(PLCComponent):
+    coil: CoilType = CoilType.NORMAL
+
+
 class TimerConfig(BaseModel):
     type: TimerType = TimerType.TON
     preset: Optional[float] = None
-    name: str = "T0"
+    unit: Literal["s"] = "s"
+    name: str = "T0"  # address of the block
+    id: str = ""      # its name in the equations, e.g. TMR1
 
 
 class CounterConfig(BaseModel):
     type: CounterType = CounterType.CTU
     preset: int = 10
     name: str = "C0"
+    id: str = ""
+    reset: Optional[Network] = None  # feeds the input that sets the count back
 
 
 class LogicBlock(BaseModel):
@@ -73,17 +145,61 @@ class LogicBlock(BaseModel):
     interlock_conditions: list[str] = Field(default_factory=list)
 
 
+class Instruction(BaseModel):
+    """One of the original instructions."""
+    id: str
+    text: str
+
+
 class Rung(BaseModel):
+    id: str
     number: int
     description: str = ""
-    inputs: list[PLCComponent] = Field(default_factory=list)
-    outputs: list[PLCComponent] = Field(default_factory=list)
+    expression: str = ""  # the Boolean logic the rung is drawn from
+    network: Network
+    outputs: list[Coil]
     logic: LogicBlock
-    branches: list[list[PLCComponent]] = Field(default_factory=list)
-    # Branches are parallel to inputs[branch_start:]; earlier contacts stay in series with everything.
-    # With no contacts after branch_start, only the branches conduct.
-    branch_start: int = 0
     operations: list[str] = Field(default_factory=list)  # semantic IR operations this rung implements
+    instructions: list[Instruction] = Field(default_factory=list)  # the instructions those come from
+
+    @property
+    def contacts(self) -> list[Contact]:
+        reset = self.logic.counter.reset if self.logic.counter else None
+        return [*contacts(self.network), *(contacts(reset) if reset else ())]
+
+    # -- the network for readers that know a single level of branches --
+    #
+    # It conducts when inputs[:branch_start] conduct and either inputs[branch_start:] or any branch does.
+    # With no contacts after branch_start, only the branches conduct.
+
+    @computed_field
+    @property
+    def inputs(self) -> list[Contact]:
+        return self._flat[0]
+
+    @computed_field
+    @property
+    def branches(self) -> list[list[Contact]]:
+        return self._flat[1]
+
+    @computed_field
+    @property
+    def branch_start(self) -> int:
+        return self._flat[2]
+
+    @cached_property
+    def _flat(self) -> tuple[list[Contact], list[list[Contact]], int]:
+        items = self.network.items if isinstance(self.network, Series) else [self.network]
+        own = {o.name for o in self.outputs}
+
+        def seals(item) -> bool:
+            return isinstance(item, Contact) and item.name in own
+
+        start = next((i for i, item in enumerate(items) if not isinstance(item, Contact) or seals(item)), len(items))
+        first, *others = _paths(Series(items=items[start:]))
+        if first and seals(first[0]):  # held, but nothing starts it: the seal-in still counts as a branch
+            return items[:start], [first, *others], start
+        return items[:start] + first, others, start
 
 
 class ClarificationIssue(BaseModel):
@@ -94,6 +210,7 @@ class ClarificationIssue(BaseModel):
 
 class LadderProgram(BaseModel):
     title: str = "MAIN"
+    notation: str = NOTATION
     rungs: list[Rung] = Field(default_factory=list)
     all_inputs: list[PLCComponent] = Field(default_factory=list)
     all_outputs: list[PLCComponent] = Field(default_factory=list)

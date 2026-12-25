@@ -1,0 +1,279 @@
+"""Reads a ladder back from its equations, its rungs, its drawing or its SVG, and runs it like a PLC.
+
+Written against the formats alone, it shares no code with the generator, the layout or the
+checker. In a drawing, current simply flows along everything that touches.
+"""
+
+import re
+import xml.etree.ElementTree as ElementTree
+from collections import defaultdict
+from dataclasses import dataclass, field
+from typing import Callable
+
+from plc.pipeline import process_text
+from test_boolean_logic import value
+
+Signals = dict[str, bool]
+
+
+@dataclass
+class Rung:
+    coil: str
+    kind: str  # NORMAL, SET or RESET
+    feeds: list[Callable[[Signals], bool]]  # what arrives at the coil, or at the inputs of its block
+    block: tuple[str, float] | None = None  # type and preset of a timer or counter
+
+
+# ── From the logic and from the structured rungs ──
+
+def from_equations(result: dict) -> list[Rung]:
+    done = {e["timer"]["id"]: e["target"] for e in result["logic"] if e["timer"]}
+
+    def reader(tree):
+        return lambda on: value(tree, on | {timer: on.get(bit, False) for timer, bit in done.items()})
+
+    rungs = []
+    for e in result["logic"]:
+        block = e["timer"] or e["counter"]
+        reset = e["counter"] and e["counter"]["reset"]
+        rungs.append(Rung(e["target"], "NORMAL", [reader(e["condition"]), *([reader(reset)] if reset else [])],
+                          block and (block["type"], block["preset"])))
+    return rungs
+
+
+def conducts(network: dict, on: Signals) -> bool:
+    if network["kind"] == "CONTACT":
+        return on[network["name"]] == (network["contact"] == "NO")
+    if network["kind"] == "SERIES":
+        return all(conducts(i, on) for i in network["items"])
+    return any(conducts(b, on) for b in network["branches"])
+
+
+def from_rungs(result: dict) -> list[Rung]:
+    def reader(network):
+        return lambda on: conducts(network, on)
+
+    rungs = []
+    for r in result["program"]["rungs"]:
+        block = r["logic"]["timer"] or r["logic"]["counter"]
+        reset = block and block.get("reset")
+        coil, = r["outputs"]
+        rungs.append(Rung(coil["name"], coil["coil"].value, [reader(r["network"]), *([reader(reset)] if reset else [])],
+                          block and (block["type"].value, block["preset"])))
+    return rungs
+
+
+def notation(network: dict) -> str:
+    """`A [B | /C D]`: contacts in series follow each other, parallel branches stand in brackets."""
+    if network["kind"] == "CONTACT":
+        return ("/" if network["contact"] == "NC" else "") + network["name"]
+    if network["kind"] == "SERIES":
+        return " ".join(map(notation, network["items"]))
+    return "[" + " | ".join(map(notation, network["branches"])) + "]"
+
+
+# ── From a drawing ──
+
+Line = tuple[float, float, float, float]
+Point = tuple[float, float]
+
+
+def _touch(a: Line, b: Line) -> bool:
+    return all(max(min(a[i], a[i + 2]), min(b[i], b[i + 2])) <= min(max(a[i], a[i + 2]), max(b[i], b[i + 2]))
+               for i in (0, 1))
+
+
+class Circuit:
+    """Wires, and contacts that connect their two ends while they are closed."""
+
+    def __init__(self, wires: list[Line], contacts: list[tuple[Point, Point, str, str]]):
+        self.pieces: list[list[Line]] = []
+        for wire in wires:
+            touching = [p for p in self.pieces if any(_touch(wire, w) for w in p)]
+            self.pieces = [p for p in self.pieces if p not in touching] + [[wire, *sum(touching, [])]]
+        self.contacts = [(self.piece(left), self.piece(right), name, kind) for left, right, name, kind in contacts]
+
+    def piece(self, point: Point):
+        """Which connected piece of wire is at the point; a bare point counts as a piece of its own."""
+        return next((i for i, p in enumerate(self.pieces) if any(_touch((*point, *point), w) for w in p)), point)
+
+    def between(self, start: Point, goal: Point) -> Callable[[Signals], bool]:
+        start, goal = self.piece(start), self.piece(goal)
+
+        def flows(on: Signals) -> bool:
+            live = {start}
+            while True:
+                more = {end for a, b, name, kind in self.contacts if (a in live) != (b in live)
+                        and on[name] == (kind == "NO") for end in (a, b)} - live
+                if not more:
+                    return goal in live
+                live |= more
+        return flows
+
+
+def _seconds(text: str) -> float:
+    assert re.fullmatch(r"T#(\d+(ms|[dhms]))+", text), text
+    size = {"d": 86400, "h": 3600, "m": 60, "s": 1, "ms": 0.001}
+    return round(sum(int(n) * size[unit] for n, unit in re.findall(r"(\d+)(ms|[dhms])", text)), 6)
+
+
+def _preset(kind: str, text: str) -> float:
+    return int(text) if kind.startswith("CT") else _seconds(text)
+
+
+def from_drawing(diagram: dict) -> list[Rung]:
+    """The rungs as the elements show them: positions, names and symbols only."""
+    of = defaultdict(list)
+    for e in diagram["elements"]:
+        of[e["type"]].append(e)
+    if not of["coil"]:
+        return []
+    rail = next(e["x"] for e in of["rail"] if e["side"] == "left")
+    rungs = []
+    for coil in sorted(of["coil"], key=lambda e: e["y"]):
+        own = {kind: [e for e in found if e["rung"] == coil["rung"]] for kind, found in of.items()}
+        y = coil["lineY"]
+        circuit = Circuit(
+            [(w["x1"], w["y1"], w["x2"], w["y2"]) for w in own["wire"]] + [(r["x"], r["y1"], r["x"], r["y2"]) for r in of["rail"]],
+            [((c["x"], c["lineY"]), (c["x"] + c["width"], c["lineY"]), c["name"], c["contactType"]) for c in own.get("contact", [])])
+        blocks = own.get("timer", []) + own.get("counter", [])
+        if not blocks:
+            rungs.append(Rung(coil["name"], coil["coilType"], [circuit.between((rail, y), (coil["x"], y))]))
+            continue
+        block, = blocks
+        kind = block.get("timerType") or block.get("counterType")
+        left = [p for p in block["pins"] if p["side"] == "left"]
+        output, = [p for p in block["pins"] if p["name"] == "Q"]
+        assert circuit.piece((block["x"] + block["width"], output["y"])) == circuit.piece((coil["x"], y))
+        preset, = [p["value"] for p in left if p["value"]]
+        rungs.append(Rung(coil["name"], coil["coilType"],
+                          [circuit.between((rail, p["y"]), (block["x"], p["y"])) for p in left if p["wired"]],
+                          (kind, _preset(kind, preset))))
+    return rungs
+
+
+def from_svg(svg: str) -> list[Rung]:
+    """The rungs as the browser shows them: lines, slashes, letters and texts."""
+    root = ElementTree.fromstring(re.sub(r"\sxmlns=\"[^\"]*\"", "", svg))
+
+    def lines(element, css):
+        return [tuple(float(e.get(k)) for k in ("x1", "y1", "x2", "y2")) for e in element.iter("line") if e.get("class") == css]
+
+    def texts(element, css):
+        return ["".join(e.itertext()) for e in element.iter("text") if css in (e.get("class") or "").split()]
+
+    groups = [g for g in root.iter("g") if g.find("title") is not None]
+    contacts = []
+    for g in groups:
+        bars = sorted(lines(g, "contact"))
+        if bars:
+            (left, top, _, bottom), (right, *_) = bars
+            y = (top + bottom) / 2
+            contacts.append(((left, y), (right, y), *texts(g, "name"), "NC" if lines(g, "slash") else "NO"))
+    circuit = Circuit(lines(root, "wire") + lines(root, "rail"), contacts)
+    rail = min(x for x, *_ in lines(root, "rail"))
+
+    blocks = []
+    for g in [g for g in groups if g.find("rect") is not None]:
+        x, y, width = (float(g.find("rect").get(k)) for k in ("x", "y", "width"))
+        left = sorted((y1, x2) for _, y1, x2, _ in lines(g, "wire") if x2 == x)
+        (output, *_), = [w for w in lines(g, "wire") if w[0] == x + width]
+        preset, = ["".join(e.itertext()) for e in g.iter("text") if e.get("class") == "end" and float(e.get("x")) < x]
+        kind, = texts(g, "kind")
+        blocks.append(([(x2, y1) for y1, x2 in left], (output, left[0][0]), (kind, _preset(kind, preset))))
+
+    rungs = []
+    for g in sorted([g for g in groups if g.find("path") is not None], key=lambda g: lines(g, "wire")[0][1]):
+        (_, y, end, _), _ = sorted(lines(g, "wire"))
+        kind = {"": "NORMAL", "S": "SET", "R": "RESET"}["".join(texts(g, "letter"))]
+        name, = texts(g, "name")
+        block = next((b for b in blocks if circuit.piece(b[1]) == circuit.piece((end, y))), None)
+        goals = block[0] if block else [(end, y)]
+        rungs.append(Rung(name, kind, [circuit.between((rail, at[1]), at) for at in goals], block and block[2]))
+    return rungs
+
+
+# ── Running it ──
+
+@dataclass
+class _Block:
+    """IEC 61131-3 timers and counters."""
+    kind: str
+    preset: float
+    elapsed: float = 0.0
+    count: int = 0
+    before: bool = False
+    running: bool = False
+
+    def scan(self, inputs: list[bool], dt: float) -> bool:
+        power, reset = inputs[0], inputs[1:] == [True]
+        rising, self.before = power and not self.before, power
+        if self.kind == "CTU":
+            self.count = 0 if reset else self.count + rising
+            return self.count >= self.preset
+        if self.kind == "TON":
+            self.elapsed = self.elapsed + dt if power else 0.0
+            return power and self._reached
+        if self.kind == "TOF":
+            self.elapsed = 0.0 if power else self.elapsed + dt
+            self.running = power or (self.running and not self._reached)
+            return self.running
+        assert self.kind == "TP"
+        if rising and not self.running:
+            self.running, self.elapsed = True, 0.0
+        elif self.running:
+            self.elapsed += dt
+            self.running = not self._reached
+        return self.running
+
+    @property
+    def _reached(self) -> bool:
+        return self.elapsed >= self.preset - 1e-9
+
+
+@dataclass
+class Plc:
+    rungs: list[Rung]
+    on: Signals = field(default_factory=lambda: defaultdict(bool))
+
+    def __post_init__(self):
+        self.blocks = [_Block(*r.block) if r.block else None for r in self.rungs]
+
+    def scan(self, dt: float = 0.0) -> None:
+        for rung, block in zip(self.rungs, self.blocks):
+            inputs = [f(self.on) for f in rung.feeds]
+            power = block.scan(inputs, dt) if block else inputs[0]
+            if rung.kind == "NORMAL":
+                self.on[rung.coil] = power
+            elif power:
+                self.on[rung.coil] = rung.kind == "SET"
+
+
+class Program:
+    """One instruction as equations, rungs and drawing, run side by side. All must agree after every scan."""
+
+    def __init__(self, text: str, latching: str = "SEAL_IN"):
+        self.result = process_text(text, latching)
+        self.outputs = {o["name"] for o in self.result["program"]["all_outputs"]}
+        self.plcs = {"equations": Plc(from_equations(self.result)), "rungs": Plc(from_rungs(self.result)),
+                     "drawing": Plc(from_drawing(self.result["diagram"]))}
+
+    def _scan(self, dt: float) -> None:
+        states = {}
+        for name, plc in self.plcs.items():
+            plc.scan(dt)
+            states[name] = {n for n, on in plc.on.items() if on}
+        assert len(set(map(frozenset, states.values()))) == 1, states
+
+    def run(self, seconds: float = 0.0, **signals: bool) -> set[str]:
+        """Change inputs, let the program settle and time pass. Returns the outputs that are on."""
+        for plc in self.plcs.values():
+            plc.on.update(signals)
+        for dt in [0.0] * 4 + [0.1] * round(seconds * 10):
+            self._scan(dt)
+        on = self.plcs["drawing"].on
+        return {o for o in self.outputs if on[o]}
+
+    def press(self, button: str) -> set[str]:
+        self.run(**{button: True})
+        return self.run(**{button: False})

@@ -366,7 +366,7 @@ def test_problem_with_one_device_does_not_block_an_unrelated_one():
 
 @pytest.mark.parametrize("text", [
     "Start the motor 5 seconds after Start is pressed. Stop the motor 10 seconds after Stop is pressed.",
-    "Count 10 pieces with Sensor 1 then turn on the lamp. Reset the counter when the reset button is pressed.",
+    "Count down 10 pieces with Sensor 1 then turn on the lamp.",
 ])
 def test_logic_the_rungs_cannot_express_is_refused_not_approximated(text):
     result = process_text(text)

@@ -185,7 +185,7 @@ def find_timer(text: str) -> ParsedTimer | None:
     normalized = _normalize_number_words_for_time(text)
 
     for synonym, canonical in TIMER_LOOKUP:
-        if re.search(r"\b" + re.escape(synonym) + r"\b", normalized):
+        if re.search(r"\b" + re.escape(synonym).replace(r"\ ", r"[\s-]") + r"\b", normalized):  # also "off-delay"
             preset = _extract_time_value(normalized)
             return ParsedTimer(timer_type=canonical, preset=preset)
 

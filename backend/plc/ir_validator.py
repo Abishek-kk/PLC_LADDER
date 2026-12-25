@@ -6,8 +6,8 @@ import math
 from collections import Counter as Tally
 from dataclasses import dataclass, field
 
-from .boolean_engine import Equation, build_equations, unsupported_devices
-from .boolean_validator import check_equations, impossible
+from .boolean_engine import Equation, Role, build_equations, unsupported_devices
+from .boolean_validator import check_equations, impossible, outputs_using
 from .ir import ClarificationIssue
 from .ir_builder import describe_trigger, device_role, is_abort, relationship_graph, same_trigger
 from .sequence_engine import Implementation, SequenceReport, plan_sequences
@@ -36,7 +36,9 @@ class IRReport:
         self.issues.append(ClarificationIssue(message=message, severity="error", suggestion=suggestion))
 
     def warn(self, message: str, suggestion: str = "") -> None:
-        self.issues.append(ClarificationIssue(message=message, severity="warning", suggestion=suggestion))
+        issue = ClarificationIssue(message=message, severity="warning", suggestion=suggestion)
+        if issue not in self.issues:
+            self.issues.append(issue)
 
     def withhold(self, device: str, reason: str, suggestion: str = "") -> None:
         if device not in self.withheld:
@@ -282,6 +284,17 @@ def _check_logic(ir: ProgramIR, report: IRReport) -> None:
     report.equations = equations
     for message, suggestion in logic.warnings:
         report.warn(message, suggestion)
+
+
+def withhold_rungs(ir: ProgramIR, report: IRReport, faults: dict[str, str]) -> None:
+    """Take out every output that depends on a wrongly drawn rung, given as output or bit -> reason."""
+    every_output = [e.target for e in report.equations if e.role == Role.OUTPUT]
+    for target, reason in faults.items():
+        for device in outputs_using(target, report.equations) or every_output:
+            report.withhold(device, reason if device == target else f"it needs the rung of {target}, but {reason}",
+                            "This is a fault in the ladder generator, not in your instructions.")
+    _withhold_dependents(ir, report)
+    _check_logic(ir, report)
 
 
 def _withhold_dependents(ir: ProgramIR, report: IRReport) -> None:

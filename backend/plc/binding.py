@@ -365,8 +365,8 @@ class _Binder:
         commands = self._resolve_triggers(owned, delays)
         commands = self._fallback_commands(commands, owned, delays)
         self._attach_implicit(commands)
-        self._attach_counter(commands)
         self._check_unread(commands)
+        self._attach_counter(commands)
         self._note_assumed_states(commands)
         words = [m for p in LATCHING_PATTERNS for m in re.finditer(p, self.text)]
         about_condition = bool(words) and all(
@@ -1110,10 +1110,13 @@ class _Binder:
     def _attach_counter(self, commands: list[Command]) -> None:
         if not self.inst.counter:
             return
-        for c in commands:
-            if c.action == ActionType.TURN_ON:
-                c.counted = True
-                return
+        starts = [c for c in commands if c.action == ActionType.TURN_ON]
+        if starts:
+            starts[0].counted = True
+        follows = [t for c in commands if c.action != ActionType.RESET for t in c.targets]
+        if self.inst.counter.preset is not None and not (starts and len(follows) == 1):
+            # Anything else would act on the first piece instead of the last one.
+            self.problems.append(f"The count of {self.inst.counter.preset} can only be used to switch on one device.")
 
     # -- completeness --------------------------------------------------
 

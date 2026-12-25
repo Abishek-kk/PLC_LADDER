@@ -3,7 +3,7 @@ import { Waves, Cpu, Zap } from 'lucide-react';
 import AudioUpload from './components/AudioUpload';
 import VoiceRecorder from './components/VoiceRecorder';
 import TranscriptionResult from './components/TranscriptionResult';
-import LadderDiagram from './components/LadderDiagram';
+import LadderDiagram, { type DiagramData } from './components/LadderDiagram';
 import ComponentsPanel from './components/ComponentsPanel';
 import ValidationPanel from './components/ValidationPanel';
 
@@ -28,14 +28,8 @@ interface LadderResult {
     all_outputs: { name: string; type: string; contact: string; address: string; description: string }[];
     issues: { message: string; severity: string; suggestion: string }[];
   };
-  diagram: {
-    elements: unknown[];
-    rungs: { number: number; y: number; height: number }[];
-    width: number;
-    height: number;
-    railX: number;
-    rightRailX: number;
-  };
+  diagram: DiagramData;
+  ladder_validation?: { checked_rungs: number };
   parsed_sentences: {
     original: string;
     inputs: { name: string; original: string }[];
@@ -295,13 +289,13 @@ export default function App() {
 
             {/* Components */}
             <ComponentsPanel
-              inputs={ladderResult.program.all_inputs}
+              inputs={ladderResult.program.all_inputs.filter((c) => c.type === 'DIGITAL_INPUT')}
               outputs={ladderResult.program.all_outputs}
               parsedSentences={ladderResult.parsed_sentences}
             />
 
             {/* Diagram */}
-            <LadderDiagram diagram={ladderResult.diagram as never} />
+            <LadderDiagram diagram={ladderResult.diagram} checkedRungs={ladderResult.ladder_validation?.checked_rungs} />
           </div>
         )}
       </main>
