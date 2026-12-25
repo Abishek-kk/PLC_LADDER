@@ -650,9 +650,8 @@ class _Planner:
         by_sensor = bool(start_inputs) and not any("BUTTON" in d for c in start_inputs for d in self._devices_of(c))
 
         if ControlKind.REPEAT in kinds and needs_memory and not (by_sensor and not last.on):
-            target = next((i for i, d in enumerate(drafts[:-2]) if set(d.on) == set(last.on)), None)
-            if target is None and not last.on:
-                target = 0
+            # With everything off at its end, the cycle begins again at its first step, not at a pause in the middle of it.
+            target = next((i for i, d in enumerate(drafts[:-2]) if set(d.on) == set(last.on)), None) if last.on else 0
             if target is None:
                 raise _Impossible(f"the cycle should repeat, but nothing ends its last step "
                                   f"({_names(last.on)} stays on).", "Say how long the last step lasts or what ends it.")
@@ -781,9 +780,9 @@ class _Planner:
 
     def _report_start_and_stop(self, plan: SequencePlan, stops: list[Operation], drafts: list[_Draft]) -> None:
         if not plan.start:
-            self.report.warn(
-                f"No start command was given for the sequence of {_names(plan.outputs)}: it runs once as soon as the "
-                "PLC starts.", "Say what starts it, e.g. 'when Start is pressed'.")
+            runs = "begins as soon as the PLC starts, and then repeats" if plan.repeat == Repeat.CONTINUOUS else "runs once as soon as the PLC starts"
+            self.report.warn(f"No start command was given for the sequence of {_names(plan.outputs)}: it {runs}.",
+                             "Say what starts it, e.g. 'when Start is pressed'.")
         if plan.runs_while:
             follower = next(d for d in drafts if d.operations).operations[0].target
             self.report.warn(

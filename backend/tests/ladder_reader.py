@@ -261,6 +261,42 @@ class Plc:
                 self.on[rung.coil] = rung.kind == "SET"
 
 
+SCAN = 0.02  # seconds between two scans of a time plan, as in a real PLC
+
+
+@dataclass
+class Timeline:
+    """When every output was on, as (from, to) in seconds after the beginning of the plan."""
+    on: dict[str, list[tuple[float, float]]]
+
+    def __getitem__(self, output: str) -> list[tuple[float, float]]:
+        return self.on[output]
+
+    @classmethod
+    def of(cls, scan: Callable[[float, Signals], set[str]], outputs: set[str], seconds: float, signals: dict[str, list[tuple[float, float]]]) -> "Timeline":
+        """Plays a time plan. `scan` runs one scan, so many seconds after the last one and with these inputs, and returns the outputs that are on."""
+        on: dict[str, list[list[float]]] = {o: [] for o in outputs}
+        running: set[str] = set()
+        for tick in range(round(seconds / SCAN) + 1):
+            time = round(tick * SCAN, 3)
+            now = scan(SCAN if tick else 0.0, {name: any(a <= time < b for a, b in spans) for name, spans in signals.items()}) & outputs
+            for o in now - running:
+                on[o].append([time, time])
+            for o in now | running:
+                on[o][-1][1] = time
+            running = now
+        return cls({o: [(a, b) for a, b in spans] for o, spans in on.items()})
+
+    def at(self, time: float) -> set[str]:
+        return {o for o, spans in self.on.items() if any(a <= time < b for a, b in spans)}
+
+    def is_like(self, slack: float = 0.5, **expected: list[tuple[float, float]]) -> bool:
+        """Whether every output was on at these times and at no other. A few scans pass between a signal and its effect."""
+        return set(expected) == set(self.on) and all(
+            len(spans) == len(self.on[o]) and all(abs(x - y) <= slack for a, b in zip(spans, self.on[o]) for x, y in zip(a, b))
+            for o, spans in expected.items())
+
+
 class Program:
     """One instruction as equations, rungs and drawing, run side by side. All must agree after every scan."""
 
@@ -289,6 +325,13 @@ class Program:
     def press(self, button: str) -> set[str]:
         self.run(**{button: True})
         return self.run(**{button: False})
+
+    def play(self, seconds: float, **signals: list[tuple[float, float]]) -> Timeline:
+        """Plays a time plan, scan by scan: `SENSOR_1=[(3, 4)]` is on from 3 s to 4 s, and `START_BUTTON=[(0, 0.5)]` is a press.
+
+        Returns when every output was on. An input that is not named keeps its state.
+        """
+        return Timeline.of(lambda dt, on: self.scan(dt, **on)[1], self.outputs, seconds, signals)
 
     def block(self, block_id: str) -> dict:
         """The entry of a timer or counter in the table of the result."""

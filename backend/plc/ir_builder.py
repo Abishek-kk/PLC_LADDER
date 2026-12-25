@@ -13,6 +13,7 @@ from .dictionary import ABORT_INPUTS, INPUTS, MOMENTARY_PATTERNS, OUTPUTS
 from .durations import asks_for_pause, is_wait
 from .expressions import all_of, negate, paths, satisfying_values, to_text
 from .ir import CounterType, TimerType
+from .lights import is_light
 from .memory_grammar import is_retentive, read_rule
 from .parser import ParsedInstruction, named_outputs
 from .program_ir import (
@@ -38,8 +39,6 @@ _REPEAT = re.compile(
     r"|\bwait\s+for\s+the\s+next\b|\bcontinuous\s+cycle\b|\bcycle\s+continuously\b")
 # Not in a sentence that counts: "decrease the count for every product" only says what is counted.
 _EACH_PRODUCT = re.compile(r"\bfor\s+(?:each|every|the\s+next)\s+(?:product|part|object|item|piece|cycle)\b")
-_LAMP_COLOUR = re.compile(
-    r"\b(red|green|yellow|amber|orange|blue|white)\s+(?:(?:indicator|signal|pilot|warning)\s+)?(?:light|lamp|led|indicator)\b(?!\s*\d)")
 # An instruction that continues the one before it: "then ...", "after 5 seconds, ...".
 _NEXT_STEP = re.compile(r"\s*(?:and\s+)?(?:then|next|after\s+(?:that|this)|afterwards?|finally|lastly"
                         r"|(?:after|for|wait)\s+(?:another\s+)?[\d.]+\s*(?:s|m|h|seconds?|minutes?|hours?|ms|milliseconds?))\b", re.I)
@@ -67,9 +66,17 @@ def split_device_id(device_id: str) -> tuple[str, int | None]:
 
 def device_role(device_id: str) -> DeviceRole | None:
     base = split_device_id(device_id)[0]
-    if base in _OUTPUT_TYPES:
+    if base in _OUTPUT_TYPES or is_light(device_id):
         return DeviceRole.OUTPUT
     return DeviceRole.INPUT if base in _INPUT_TYPES else None
+
+
+def _no_sensor(noun: str) -> str:
+    """'Count each filled bottle': what is counted is known, but not what detects it."""
+    noun = noun or "product"
+    if noun in ("press", "activation", "signal", "pulse", "detection", "cycle"):
+        return f"Nothing says what counts each {noun}. Say for example 'After Start has been pressed 3 times'."
+    return f"The sensor that detects each {noun} is missing. Name it, e.g. 'Count every {noun} detected by the {noun} sensor'."
 
 
 def uses_stop_device(ir: ProgramIR, op: Operation) -> bool:
@@ -186,7 +193,6 @@ class _Builder:
 
         self._add_unused_counters()
         self._refuse_pauses()
-        self._check_lamp_colours()
         self._apply_holds()
         for inst in inferred_holds:
             targets = [e.canonical for e in named_outputs(inst)]
@@ -223,17 +229,6 @@ class _Builder:
                 statement=statement, devices=timed,
                 reason=f"'{words}': the timers of the standard (TON, TOF, TP) cannot pause and go on later. That needs a retentive "
                        "timer, which is a block of a certain PLC, and no PLC has been chosen."))
-
-    def _check_lamp_colours(self) -> None:
-        """'the green light' and 'the red light' are two devices, but have one name unless they are numbered."""
-        found: dict[str, str] = {}
-        for s in self.ir.statements:
-            for m in _LAMP_COLOUR.finditer(s.text.lower()):
-                found.setdefault(m.group(1), s.id)
-        if len(found) > 1 and self.ir.device("INDICATOR_LAMP"):
-            self.ir.unresolved.append(Unresolved(
-                statement=list(found.values())[1], devices=["INDICATOR_LAMP"],
-                reason=f"The {' and the '.join(found)} light cannot be told apart. Call them Lamp 1 and Lamp 2."))
 
     # -- counting ------------------------------------------------------
 
@@ -300,7 +295,7 @@ class _Builder:
             problem(counted.problem)
             return None
         if not counted.facts:
-            problem(f"Nothing says what counts the {things}. Add for example 'Count every {count.noun or 'product'} detected by Sensor 1'.")
+            problem(_no_sensor(count.noun or counted.noun))
             return None
         number = count.number
         if counted.down:
@@ -343,7 +338,7 @@ class _Builder:
             if k.problem:
                 reason = k.problem
             elif not k.facts:
-                reason = "Nothing says what is counted. Name the sensor, e.g. 'Count every product detected by Sensor 1'."
+                reason = _no_sensor(k.noun)
             elif k.number is None:
                 reason = ("A count-down needs a number to begin with. Say for example 'Start with a count of 10'." if k.down else
                           "The counter has no target count. Say what should happen after how many, e.g. 'After 10 products, stop the conveyor'.")

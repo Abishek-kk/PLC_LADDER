@@ -60,6 +60,7 @@ class ParsedInstruction:
     earlier_output: str = ""  # of the step before "after 5 seconds, ... if Sensor 1 is active": what the delay may count from
     is_sequence_step: bool = False
     sources: list[tuple[int, str]] = field(default_factory=list)  # (order, text) of merged sentences
+    notes: list[str] = field(default_factory=list)  # what was concluded from other sentences, to be told to the user
 
 
 _WORD_NUMBERS: dict[str, str] = {

@@ -6,13 +6,14 @@ from __future__ import annotations
 from .preprocessor import preprocess
 from .parser import parse_compound_instruction, ParsedInstruction, ParsedEntity
 from .ir import ClarificationIssue, ComponentType, LadderProgram, LatchStyle, PLCComponent, PowerUp, Rung
-from .program_ir import DeviceRole, ProgramIR
+from .program_ir import DeviceRole, ProgramIR, Unresolved
 from .binding import WHOLE_PROCESS
 from .context_engine import enrich_instructions
 from .counting import mentions_counting
 from .durations import begins_with_delay, is_wait
 from .ir_builder import build_ir, relationship_graph
 from .ir_validator import IRReport, validate_ir, withhold_rungs
+from .lights import tell_lights_apart
 from .logic_engine import assign_addresses, draw_rungs
 from .ladder_generator import generate_diagram
 from .ladder_validator import check_ladder
@@ -41,15 +42,18 @@ def process_text(text: str, latching: LatchStyle | str = LatchStyle.SEAL_IN,
             "parsed_sentences": [],
         }
 
+    lights = tell_lights_apart(sentences)
     all_parsed: list[ParsedInstruction] = []
-    for sentence in sentences:
+    unclear: list[Unresolved] = []
+    for i, sentence in enumerate(lights.sentences):
+        unclear += [Unresolved(statement=f"S{len(all_parsed) + 1}", reason=reason) for at, reason in lights.problems if at == i]
         parsed = parse_compound_instruction(sentence)
         all_parsed.extend(parsed)
 
     all_parsed = enrich_instructions(all_parsed)
     all_parsed = _merge_timer_sequences(all_parsed)
 
-    ir = build_ir(all_parsed)
+    ir = lights.restore(build_ir(all_parsed), unclear)
     report = validate_ir(ir, PowerUp(power_up))
     sequences = report.sequences.plans
     program, diagram = _checked_ladder(ir, report, LatchStyle(latching))
@@ -60,9 +64,9 @@ def process_text(text: str, latching: LatchStyle | str = LatchStyle.SEAL_IN,
     for p in all_parsed:
         reasons = [u.reason for u in ir.unresolved if u.statement in {f"S{order}" for order, _ in p.sources}]
         parsed_info.append({
-            "original": p.original,
-            "inputs": [{"name": e.canonical, "original": e.original} for e in p.inputs],
-            "outputs": [{"name": e.canonical, "original": e.original} for e in p.outputs],
+            "original": lights.say(p.original),
+            "inputs": [{"name": lights.say(e.canonical), "original": lights.say(e.original)} for e in p.inputs],
+            "outputs": [{"name": lights.say(e.canonical), "original": lights.say(e.original)} for e in p.outputs],
             "actions": [{"type": a.action_type, "original": a.original} for a in p.actions],
             "logic_operators": p.logic_operators,
             "is_ambiguous": bool(reasons),
@@ -258,6 +262,7 @@ def _absorb_into(target: ParsedInstruction, source: ParsedInstruction) -> None:
         target.depends_on_output = source.depends_on_output
         target.depends_on_contact = source.depends_on_contact
 
+    target.notes += source.notes
     target.sources = sorted(target.sources + source.sources)
     target.execution_order = target.sources[0][0]
     target.original = ". ".join(text for _, text in target.sources)

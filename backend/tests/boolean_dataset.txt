@@ -213,7 +213,7 @@ When Reset is pressed, turn off the alarm. When Sensor 1 is active, turn on the 
 Stop the conveyor when either limit switch 1 or limit switch 2 is pressed. Start it when Start is pressed and keep it running. => CONVEYOR = (START or CONVEYOR) and not LIMIT_SWITCH_1 and not LIMIT_SWITCH_2
 Start the motor when Start is pressed and the emergency stop is healthy. => MOTOR = START and not ESTOP
 Turn on the lamp when no motor is running. Run Motor 1 when Sensor 1 is active. Run Motor 2 when Sensor 2 is active. => REFUSE
-Turn on the green light when the motor is running and the red light when it is stopped. Start the motor when Start is pressed. => REFUSE
+Turn on the green light when the motor is running and the red light when it is stopped. Start the motor when Start is pressed. => GREEN_LIGHT = MOTOR; RED_LIGHT = not MOTOR; MOTOR = START
 Start Motor 1 when Sensor 1 turns on, and stop it when Sensor 1 turns off. => M1 = S1
 When Sensor 1 is blocked and Sensor 2 is clear, run the conveyor. => CONVEYOR = S1 and not S2
 Energize the solenoid valve if Sensor 1 is true and Sensor 2 is false. => SOLENOID = S1 and not S2

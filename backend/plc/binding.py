@@ -17,6 +17,7 @@ from .counting import (
 from .dictionary import (
     ACTIONS_START, ACTIONS_STOP, DEVICE_VERBS, FAULT_INPUTS, INPUT_LOOKUP, LATCHING_PATTERNS, OUTPUT_LOOKUP,
 )
+from .detection import unnamed, what_is_missing
 from .durations import Duration, Quantity, find_durations
 from .expressions import Device, FALSE, paths, substitute, to_text
 from .parser import ParsedInstruction, button_words, find_entities, find_timer
@@ -147,6 +148,7 @@ _COMPLETED_WORDS = {"finished", "finishes", "finish", "completed", "completes", 
 _EVENT_WORDS = {"stopped", "stops", "stop", "started", "starts", "start"} | _COMPLETED_WORDS
 _HAPPENS = re.compile(r"\b(?:turns?|turned|switche[sd]|goes|gone|gets?|becomes?|release[sd]|cleare?[sd]|deactivate[sd]|loses|lost|stops|stopped|"
                       r"opens|closes|no\s+longer)\b")  # whole words: a "limit switch" does not happen
+_IS_STOPPED = re.compile(r"\b(?:is|are)\s+stopped\s*$")
 _BECOMES = re.compile(r"\b(?:turns?|switches|goes|becomes?|gets?)\b")
 _IS = re.compile(r"\b(?:is|are|was|were|been|being|remains?|stays?|does|do|did)\b")
 _IS_DONE = re.compile(r"\b(?:triggered|tripped|activated|detected|pressed|pushed|hit|clicked|reached)\b")  # "is triggered": it happens
@@ -233,11 +235,16 @@ _ONCE_ON = re.compile(r"\s+(?:(?:i|you|we|the\s+operator)\s+)?(?:lets?|letting)\
 _LET_GO = re.compile(r"\s+(?:(?:is|has\s+been|gets)\s+)(?:released|let\s+go|no\s+longer\s+(?:pressed|held))\b")
 # "a product is detected by | Sensor 1", "there is no object at | Sensor 1"
 _DETECTED_BY = re.compile(
-    r"\b(?:there\s+is\s+)?(?P<amount>no|a|an|any)\s+(?!(?:and|or|rising|falling|positive|negative)\b)[a-z-]+\s+"
-    r"(?:is\s+)?(?:(?:present|detected|seen|sensed)\s+)?(?:at|by|in\s+front\s+of)\s+(?:the\s+)?$")
+    r"\b(?:(?:there\s+(?:is|are)\s+)?(?:(?P<amount>no|a|an|any)\s+(?!(?:and|or|rising|falling|positive|negative)\b)[a-z-]+|(?P<nothing>nothing))\s+"
+    r"(?:(?:is|are|has\s+been|have\s+been)\s+)?(?:(?P<not>not\s+)?(?:present|detected|seen|sensed)\s+)?"
+    # without "a" only if "detected" is said: "bottles are not detected by | Sensor 1"
+    r"|(?!(?:when|whenever|if|once|until|unless|while|after|and|or|it|they|sensor|that|which)\b)[a-z-]+\s+(?:is|are|has\s+been|have\s+been)\s+"
+    r"(?P<not_either>not\s+)?(?:detected|seen|sensed)\s+)(?:at|by|in\s+front\s+of)\s+(?:the\s+)?(?:(?!the\b)[a-z]+\s+)?$")
 # "detects | a box", "detects | no product"
-_DETECTED = re.compile(r"\s+(?:(?P<none>no|nothing)|a|an|any|the)\b(?:\s+(?!(?:and|or|but|when|if|then)\b)[a-z-]+"
+_DETECTED = re.compile(r"\s+(?:(?P<none>no|nothing)|a|an|any|the)\b(?:\s+(?!(?:and|or|but|when|if|then|for)\b)[a-z-]+"
                        r"(?:\s+[a-z-]+(?=\s*(?:[,.)]|$|\b(?:and|or|but)\b)))?)?")
+# "no bottle is detected for 20 seconds": something can only be missing for that long, so the time belongs to the condition.
+_NOTHING_SEEN = re.compile(r"\b(?:no|nothing|not)\b.*\b(?:detect|seen?|sensed?|present)|\bthere\s+is\s+no\b|\b(?:detects?|sees?|senses?)\s+(?:no|nothing)\b")
 _UNKNOWN_QUANTITY = re.compile(r"\b(?:number|most|some|several|majority|half|many|few)\s+of\b")
 _ONLY_THIS = re.compile(r"\bonly\s+(?:the\s+)?$")  # "when only Sensor 1 is active": which others must be off?
 _NEGATION = re.compile(r"\b(?:not|no|none|neither|nor|never|nothing|without|except|unless)\b")
@@ -463,7 +470,7 @@ class _Binder:
         self.gates: list[_Mention] = []  # conditions that a delay does not begin with, see `_divide`
         self.held_fact: Fact | None = None
         self.assumed_states: dict[str, str] = {}
-        self.reading_notes: list[str] = []
+        self.reading_notes: list[str] = list(inst.notes)
         self.unclaimed: list[str] = []
         self.questions: list[tuple[str, list[str]]] = []
 
@@ -485,6 +492,7 @@ class _Binder:
         commands = self._fallback_commands(commands, owned, delays)
         self._attach_implicit(commands)
         commands = self._apply_gates(commands)
+        self._read_shown_states(commands)
         self._check_unread(commands)
         self._check_counts(commands)
         self._note_assumed_states(commands)
@@ -652,7 +660,8 @@ class _Binder:
                 self._set_fact(m, predicate, gerund if governed else None, previous if linked else None, ellipsis)
                 if detected:
                     m.has_predicate = True
-                    if detected.group("amount") == "no":
+                    denied = bool(detected.group("not") or detected.group("not_either"))
+                    if denied != bool(detected.group("nothing") or detected.group("amount") == "no"):
                         m.fact = replace(m.fact, state=SignalState.OFF)
                 previous = m
 
@@ -810,6 +819,13 @@ class _Binder:
             f"'{self.text[m.start:m.end]}' was read as {m.devices[0]} being {'OFF' if off else 'ON'}.")
         return off
 
+    def _read_shown_states(self, commands: list[Command]) -> None:
+        """'Turn on the lamp when the motor is stopped': a light shows a state. For a motor it would be the moment of the stop."""
+        held = {d for h in self.holds for d in h.targets}  # "... and keep it on": it remembers that the motor has stopped
+        for c in [c for c in commands if c.action == ActionType.TURN_ON and _is_lamp(c.targets) and not c.delay and not self.durations
+                  and not held & set(c.targets)]:
+            c.trigger = [[replace(f, transition=False) if f.transition and _IS_STOPPED.search(f.text) else f for f in a] for a in c.trigger]
+
     def _note_assumed_states(self, commands: list[Command]) -> None:
         for c in commands:
             used = {f.device for alternative in c.trigger + c.awaited for f in alternative}
@@ -823,6 +839,9 @@ class _Binder:
                 continue
             if m.group() == "it" and re.match(r"\s+(?:\w+\s+)?by\s+\w+ing\b", self.text[m.end():]):
                 continue  # "ends it early by stopping the pump": the run, not a device
+            if m.group() == "it" and (shown := self._shown_again(mentions, m)):
+                mentions.append(shown)
+                continue
             earlier = [x for x in mentions if x.end <= m.start() and not x.fact and not x.is_input]
             if m.group() == "both":
                 named = {d for x in mentions for d in x.devices}
@@ -838,6 +857,25 @@ class _Binder:
             if devices:
                 mentions.append(_Mention(m.start(), m.end(), list(dict.fromkeys(devices)), False))
         mentions.sort(key=lambda x: x.start)
+
+    def _shown_again(self, mentions: list[_Mention], it: re.Match) -> _Mention | None:
+        """'Lamp 1 when the motor is running and Lamp 2 when it is stopped': "it" is the motor, whose states the two lights show.
+
+        Only for lights: each of them does nothing but show a state, so "it" cannot be about anything else.
+        """
+        before = sorted([x for x in mentions if x.end <= it.start()], key=lambda x: x.start)
+        if len(before) < 3 or not (before[-2].fact and before[-2].has_predicate) or before[-2].count or not all(
+                x.fact is None and _is_lamp(x.devices) for x in (before[-3], before[-1])):
+            return None
+        subject, light = before[-2], before[-1]
+        marker = re.fullmatch(r"\s+(when(?:ever)?|if|while)\s+", self.text[light.end:it.start()])
+        predicate = (_PREDICATE if subject.is_input else _OUTPUT_PREDICATE).match(self.text, it.end())
+        if not marker or not predicate or not re.search(r"\b(?:and|but|while)\b", self.text[subject.end:light.start]):
+            return None
+        again = _Mention(it.start(), it.end(), list(subject.devices), subject.is_input, marker=marker.group(1),
+                         clause_start=light.end + marker.start(1))
+        self._set_fact(again, predicate, None)
+        return again
 
     # -- commands and holds --------------------------------------------
 
@@ -1216,7 +1254,9 @@ class _Binder:
             r"\s*(?:for(?:\s+(?:at\s+least|longer\s+than|more\s+than|over))?|(?:longer|more)\s+than)\s*", self.text[f.end:d.start])), None)
 
     def _is_measured(self, m: _Mention, start: int) -> bool:
-        return bool(re.search(r"\b(?:been|stays?|remains?|held)\b", self.text[m.start:m.end]) or self.text[m.end:start].strip() != "for")
+        words = self.text[m.start:m.end]
+        return bool(re.search(r"\b(?:been|stays?|remains?|held)\b", words) or self.text[m.end:start].strip() != "for"
+                    or _NOTHING_SEEN.search(words))
 
     def _assign_delays(self, run_ons: dict[Command, Duration]) -> dict:
         delays: dict = {v: Delay(d.seconds, "TON", self.text[d.start:d.end], d.given, d.start) for v, d in run_ons.items()}
@@ -1748,8 +1788,17 @@ class _Binder:
                 problem = f"The condition '{clause}' does not refer to a known device."
                 if not any(re.search(r"does not refer to a known", p) and p.split("'")[1] in clause for p in self.problems):
                     self.problems.append(problem)
+        nobody = unnamed(self.text)
+        if nobody and not any(f.start < nobody.end() and nobody.start() < f.end for f in self.facts):
+            after = next((self.text[d.start:d.end] for d in self.durations if self.text[nobody.end():d.start].strip() == "for"), None)
+            follows = (f"The duration '{after}' is stated but its role is unclear.", f"The condition '{nobody.group()}' does not refer to a known device.")
+            self.problems = [what_is_missing(self.text), *[p for p in self.problems if p not in follows]]
         for c in commands:
             c.notes += [n for n in self.reading_notes if n not in c.notes]
+
+
+def _is_lamp(devices: list[str]) -> bool:
+    return bool(devices) and all(re.fullmatch(r"INDICATOR_LAMP(?:_\d+)?", d) for d in devices)
 
 
 def _conjoin(a: FactTrigger, b: FactTrigger) -> FactTrigger:

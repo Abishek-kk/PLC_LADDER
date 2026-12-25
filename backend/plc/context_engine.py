@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from .detection import name_the_sensors
 from .parser import ParsedInstruction, ParsedEntity, ParsedAction, named_outputs
 
 
@@ -41,6 +42,7 @@ def enrich_instructions(
     if not instructions:
         return instructions
 
+    name_the_sensors(instructions)
     for i, inst in enumerate(instructions):
         inst.execution_order = i + 1
         inst.sources = [(i + 1, inst.original)]

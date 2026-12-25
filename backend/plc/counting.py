@@ -29,8 +29,11 @@ _NOT_COUNTED = (
     r"conveyors?|cylinders?|valves?|lamps?|lights?|alarms?|heaters?|devices?|outputs?|inputs?|steps?|cycles?|others?|of|or|and|to|after|before|when|"
     r"whenever|each|every|for|with|using|by|at|from|per|while|during|once|until|unless|if|then|down|up|any|again|back|"
     r"[a-z]*ness)\b)")
-_NOUN = rf"(?:(?:detected|counted|good|full|finished|new|complete|whole|single)\s+)?{_NOT_COUNTED}(?P<noun>[a-z]{{2,}}(?:e?s|people)|(?:product|part|piece|item|object|box|bottle|unit|detection|activation|signal|pulse))"
-_ANY_NOUN = rf"(?:(?:detected|counted|passing|good|full|finished|new)\s+)?{_NOT_COUNTED}(?P<noun>[a-z]{{3,}})"
+# What has been done to the counted thing: in "each filled bottle" the bottle is counted.
+_DONE = r"filled|packed|packaged|sealed|capped|closed|labell?ed|printed|completed|processed|produced|welded|drilled|painted|inspected|checked"
+_DONE = rf"(?:{_DONE})(?:\s+and\s+(?:{_DONE}))?"
+_NOUN = rf"(?:(?:detected|counted|good|full|finished|new|complete|whole|single|{_DONE})\s+)?{_NOT_COUNTED}(?P<noun>[a-z]{{2,}}(?:e?s|people)|(?:product|part|piece|item|object|box|bottle|unit|detection|activation|signal|pulse))"
+_ANY_NOUN = rf"(?:(?:detected|counted|passing|good|full|finished|new|{_DONE})\s+)?{_NOT_COUNTED}(?P<noun>[a-z]{{3,}})"
 _SEEN = (r"(?:detected|counted|seen|sensed|registered|recorded|passed|processed|produced|made|filled|packed|gone|arrived|been|pass(?:es)?|"
          r"go|arrive)")
 _AUX = r"(?:(?:have|has|had|are|were|is|was|been)\s+)*"
