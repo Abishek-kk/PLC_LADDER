@@ -12,12 +12,12 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Iterable, Optional
 
-from .boolean_engine import FIRST_SCAN_DONE, Equation, Role, expand_edges, output_targets
-from .boolean_validator import Scan, before, example, outputs_using
-from .expressions import FALSE, Memory, all_of, any_of, negate, signals, to_text
-from .ir import PowerUp, Rung, TimerType
+from .boolean_engine import FIRST_SCAN_DONE, BlockKind, Equation, Role, expand_edges, output_targets
+from .boolean_validator import Scan, before, control_of, done_bits, example, outputs_using
+from .expressions import FALSE, Memory, TimerDone, all_of, any_of, negate, signals, to_text
+from .ir import CounterType, PowerUp, Rung, TimerType
 from .program_ir import (
-    ActionType, DeviceRole, MemoryRuleKind, MemoryScope, ProgramIR, SignalState, _Strict, trigger_expression,
+    ActionType, ConditionKind, DeviceRole, MemoryRuleKind, MemoryScope, ProgramIR, SignalState, _Strict, trigger_expression,
 )
 from .sequence_engine import Implementation, SequencePlan
 
@@ -88,6 +88,8 @@ def _owner(e: Equation, plans: list[SequencePlan], followers: dict[str, str]) ->
         return plan.id
     if e.role == Role.OUTPUT or e.target == FIRST_SCAN_DONE:
         return e.target if e.role == Role.OUTPUT else "PLC"
+    if e.counter:
+        return e.counter.id
     return followers.get(e.target) or _edge_input(e.target) or e.target
 
 
@@ -97,13 +99,19 @@ def _edge_input(bit: str) -> str:
 
 
 def _followers(equations: list[Equation]) -> dict[str, str]:
-    """Run bits -> the one output that follows them."""
-    return {e.start.id: e.target for e in reversed(equations) if e.role == Role.OUTPUT and isinstance(e.start, Memory)}
+    """Stored starts and the outputs of timers -> the one output that they lead to."""
+    bits, owner = done_bits(equations), {}
+    for e in reversed(equations):
+        device = e.target if e.role == Role.OUTPUT else owner.get(e.target)
+        for s in [s for x in (e.start, *(b.when for b in e.blocks)) if x and device for s in signals(x)]:
+            if isinstance(s, (Memory, TimerDone)):
+                owner[bits.get(s.id, s.id)] = device
+    return owner
 
 
 def _readers(equations: list[Equation]) -> dict[str, list[str]]:
     """What is stored -> the equations that use it, other than its own."""
-    bit_of = {e.timer.id: e.target for e in equations if e.timer and e.role == Role.MEMORY}
+    bit_of = done_bits(equations)
     readers: dict[str, list[str]] = {e.target: [] for e in equations}
     for e in equations:
         parts = [e.condition, *([e.counter.reset] if e.counter and e.counter.reset else [])]
@@ -137,14 +145,14 @@ def check_memory(ir: ProgramIR, equations: list[Equation], sequences: Iterable[S
         if e.start and scan.find(all_of([now, negate(was)])) is None:
             report.fail(users, f"nothing can ever set {e.target}, so it would never switch on.",
                         f"Say what starts {_owner(e, plans, followers)}.")
-        if e.role == Role.OUTPUT and e.target not in asked_to_hold:
+        runs_on = any(b.kind == BlockKind.TIME for b in e.blocks)  # until its time is over, see `run_on_bit`
+        if e.role == Role.OUTPUT and e.target not in asked_to_hold and not runs_on:
             report.fail(users, f"{e.target} would stay on after its start condition has gone, which no instruction asks for.")
 
     for device in output_targets(ir):
         e = by_target.get(device)
         if e and not any(device in p.outputs for p in plans):
-            store = e if e.held else by_target.get(e.start.id) if isinstance(e.start, Memory) else None
-            _check_stop(ir, scan, device, store, report)
+            _check_stop(ir, scan, device, report)
     for plan in plans:
         _check_sequence_memory(ir, scan, plan, report)
     return report
@@ -155,13 +163,19 @@ def _built(equations: list[Equation], sequences: Iterable[SequencePlan]) -> list
     return [p for p in sequences if p.implementation == Implementation.STEP_BITS and set(p.outputs) & driven]
 
 
+def _step_counts(plans: list[SequencePlan]) -> set[str]:
+    """The bits of counters that belong to a step."""
+    return {f"{s.id}_COUNT" for p in plans for s in p.steps if s.counters}
+
+
 def _check_ownership(equations: list[Equation], plans: list[SequencePlan], readers: dict[str, list[str]],
                      followers: dict[str, str], report: MemoryReport) -> None:
     """A stored state belongs to one device or one sequence, and serves nobody else."""
     owner = {e.target: _owner(e, plans, followers) for e in equations}
     members = {d: p.id for p in plans for d in p.outputs}
-    # What an input was one scan ago is the same for everybody, so only its bits may be read by several devices.
-    for e in [e for e in equations if e.role == Role.MEMORY and not _edge_input(e.target)]:
+    # What an input was one scan ago, or that a count is reached, is the same for everybody. All other bits have one user.
+    shared = {e.target for e in equations if _edge_input(e.target) or e.counter and e.target not in _step_counts(plans)}
+    for e in [e for e in equations if e.role == Role.MEMORY and e.target != FIRST_SCAN_DONE and e.target not in shared]:
         strangers = [r for r in readers[e.target] if members.get(r, owner[r]) != owner[e.target]]
         if strangers:
             users = outputs_using(e.target, equations)
@@ -173,17 +187,23 @@ def _check_ownership(equations: list[Equation], plans: list[SequencePlan], reade
             report.fail(concerned, f"the memory bit {e.target} is set but never used.")
 
 
-def _check_stop(ir: ProgramIR, scan: Scan, device: str, store: Equation | None, report: MemoryReport) -> None:
+def _check_stop(ir: ProgramIR, scan: Scan, device: str, report: MemoryReport) -> None:
     """Every stop of the device must clear what is stored for it, and there must be one."""
-    if not store:
+    control = scan.equations[control_of(scan, device)[0]]
+    own = scan.equations[device]
+    ends = [o for o in ir.operations_on(device, ActionType.TURN_OFF, ActionType.RESET) if ir.signal_trigger(o)]
+    for store in [e for e in dict.fromkeys([control, own]) if e.held]:
+        # A stop after a delay ends the output itself only when its time is over.
+        at_once = [o for o in ends if store is control or not ir.timer_of(o)]
+        for o in at_once:
+            when = scan.read_by(trigger_expression(ir, ir.signal_trigger(o)), store.target)
+            left = scan.find(all_of([when, Memory(id=store.target)]))
+            if left:
+                report.fail([device], f"'{o.trace.normalized}' would leave {store.target} set ({example(left)}).")
+                return
+    store = control
+    if not store.held:
         return
-    ends = [o for o in ir.operations_on(device, ActionType.TURN_OFF, ActionType.RESET) if ir.device_trigger(o)]
-    for o in ends:
-        when = scan.read_by(trigger_expression(ir, ir.device_trigger(o)), store.target)
-        left = scan.find(all_of([when, Memory(id=store.target)]))
-        if left:
-            report.fail([device], f"'{o.trace.normalized}' would leave {store.target} set ({example(left)}).")
-            return
     cleared = scan.find(all_of([Memory(id=before(store.target)), negate(Memory(id=store.target))]))
     if cleared is None and store.role == Role.MEMORY:
         # A latched output without a stop is reported by the validation of its rung.
@@ -211,15 +231,17 @@ def _check_sequence_memory(ir: ProgramIR, scan: Scan, plan: SequencePlan, report
 # ── Without power ──
 
 def apply_power_rules(ir: ProgramIR, plans: Iterable[SequencePlan], withheld: Iterable[str], report) -> set[str]:
-    """The devices whose state or count must survive a power failure. `report` gets what cannot be done as asked."""
+    """The devices whose state, and the counters whose count, must survive a power failure. `report` gets what cannot be done."""
     text = {s.id: s.text for s in ir.statements}
     outputs = [d.id for d in ir.devices if d.role == DeviceRole.OUTPUT and d.id not in set(withheld)]
     plan_of = {d: p for p in plans if p.implementation == Implementation.STEP_BITS for d in p.outputs}
-    counted = [d for d in outputs if any(ir.counter_of(o) for o in ir.operations_on(d, ActionType.TURN_ON))]
+    counted = {d: [c.id for o in ir.operations_on(d, ActionType.TURN_ON) for c in ir.counters_of(o)] for d in outputs}
+    counted = {d: found for d, found in counted.items() if found}
+    in_steps = {c for p in plan_of.values() for s in p.steps for c in s.counters}
     retained: set[str] = set()
     forgotten: set[str] = set()
     for rule in [r for r in ir.memory_rules if r.kind == MemoryRuleKind.NON_RETAIN]:
-        named = rule.devices or (counted if rule.scope == MemoryScope.COUNTER else outputs)
+        named = rule.devices or (list(counted) if rule.scope == MemoryScope.COUNTER else outputs)
         forgotten |= set(named)
         for d in [d for d in named if d in outputs]:
             level = _starts_without_command(ir, d, plan_of.get(d))
@@ -238,21 +260,38 @@ def apply_power_rules(ir: ProgramIR, plans: Iterable[SequencePlan], withheld: It
             refuse("The elapsed time of a timer", "the timers of the standard (TON, TOF, TP) begin again after power-up. "
                                                   "A retentive timer is a vendor-specific block, and no PLC has been chosen.")
             continue
-        if rule.scope == MemoryScope.SEQUENCE or set(named) & set(plan_of):
+        if rule.scope == MemoryScope.SEQUENCE or set(named) & set(plan_of) and rule.scope != MemoryScope.COUNTER:
             refuse("The position in the sequence", "its delays would begin again and the machine may have been moved by "
                                                    "hand, so continuing in the middle is not safe to assume.")
             continue
+        def keep_count(counter_id: str) -> None:
+            counter = ir.counter(counter_id)
+            if counter_id in in_steps:
+                refuse(f"The count of {counter.preset}", "it belongs to a step of the sequence, and the sequence begins again "
+                                                         "after power-up.")
+            elif counter.type == CounterType.CTD:
+                refuse(f"The count down from {counter.preset}", "a down counter must be loaded with its first value when the PLC "
+                                                               "starts, because it would count as finished otherwise.")
+            else:
+                retained.add(counter_id)
+
         if rule.scope == MemoryScope.COUNTER:
-            if not counted:
+            if not ir.counters:
                 refuse("The count", "no counter is used.")
-            named = [d for d in named if d in counted] or counted
+            of_devices = [c.id for d in rule.devices for o in ir.operations_on(d) for c in ir.counters_of(o)]
+            for counter_id in dict.fromkeys(of_devices or [c.id for c in ir.counters]):
+                keep_count(counter_id)
+            continue
         for d in named:
             state = ir.on_state(d)
             timed = any(ir.timer_of(o) for o in ir.operations_on(d))
             if d in forgotten:
                 refuse(f"The state of {d}", "another instruction says that it must not be kept.")
-            elif d in counted or state and state.held and not timed:
+            elif state and state.held and not timed:
                 retained.add(d)
+            elif d in counted and not timed:
+                for counter_id in counted[d]:
+                    keep_count(counter_id)
             elif timed:
                 refuse(f"The state of {d}", "it depends on a delay, which begins again after power-up.")
             elif d in rule.devices:
@@ -263,11 +302,11 @@ def apply_power_rules(ir: ProgramIR, plans: Iterable[SequencePlan], withheld: It
 
 def _starts_without_command(ir: ProgramIR, device: str, plan: SequencePlan | None) -> str:
     """The signal that would start the device as soon as the PLC runs: neither a button, nor a change, nor another output."""
-    starts = [plan.start] if plan else [ir.device_trigger(o) for o in ir.operations_on(device, ActionType.TURN_ON)]
+    starts = [plan.start] if plan else [ir.signal_trigger(o) for o in ir.operations_on(device, ActionType.TURN_ON)]
     for trigger in starts:
         for alternative in trigger or [[]]:
             conditions = [ir.condition(c) for c in alternative]
-            if not any(c.edge or "BUTTON" in c.source and c.state == SignalState.ON
+            if not any(c.edge or c.kind == ConditionKind.COUNTER_DONE or "BUTTON" in c.source and c.state == SignalState.ON
                        or ir.device(c.source).role == DeviceRole.OUTPUT and c.state == SignalState.ON for c in conditions):
                 return to_text(trigger_expression(ir, [alternative])) if alternative else "the PLC"
     return ""
@@ -275,11 +314,11 @@ def _starts_without_command(ir: ProgramIR, device: str, plan: SequencePlan | Non
 
 def restarts_by_itself(equations: list[Equation]) -> list[str]:
     """Outputs that can come on when power returns, without a new command, because their state was kept."""
-    kept = {e.target for e in equations if e.retain}
+    kept, bits = {e.target for e in equations if e.retain}, done_bits(equations)
     if not kept:
         return []
     return [e.target for e in equations if e.role == Role.OUTPUT and (
-        e.target in kept or {s.id for s in signals(e.condition)} & kept)]
+        e.target in kept or {bits.get(s.id, s.id) for s in signals(e.condition)} & kept)]
 
 
 def check_first_scan(equations: list[Equation]) -> dict[str, str]:
@@ -328,8 +367,9 @@ def memory_map(ir: ProgramIR, equations: list[Equation], sequences: Iterable[Seq
                         lifetime=Lifetime.FOLLOWS, set_when=f"{measured} ({block.type.value})", retain=False, read_by=[e.target],
                         reset_when=f"NOT ({measured})" if block.type == TimerType.TON else "its time is over")
             else:
-                element(MemoryKind.COUNTER, f"counts to {block.preset} for {e.target}", id=block.id, address=address,
-                        lifetime=Lifetime.LATCHED, set_when=f"each time {measured} becomes true", read_by=[e.target],
+                counts = f"counts down from {block.preset}" if block.type == CounterType.CTD else f"counts to {block.preset}"
+                element(MemoryKind.COUNTER, f"{counts} for {e.target}", id=block.id, address=address,
+                        lifetime=Lifetime.LATCHED, set_when=f"each time {measured} becomes true ({block.type.value})", read_by=[e.target],
                         reset_when=to_text(block.reset) if block.reset else None, retain=e.retain)
     return MemoryMap(elements=elements, power_up=power_up, declarations=declarations(elements),
                      restarts_by_itself=restarts_by_itself(equations))
@@ -359,6 +399,12 @@ def _kind_and_purpose(e: Equation, plans: list[SequencePlan], owner: str) -> tup
         if _edge_input(e.target):
             state = "off" if e.target.endswith("OFF") else "on"
             return MemoryKind.SIGNAL, f"remembers that {owner} was {state} one scan ago, to notice a change"
+        if e.counter:
+            return MemoryKind.EVENT, f"the count of {e.counter.preset} is reached"
+        if e.timer:
+            over = e.timer.type == TimerType.TON
+            return MemoryKind.EVENT, (f"the delay before {owner} starts is over" if over else
+                                      f"on until the time that {owner} runs on after its stop signal is over")
         return MemoryKind.RUN_STATE, (f"remembers that {owner} is meant to run"
                                       + ("" if e.retain else f", so that its delay goes on after the start signal"))
     name = e.target.removeprefix(f"{plan.id}_")
@@ -367,6 +413,8 @@ def _kind_and_purpose(e: Equation, plans: list[SequencePlan], owner: str) -> tup
         return MemoryKind.SIGNAL, f"remembers that the signal ending step {step.number} was already used, until it clears"
     if name.endswith("_TIME"):
         return MemoryKind.EVENT, f"the delay of step {step.number} is over"
+    if name.endswith("_COUNT"):
+        return MemoryKind.EVENT, f"the count of step {step.number} is reached"
     if step:
         return MemoryKind.STEP, f"step {step.number}: {', '.join(step.active_outputs) or 'all outputs off'}"
     return {
@@ -386,7 +434,7 @@ def declarations(elements: list[MemoryElement]) -> str:
         lines = []
         for m in [m for m in elements if m.retain == retain]:
             if m.kind in (MemoryKind.TIMER, MemoryKind.COUNTER):
-                kind = m.set_when.rsplit("(", 1)[1].rstrip(")") if m.kind == MemoryKind.TIMER else "CTU"
+                kind = m.set_when.rsplit("(", 1)[1].rstrip(")")
                 lines.append(f"    {m.id} : {kind};  (* {m.address}: {m.purpose} *)")
             else:
                 lines.append(f"    {m.id} : BOOL := FALSE;  (* {m.address}: {m.purpose} *)")

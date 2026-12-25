@@ -12,14 +12,14 @@ from dataclasses import dataclass, field
 from typing import Iterable, Mapping
 
 from .boolean_engine import (
-    OFF_ACTIONS, Equation, Role, edge_memory, expand_edges, output_targets, timer_instances,
+    FIRST_SCAN_DONE, OFF_ACTIONS, BlockKind, Equation, Role, edge_memory, expand_edges, output_targets, timer_instances,
 )
 from .expressions import (
     FALSE, TRUE, CounterDone, Edge, Equal, Expression, Memory, NotEqual, TimerDone, all_of, any_of, satisfying_values,
     evaluate_partly, literal, negate, paths, signals, substitute, to_text,
 )
-from .ir import TimerType
-from .program_ir import ActionType, ProgramIR, trigger_expression
+from .ir import CounterType, TimerType
+from .program_ir import ActionType, Counter, ProgramIR, Timer, trigger_expression
 from .sequence_engine import Implementation, SequencePlan
 
 
@@ -42,6 +42,7 @@ def check_equations(ir: ProgramIR, equations: list[Equation], sequences: Iterabl
     driven = {e.target for e in equations}
     plans = [p for p in sequences if p.implementation == Implementation.STEP_BITS and set(p.outputs) & driven]
     managed = {d for p in plans for d in p.outputs}
+    _check_counters(ir, scan, plans, report)
     for plan in plans:
         _check_sequence(ir, scan, plan, report)
     for device in [d for d in output_targets(ir) if d in driven and d not in managed]:
@@ -57,7 +58,7 @@ def _check_references(ir: ProgramIR, equations: list[Equation], report: LogicRep
     """Every signal must be a device of the IR or a bit, timer or counter that one of the equations drives."""
     devices = {d.id for d in ir.devices}
     bits = {e.target for e in equations if e.role == Role.MEMORY}
-    done = {e.timer.id for e in equations if e.timer and e.role == Role.MEMORY}
+    done = done_bits(equations)
 
     seen: set[str] = set()
     for e in equations:
@@ -74,6 +75,11 @@ def _check_references(ir: ProgramIR, equations: list[Equation], report: LogicRep
                 report.fail(outputs_using(e.target, equations), f"its logic refers to {to_text(s)}, which does not exist.")
 
 
+def done_bits(equations: Iterable[Equation]) -> dict[str, str]:
+    """Timer or counter -> the memory bit that carries its output to other rungs."""
+    return {block.id: e.target for e in equations if e.role == Role.MEMORY and (block := e.timer or e.counter)}
+
+
 def outputs_using(target: str, equations: list[Equation]) -> list[str]:
     """The outputs whose behaviour depends on the given bit or output, directly or through other bits."""
     read = {e.target: {s.id for x in (e.condition, e.counter and e.counter.reset) if x for s in signals(expand_edges(x))}
@@ -81,7 +87,7 @@ def outputs_using(target: str, equations: list[Equation]) -> list[str]:
     found, size = {target}, 0
     while size < len(found):
         size = len(found)
-        found |= {e.timer.id for e in equations if e.timer and e.target in found}
+        found |= {block.id for e in equations if e.target in found and (block := e.timer or e.counter)}
         found |= {t for t, names in read.items() if names & found}
     return [e.target for e in equations if e.target in found and e.role == Role.OUTPUT]
 
@@ -94,8 +100,9 @@ class Scan:
     def __init__(self, equations: list[Equation]):
         self.equations = {e.target: e for e in equations}
         self._position = {e.target: i for i, e in enumerate(equations)}
-        self._timer_bit = {e.timer.id: e.target for e in equations if e.timer and e.role == Role.MEMORY}
-        edges = {edge_memory(s)[0].id for e in equations for s in signals(e.condition) if isinstance(s, Edge)}
+        self._done_bit = done_bits(equations)
+        read = [x for e in equations for x in (e.condition, e.counter and e.counter.reset) if x]
+        edges = {edge_memory(s)[0].id for x in read for s in signals(x) if isinstance(s, Edge)}
         self._logic_end = min((self._position[b] for b in edges), default=len(equations))
         self._nodes: dict[str, Expression] = {}
         for i, e in enumerate(equations):
@@ -119,10 +126,14 @@ class Scan:
         e = expand_edges(e)
         seen = {}
         for s in signals(e):
-            bit = self._timer_bit.get(s.id, s.id) if isinstance(s, TimerDone) else s.id
+            bit = self.bit(s)
             if bit in self._position:
                 seen[s.key] = Memory(id=before(bit) if self._position[bit] >= position else bit)
         return substitute(e, seen) if seen else e
+
+    def bit(self, s) -> str:
+        """The bit behind a signal; for the output of a timer or counter the one that carries it."""
+        return self._done_bit.get(s.id, s.id) if isinstance(s, (TimerDone, CounterDone)) else s.id
 
     def read_by(self, e: Expression, target: str) -> Expression:
         return self.read(e, self._position[target])
@@ -175,6 +186,46 @@ def example(values: Mapping[str, bool]) -> str:
     return "e.g. when " + ", ".join(shown) if shown else "in every case"
 
 
+# ── Counters ──
+
+def _check_counters(ir: ProgramIR, scan: Scan, plans: list[SequencePlan], report: LogicReport) -> None:
+    """Each counter counts what was asked for, up to its own preset, and is set back by what was asked for and nothing else."""
+    step_of = {c: s for p in plans for s in p.steps for c in s.counters}
+    for e in [e for e in scan.equations.values() if e.counter]:
+        affected = [e.target] if e.role == Role.OUTPUT else outputs_using(e.target, list(scan.equations.values())) or [e.counter.id]
+        reason = _counter_fault(ir, scan, e, ir.counter(e.counter.id), step_of.get(e.counter.id))
+        if reason:
+            report.fail(affected, reason)
+        elif affected == [e.counter.id]:
+            report.warnings.append((f"Nothing happens when the count of {e.counter.preset} is reached.",
+                                    f"Say what it switches, for example 'After {e.counter.preset} products, stop the conveyor'."))
+
+
+def _counter_fault(ir: ProgramIR, scan: Scan, e: Equation, counter: Counter | None, step) -> str | None:
+    if not counter or (counter.type, counter.preset) != (e.counter.type, e.counter.preset):
+        return "its logic does not wait for the count that was asked for."
+    resets = [o for o in ir.operations if o.action == ActionType.RESET and o.target == counter.id and o.trigger]
+    asked = any_of(scan.read_by(trigger_expression(ir, o.trigger), e.target) for o in resets)
+    names = " and ".join(f"'{o.trace.normalized}'" for o in resets)
+    if step:
+        asked = any_of([asked, negate(Memory(id=step.id))])
+        names = " and ".join(filter(None, [names, "the end of its step"]))
+    drawn = scan.read_by(e.counter.reset, e.target) if e.counter.reset else FALSE
+    output, reached = Memory(id=e.target), Memory(id=f"{e.target} elapsed")
+    first, later = ({before(FIRST_SCAN_DONE): done} for done in (False, True))
+    for wrong, given, reason in (
+            (NotEqual(left=Memory(id=enabled(e.target)), right=scan.read_by(trigger_expression(ir, counter.counts), e.target)),
+             {}, "its counter does not count what was asked for"),
+            (all_of([asked, output]), {}, f"{names} does not set its counter back"),
+            (all_of([drawn, negate(asked)]), later, "its counter is set back although no instruction asks for it"),
+            (output if counter.type == CounterType.CTD and not step else FALSE, first,
+             "its counter would count as finished before it is loaded"),
+            (all_of([reached, negate(drawn), negate(output)]), {}, "it would stay off after the count")):
+        if broken := scan.find(wrong, given):
+            return f"{reason} ({example(broken)})."
+    return None
+
+
 # ── Outputs with logic of their own ──
 
 @dataclass
@@ -183,60 +234,94 @@ class _Asked:
     start: Expression | None
     held: bool
     blocks: list[tuple[str, Expression]]  # what the user calls it, when it applies
+    late: list[tuple[str, Expression]]    # the same for a stop that only applies after a delay
+    delay: Timer | None                   # between the start and the output
+    run_on: Timer | None                  # between the late stop and the output
 
     @classmethod
     def of(cls, ir: ProgramIR, device: str) -> _Asked:
         def when(op) -> Expression:
-            return trigger_expression(ir, ir.device_trigger(op))
+            return trigger_expression(ir, ir.signal_trigger(op))
         starts = ir.operations_on(device, ActionType.TURN_ON)
         state = ir.on_state(device)
-        gates = {gate.id for o in starts if (gate := ir.timer_of(o) or ir.counter_of(o))}
-        blocks = [(o.trace.normalized, when(o)) for o in ir.operations
-                  if o.trigger and (o.target == device and o.action in (*OFF_ACTIONS, ActionType.INHIBIT)
-                                    or o.target in gates and o.action == ActionType.RESET)]
+        delay = next((t for o in starts if (t := ir.timer_of(o))), None)
+        stops = [o for o in ir.operations if o.trigger and (
+            o.target == device and o.action in (*OFF_ACTIONS, ActionType.INHIBIT)
+            or delay and o.target == delay.id and o.action == ActionType.RESET)]
+        blocks = [(o.trace.normalized, when(o)) for o in stops if not ir.timer_of(o)]
         if state and state.while_conditions:
             level = trigger_expression(ir, state.while_conditions)
             blocks.append((f"run only while {to_text(level)}", negate(level)))
-        return cls(any_of(when(o) for o in starts) if starts else None, bool(state and state.held), blocks)
+        return cls(any_of(when(o) for o in starts) if starts else None, bool(state and state.held), blocks,
+                   [(o.trace.normalized, when(o)) for o in stops if ir.timer_of(o)], delay,
+                   next((t for o in stops if (t := ir.timer_of(o))), None))
+
+    def timers(self) -> list[tuple[Timer, TimerType]]:
+        """What the output waits for, in this order. A stop after a delay is an off-delay."""
+        return [*([(self.delay, self.delay.type)] if self.delay else []), *([(self.run_on, TimerType.TOF)] if self.run_on else [])]
+
+
+def control_of(scan: Scan, device: str) -> list[str]:
+    """The bits from the one where starts and stops come together to the device: stored start, delays, device."""
+    chain = [device]
+    while isinstance(start := scan.equations[chain[0]].start, (Memory, TimerDone)) and scan.bit(start) in scan.equations:
+        if scan.bit(start) in chain:
+            break
+        chain.insert(0, scan.bit(start))
+    return chain
+
+
+def run_on_bit(scan: Scan, device: str) -> str | None:
+    """The bit that is on until the time after a late stop is over, if the output has other stops besides."""
+    over = next((b.when for b in scan.equations[device].blocks if b.kind == BlockKind.TIME), None)
+    return next((scan.bit(s) for s in signals(over)), None) if over else None
 
 
 def _check_device(ir: ProgramIR, scan: Scan, device: str, report: LogicReport) -> None:
     asked = _Asked.of(ir, device)
     e = scan.equations[device]
-    operations = ir.operations_on(device)
-    timer = next((t for o in operations if (t := ir.timer_of(o))), None)
-    if (e.timer.id not in timer_instances(timer.id, device) or timer.preset != e.timer.preset) if timer and e.timer \
-            else timer or e.timer:
-        report.fail([device], "its logic does not wait for the delay that was asked for.")
-        return
-    counter = next((c for o in operations if (c := ir.counter_of(o))), None)
-    if (counter and (counter.id, counter.type, counter.preset)) != (
-            e.counter and (e.counter.id, e.counter.type, e.counter.preset)):
+    if e.counter:
+        if asked.start != CounterDone(id=e.counter.id) or asked.blocks or asked.late or asked.held or asked.delay:
+            report.fail([device], "its logic does not wait for the count that was asked for.")
+        return  # `_check_counters` looks at the rest
+
+    awaited = {s.id for x in (asked.start, *(when for _, when in asked.blocks + asked.late)) if x
+               for s in signals(x) if isinstance(s, CounterDone)}
+    if awaited - {x.counter.id for x in scan.equations.values() if x.counter}:
         report.fail([device], "its logic does not wait for the count that was asked for.")
         return
-    if e.counter:
-        _check_counter(scan, device, asked, report)
+
+    control, *followers = control_of(scan, device)
+    late = run_on_bit(scan, device)
+    stages = [scan.equations[t] for t in dict.fromkeys([control, *followers[:-1], *([late] if late else []), device])]
+    timers = [stage.timer for stage in stages if stage.timer]
+    wanted = asked.timers()
+    if len(timers) != len(wanted) or any(
+            t.id not in timer_instances(w.id, device) or (t.type, t.preset) != (kind, w.preset)
+            for t, (w, kind) in zip(timers, wanted)):
+        report.fail([device], "its logic does not wait for the delay that was asked for.")
         return
 
     # The output, or its delay, follows its own condition or a bit that stores the start signal.
-    remembered = isinstance(e.start, Memory) and e.start.id
-    control = remembered or device
-    if remembered:
-        follower = Memory(id=enabled(device) if e.timer else device)
-        broken = scan.find(NotEqual(left=follower, right=Memory(id=remembered)))
+    for bit in [t for t in dict.fromkeys([*followers, *([late] if late else [])]) if t != device or not late]:
+        stage = scan.equations[bit]
+        source = scan.read_by(stage.start, bit)
+        broken = scan.find(NotEqual(left=Memory(id=enabled(bit) if stage.timer else bit), right=source))
         if broken:
-            report.fail([device], f"{'its delay' if e.timer else 'it'} does not follow {remembered} ({example(broken)}).")
+            report.fail([device], f"{'its delay' if stage.timer else bit} does not follow {to_text(stage.start)} ({example(broken)}).")
             return
-    value = Memory(id=enabled(device) if e.timer and not remembered else control)
+    value = Memory(id=enabled(control) if scan.equations[control].timer else control)
+    remembered = bool(followers)
 
-    for name, when in asked.blocks:
+    blocks = asked.blocks + asked.late
+    for name, when in blocks:
         broken = scan.find(all_of([scan.read_by(when, control), value]))
         if broken:
             report.fail([device], f"'{name}' does not switch it off in every branch ({example(broken)}).")
             return
-    may_run = all_of(negate(scan.read_by(when, control)) for _, when in asked.blocks)
+    may_run = all_of(negate(scan.read_by(when, control)) for _, when in blocks)
     # Without any start command the rung only shows when the output must be off; the IR validator says so.
-    shows_stop_only = not asked.held or e.timer
+    shows_stop_only = not asked.held or scan.equations[control].timer
     started = scan.read_by(asked.start, control) if asked.start else TRUE if shows_stop_only else FALSE
     was_on = Memory(id=before(control)) if asked.held or remembered else FALSE
     broken = scan.find(all_of([value, negate(any_of([started, was_on]))]))
@@ -246,20 +331,26 @@ def _check_device(ir: ProgramIR, scan: Scan, device: str, report: LogicReport) -
     broken = scan.find(all_of([negate(value), any_of([started, was_on]), may_run]))
     if broken:
         report.fail([device], f"it would stay off although it should be on ({example(broken)}).")
+        return
+    if late or asked.blocks and any(kind != TimerType.TON for _, kind in wanted):
+        _check_run_on(scan, device, asked, late, report)
 
 
-def _check_counter(scan: Scan, device: str, asked: _Asked, report: LogicReport) -> None:
-    """It counts what was asked for; once the count is reached the output is on, except while it is reset."""
-    output, reached = Memory(id=device), Memory(id=f"{device} elapsed")
-    reset = any_of(scan.read_by(when, device) for _, when in asked.blocks)
-    resets = " and ".join(f"'{name}'" for name, _ in asked.blocks)
+def _check_run_on(scan: Scan, device: str, asked: _Asked, late: str | None, report: LogicReport) -> None:
+    """After a late stop the output runs on for its time, but an immediate stop still ends it at once, and for good."""
+    if not late:
+        report.fail([device], "a stop would not switch it off at once, because its timer keeps it on.")
+        return
+    output, was_on = Memory(id=device), Memory(id=before(device))
+    source = scan.read_by(scan.equations[device].start, device)
+    in_time = scan.read_by(Memory(id=late), device)
+    stopped = any_of(scan.read_by(when, device) for _, when in asked.blocks)
     for wrong, reason in (
-            (NotEqual(left=Memory(id=enabled(device)), right=scan.read_by(asked.start or TRUE, device)),
-             "its counter does not count what was asked for"),
-            (all_of([reset, output]), f"{resets} does not set its counter back"),
-            (all_of([reached, negate(reset), negate(output)]), "it would stay off after the count")):
-        broken = scan.find(wrong)
-        if broken:
+            (all_of([stopped, output]), "a stop does not switch it off at once"),
+            (all_of([output, negate(in_time)]), "it would go on after its time"),
+            (all_of([output, negate(any_of([source, was_on]))]), "it could switch on again without its start condition"),
+            (all_of([negate(output), any_of([source, was_on]), in_time, negate(stopped)]), "it would stop before its time is over")):
+        if broken := scan.find(wrong):
             report.fail([device], f"{reason} ({example(broken)}).")
             return
 
@@ -284,13 +375,26 @@ def _check_reachable(scan: Scan, device: str, managed: set[str], report: LogicRe
                               f"contradicts the conditions of {others}.", "Check which of the conditions is meant.")
 
 
+def _check_endless_count(ir: ProgramIR, device: str, report: LogicReport) -> None:
+    """A count that nothing sets back stays reached for ever."""
+    for o in ir.operations_on(device):
+        for c in ir.counters_of(o):
+            if not any(r.target == c.id for r in ir.operations):
+                starts = o.action == ActionType.TURN_ON
+                report.warnings.append((
+                    f"The counter of {device} is never reset, so {device} "
+                    + (f"stays on after {c.preset} counts." if starts else f"cannot start again after {c.preset} counts."),
+                    "Say what resets it, for example 'Reset the counter when Reset is pressed'."))
+
+
 def _check_meaning(ir: ProgramIR, device: str, report: LogicReport) -> None:
     """Conditions that were generated as asked, but cannot be what was meant."""
     asked = _Asked.of(ir, device)
+    _check_endless_count(ir, device, report)
     if not asked.start or asked.start == TRUE:
         return
     start = expand_edges(asked.start)
-    blocks = [(name, expand_edges(when)) for name, when in asked.blocks]
+    blocks = [(name, expand_edges(when)) for name, when in asked.blocks + asked.late]
     may_run = all_of(negate(when) for _, when in blocks)
     if satisfying_values(all_of([start, may_run])) is None:
         in_the_way = " and ".join(f"'{name}'" for name, when in blocks if satisfying_values(all_of([start, when])))
@@ -302,14 +406,9 @@ def _check_meaning(ir: ProgramIR, device: str, report: LogicReport) -> None:
             f"The start condition of {device} ({to_text(asked.start)}) is always true, so {device} runs all the time.",
             "Check the condition."))
         return
-    counter = next((c for o in ir.operations_on(device) if (c := ir.counter_of(o))), None)
-    if counter and not asked.blocks:
-        report.warnings.append((
-            f"The counter of {device} is never reset, so {device} stays on after {counter.preset} counts.",
-            "Say what resets it, for example 'Reset the counter when Reset is pressed'."))
     alternatives = paths(asked.start)
     pressed = [{s.id for s, on in p if on and s.op == "DEVICE" and "BUTTON" in s.id} for p in alternatives]
-    if asked.held and not asked.blocks and any("STOP_BUTTON" in p and len(p) > 1 for p in pressed):
+    if asked.held and not asked.blocks + asked.late and any("STOP_BUTTON" in p and len(p) > 1 for p in pressed):
         report.fail([device], "STOP_BUTTON is part of its start condition, and nothing switches it off again.",
                     f"Say what stops {device}, for example 'until Stop is pressed'.")
         return
@@ -354,6 +453,9 @@ def _check_sequence(ir: ProgramIR, scan: Scan, plan: SequencePlan, report: Logic
             if not timer or timer.preset != ir.timer(t.timer).preset:
                 fail(f"step {step.number} does not wait for its delay")
                 return
+        if set(step.counters) != {c.id for t in step.transitions for c in ir.counters_in(t.trigger)}:
+            fail(f"step {step.number} does not wait for its count")
+            return
 
     halts = [(name, trigger_expression(ir, trigger)) for name, trigger in (("Stop", plan.stop), ("Reset", plan.reset))
              if trigger]
@@ -397,8 +499,11 @@ def _check_sequence(ir: ProgramIR, scan: Scan, plan: SequencePlan, report: Logic
 
         fresh = {before(plan.bit("START_SEEN")): False, **({before(f"{current.id}_USED"): False} if current else {})}
         for to, when in following:
-            # A timer is read by the steps before its own equation, so its value before the scan counts.
-            now = scan.read(when, 0) if isinstance(when, TimerDone) else scan.always(when)
+            # The bits of timers and counters count as the first equation that needs them sees them: a step reads the bit of its
+            # own block before that is updated, the start signal reads a counter after it.
+            block = any(isinstance(s, (TimerDone, CounterDone)) for s in signals(when))
+            begins = when == start and plan.bit("START") in scan.equations
+            now = scan.read_by(when, plan.bit("START") if begins else to) if block else scan.always(when)
             broken = scan.find(all_of([now, undisturbed, negate(reaches(to))]), {**given, **fresh})
             if broken:
                 return fail(f"the change from {where} to step {plan.step(to).number} does not happen as planned", broken)

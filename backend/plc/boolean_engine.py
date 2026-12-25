@@ -18,7 +18,7 @@ from .expressions import (
 )
 from .ir import CounterType, TimerType
 from .program_ir import (
-    ActionType, DeviceRole, Operation, ProgramIR, Timer, condition_expression, trigger_expression,
+    ActionType, Counter, DeviceRole, Operation, ProgramIR, Timer, condition_expression, trigger_expression,
 )
 from .sequence_engine import Implementation, SequencePlan, Step
 
@@ -36,6 +36,7 @@ class BlockKind(str, Enum):
     INHIBIT = "INHIBIT"    # must not run while this is true
     PERMIT = "PERMIT"      # may only run while something else is true
     SEQUENCE = "SEQUENCE"  # the order of the steps
+    TIME = "TIME"          # the time that the target runs on after its stop is over
     POWER_UP = "POWER_UP"  # the first scan after power-up, see `clear_in_first_scan`
 
 
@@ -55,7 +56,8 @@ class CounterBlock(_Node):
     id: str
     type: CounterType
     preset: int
-    reset: Optional[Expression] = None  # while this is true the count is zero; None: nothing ever resets it
+    # While this is true the count is set back: a CTU to zero (R), a CTD to its preset (LD). None: nothing ever does.
+    reset: Optional[Expression] = None
 
 
 class Equation(_Node):
@@ -97,7 +99,8 @@ class Equation(_Node):
             return f"{self.target} = {self.timer.type.value} {self.timer.preset:g} s of ({condition})"
         if self.counter:
             reset = f", reset by {to_text(self.counter.reset)}" if self.counter.reset else ""
-            return f"{self.target} = {self.counter.preset} counts of ({condition}){reset}"
+            down = "down from " if self.counter.type == CounterType.CTD else ""
+            return f"{self.target} = {down}{self.counter.preset} counts of ({condition}){reset}"
         return f"{self.target} = {condition}"
 
     @property
@@ -132,41 +135,41 @@ def output_targets(ir: ProgramIR) -> list[str]:
 
 
 def unsupported_devices(ir: ProgramIR, managed: set[str] | frozenset[str] = frozenset()) -> dict[str, str]:
-    """Devices whose IR is valid but which an equation of their own cannot reproduce faithfully.
+    """Devices whose IR is valid but which equations of their own cannot reproduce faithfully.
 
     `managed` devices are driven by a sequence and do not have these limits.
     """
     reasons: dict[str, str] = {}
     for target in [t for t in output_targets(ir) if t not in managed]:
         on = ir.operations_on(target, ActionType.TURN_ON)
-        off = ir.operations_on(target, *OFF_ACTIONS)
-        blocks = off + ir.operations_on(target, ActionType.INHIBIT)
+        blocks = ir.operations_on(target, *OFF_ACTIONS, ActionType.INHIBIT)
         state = ir.on_state(target)
         timed_on = [o for o in on if ir.timer_of(o)]
         timed_off = [o for o in blocks if ir.timer_of(o)]
-        own_timers = {ir.timer_of(o).id for o in timed_on}
+        started_by, stopped_by = ({ir.timer_of(o).id for o in timed} for timed in (timed_on, timed_off))
         runs_on = [t for o in timed_on if (t := ir.timer_of(o)).type != TimerType.TON]
-        counters = [c for o in on if (c := ir.counter_of(o))]
-        resets = [o for o in ir.operations
-                  if o.action == ActionType.RESET and o.target in {*own_timers, *(c.id for c in counters)}]
+        counters = [c for o in on + blocks for c in ir.counters_of(o)]
+        resets = [o for o in ir.operations if o.action == ActionType.RESET]
 
         waits_on_itself = any(
             ir.condition(c).source == target for o in on + blocks for alt in ir.device_trigger(o) for c in alt)
         if waits_on_itself:
             reasons[target] = "it has to switch itself off after running, which needs a run-time timer."
-        elif timed_on and (timed_off or len(on) > 1):
-            reasons[target] = "it needs more than one start or stop delay, and a rung can hold only one timer."
-        elif timed_off and (len(blocks) > 1 or (state and state.while_conditions)):
-            reasons[target] = "a delayed stop cannot be combined with an immediate stop on the same rung."
-        elif counters and (len(on) > 1 or blocks or (state and state.held)):
-            reasons[target] = "a counter cannot yet be combined with other start or stop conditions."
-        elif any(c.type == CounterType.CTD for c in counters):
-            reasons[target] = ("a down counter (CTD) counts as finished from power-up until it is loaded, so the output "
-                               "would be on at once. Leave out 'down' to count up to the same number.")
-        elif runs_on and (blocks or resets or (state and state.while_conditions)):
+        elif timed_on and len(on) > 1:
+            reasons[target] = "it has several start conditions, and one of them with a delay. Give each start its own output."
+        elif len(timed_off) > 1:
+            reasons[target] = "it has more than one delayed stop, so it is not clear which delay counts."
+        elif any(o.target in stopped_by for o in resets):
+            reasons[target] = ("it is not clear what resetting the delay before a stop should do: stop at once, or begin the delay "
+                               "again.")
+        elif runs_on and (blocks or any(o.target in started_by for o in resets) or (state and state.while_conditions)):
             reasons[target] = (f"a {runs_on[0].type.value} timer keeps its output on after its input has ended, "
                                "so a stop could not switch it off at once.")
-        if any(not o.trigger for o in resets):
+        elif any(c.from_step for c in counters):
+            another = next(c for c in counters if c.from_step)
+            reasons[target] = (f"'another {another.preset} {another.noun or 'product'}s' counts from an earlier step, but the "
+                               "instructions form no sequence of steps.")
+        if any(not o.trigger for o in resets if o.target in {*started_by, *(c.id for c in counters)}):
             reasons[target] = f"the {'counter' if counters else 'timer'} reset does not say when it applies."
     return reasons
 
@@ -179,7 +182,7 @@ def build_equations(ir: ProgramIR, withheld: Iterable[str] = (), sequences: Iter
     withheld = set(withheld)
     pending = [p for p in sequences if p.implementation == Implementation.STEP_BITS and not set(p.outputs) & withheld]
     managed = {d: p for p in pending for d in p.outputs}
-    generator = _Generator(ir, set(retained), {t.timer for p in pending for s in p.steps for t in s.transitions if t.timer})
+    generator = _Generator(ir, set(retained), withheld, {x for p in pending for s in p.steps for x in [*s.timers, *s.counters]})
     for target in output_targets(ir):
         plan = managed.get(target)
         if plan in pending:
@@ -187,24 +190,67 @@ def build_equations(ir: ProgramIR, withheld: Iterable[str] = (), sequences: Iter
             generator.add_sequence(plan)
         elif plan is None and target not in withheld:
             generator.add_device(target)
+    # A count that was asked for is kept even if nothing waits for it. What waits for it may be withheld, though.
+    generator.add_counters([c for c in ir.counters if not any(c in ir.counters_of(o) for o in ir.operations)])
     generator.add_edge_memories()
+    if any(s.id == FIRST_SCAN_DONE for e in generator.equations if e.counter and e.counter.reset for s in signals(e.counter.reset)):
+        generator.equations.append(_first_scan_over())
     return generator.equations
 
 
 class _Generator:
-    def __init__(self, ir: ProgramIR, retained: set[str], timers_in_use: set[str]):
+    def __init__(self, ir: ProgramIR, retained: set[str], withheld: set[str], in_steps: set[str]):
         self.ir = ir
         self.retained = retained
-        self.timers_in_use = timers_in_use
+        self.withheld = withheld
+        self.timers_in_use = set(in_steps)
+        self.counters_in_use = set(in_steps)  # those with an equation; the ones of steps get theirs with the step
         self.equations: list[Equation] = []
         self.run_bits = 0
 
     def _when(self, op: Operation) -> Expression:
-        return trigger_expression(self.ir, self.ir.device_trigger(op))
+        return trigger_expression(self.ir, self.ir.signal_trigger(op))
 
     @staticmethod
     def _timer(timer: Timer, kind: TimerType | None = None) -> TimerBlock:
         return TimerBlock(id=timer.id, type=kind or timer.type, preset=timer.preset)
+
+    # -- counters ------------------------------------------------------
+
+    def _counter(self, counter: Counter, outside_step: Expression | None = None) -> CounterBlock:
+        """A step's counter is set back whenever its step is not active, so it also begins right after power-up."""
+        resets = [self._when(o) for o in self.ir.operations
+                  if o.action == ActionType.RESET and o.target == counter.id and o.trigger]
+        if outside_step is not None:
+            resets.insert(0, outside_step)
+        elif counter.type == CounterType.CTD:
+            # A CTD is at zero, and so "done", until it is loaded for the first time.
+            resets.insert(0, negate(Memory(id=FIRST_SCAN_DONE)))
+        return CounterBlock(id=counter.id, type=counter.type, preset=counter.preset, reset=any_of(resets) if resets else None)
+
+    def _reset_operations(self, counter: Counter) -> list[str]:
+        return [o.id for o in self.ir.operations if o.target == counter.id]
+
+    def add_counters(self, counters: Iterable[Counter]) -> None:
+        """One bit per counter, on while the count is reached. Whatever waits for the count reads this bit."""
+        for c in counters:
+            if c.id not in self.counters_in_use | self.withheld:
+                self.counters_in_use.add(c.id)
+                self.equations.append(Equation(
+                    target=done_bit(c.id), role=Role.MEMORY, title=_counter_title(c), counter=self._counter(c),
+                    start=trigger_expression(self.ir, c.counts), operations=tuple(self._reset_operations(c)),
+                    retain=c.id in self.retained))
+
+    def _drives_alone(self, target: str) -> Counter | None:
+        """The counter whose output can switch the device directly: nothing else decides about either of them."""
+        ir = self.ir
+        starts, state = ir.operations_on(target, ActionType.TURN_ON), ir.on_state(target)
+        others = ir.operations_on(target, *OFF_ACTIONS, ActionType.INHIBIT)
+        if len(starts) != 1 or others or ir.timer_of(starts[0]) or state and (state.held or state.while_conditions):
+            return None
+        counters = ir.counters_of(starts[0])
+        alone = len(counters) == 1 and trigger_expression(ir, starts[0].trigger) == CounterDone(id=counters[0].id)
+        return counters[0] if alone and sum(counters[0] in ir.counters_of(o) for o in ir.operations) == 1 else None
 
     # -- devices with logic of their own -------------------------------
 
@@ -219,67 +265,79 @@ class _Generator:
         ir = self.ir
         state = ir.on_state(target)
         held = bool(state and state.held)
-        blocks: list[Block] = []
-        operations: list[str] = []
-        timer: TimerBlock | None = None
-        counter: CounterBlock | None = None
-        if state and state.while_conditions:
-            blocks.append(Block(kind=BlockKind.PERMIT, when=negate(trigger_expression(ir, state.while_conditions))))
-
         starts = ir.operations_on(target, ActionType.TURN_ON)
-        for op in starts:
-            operations.append(op.id)
-            timer = self._timer(t) if (t := ir.timer_of(op)) else timer
-            if c := ir.counter_of(op):
-                resets = ir.operations_on(c.id, ActionType.RESET)
-                operations += [o.id for o in resets]
-                counter = CounterBlock(id=c.id, type=c.type, preset=c.preset,
-                                       reset=any_of(map(self._when, resets)) if resets else None)
-        start = any_of(self._when(op) for op in starts) if starts else None
+        if counter := self._drives_alone(target):
+            self.counters_in_use.add(counter.id)
+            self.equations.append(Equation(
+                target=target, role=Role.OUTPUT, title=f"Counter control for {target} ({counter.type.value}, preset={counter.preset})",
+                start=trigger_expression(ir, counter.counts), counter=self._counter(counter), retain=counter.id in self.retained,
+                operations=(starts[0].id, *self._reset_operations(counter))))
+            return
 
+        delays = [t for o in starts if (t := ir.timer_of(o))]
         blocking = ir.operations_on(target, *OFF_ACTIONS, ActionType.INHIBIT)
-        if timer:
-            blocking += [o for o in ir.operations if o.action == ActionType.RESET and o.target == timer.id]
+        blocking += [o for o in ir.operations if o.action == ActionType.RESET and o.target in {t.id for t in delays}]
+        permits = state.while_conditions if state else []
+        self.add_counters(c for trigger in [*map(ir.signal_trigger, starts + blocking), permits] for c in ir.counters_in(trigger))
+        operations = [o.id for o in starts + blocking]
+        start = any_of(map(self._when, starts)) if starts else None
+
+        blocks = [Block(kind=BlockKind.PERMIT, when=negate(trigger_expression(ir, permits)))] if permits else []
+        delayed: list[Block] = []  # "stop N seconds after S" is an off-delay on the output
+        run_on: Timer | None = None
         for op in blocking:
-            operations.append(op.id)
-            if t := ir.timer_of(op):
-                # "Stop N seconds after S" is an off-delay on the output.
-                timer = self._timer(t, TimerType.TOF)
-            if ir.device_trigger(op):
-                blocks.append(Block(kind=_BLOCK_KINDS[op.action], when=self._when(op)))
-        if blocking and not blocks and not starts and not held:
+            run_on = ir.timer_of(op) or run_on
+            if ir.signal_trigger(op):
+                (delayed if ir.timer_of(op) else blocks).append(Block(kind=_BLOCK_KINDS[op.action], when=self._when(op)))
+        if blocking and not blocks and not delayed and not starts and not held:
             return  # an unconditional stop on something nothing starts: the output is simply never driven
 
         def equation(name: str, role: Role, title: str, **parts) -> None:
             self.equations.append(Equation(target=name, role=role, title=title, operations=tuple(operations), **parts))
 
-        network = {"start": start, "blocks": tuple(dict.fromkeys(blocks))}
+        if start and run_on and not delays and not blocks and all(b.when == negate(start) for b in delayed):
+            delayed = []  # "run it while S, and 5 seconds longer": the timer alone does both
+            held = False
+        network = {"start": start, "blocks": tuple(dict.fromkeys(blocks + delayed))}
         retain = target in self.retained
-        if not timer and held and retain:
+        if not delays and not run_on and held and retain:
             # An output cannot be relied on to keep its state without power, so a bit of its own does.
             bit = f"{target}_RUN"
             equation(bit, Role.MEMORY, f"Stored state of {target}", held=True, retain=True, **network)
             equation(target, Role.OUTPUT, f"{target} follows its stored state", start=Memory(id=bit))
             return
-        if not timer:
-            equation(target, Role.OUTPUT, self._title(target, network, held, counter), held=held, counter=counter,
-                     retain=retain and bool(counter), **network)
+        if not delays and not run_on:
+            equation(target, Role.OUTPUT, self._title(target, network, held), held=held, **network)
             return
-        timer = self._own_timer(timer, target)
-        title = f"Timer control for {target} ({timer.type.value}, {timer.preset}s)"
-        stops = any(b.kind in (BlockKind.STOP, BlockKind.RESET) for b in blocks)
-        if start not in (None, TRUE) and (held or stops or (_momentary(start) and timer.type == TimerType.TON)):
+
+        delay = self._own_timer(self._timer(delays[0]), target) if delays else None
+        run_on = self._own_timer(self._timer(run_on, TimerType.TOF), target) if run_on else None
+        separate = bool(run_on) and bool(delay or blocks)  # an output can only follow one block directly
+        stops = any(b.kind in (BlockKind.STOP, BlockKind.RESET) for b in network["blocks"])
+        needs_run_bit = held or stops or _momentary(start) and (delay or run_on).type == TimerType.TON if start else False
+        if start not in (None, TRUE) and needs_run_bit or separate:
             # The trigger may be released before the timer finishes, so a run bit holds the enable.
             self.run_bits += 1
             bit = "RUN_SEQ" if self.run_bits == 1 else f"RUN_SEQ_{self.run_bits}"
             equation(bit, Role.MEMORY, f"Sequence activation for {target}", held=True, **network)
             network = {"start": Memory(id=bit)}
-        equation(target, Role.OUTPUT, title, timer=timer, **network)
+        if separate and delay:
+            equation(done_bit(delay.id), Role.MEMORY, f"Delay before {target} starts ({delay.type.value}, {delay.preset}s)",
+                     timer=delay, **network)
+            network = {"start": TimerDone(id=delay.id)}
+        if separate and blocks:
+            # The time goes on after an immediate stop, so the output may only stay on as long as it was not interrupted.
+            equation(done_bit(run_on.id), Role.MEMORY, f"{target} may run on ({run_on.type.value}, {run_on.preset}s)",
+                     timer=run_on, **network)
+            over = Block(kind=BlockKind.TIME, when=negate(TimerDone(id=run_on.id)))
+            equation(target, Role.OUTPUT, f"{target} runs on after its stop signal, until its time is over or it is stopped at once",
+                     held=True, blocks=(*dict.fromkeys(blocks), over), **network)
+            return
+        timer = run_on or delay
+        equation(target, Role.OUTPUT, f"Timer control for {target} ({timer.type.value}, {timer.preset}s)", timer=timer, **network)
 
     @staticmethod
-    def _title(target: str, network: dict, held: bool, counter: CounterBlock | None) -> str:
-        if counter:
-            return f"Counter control for {target} ({counter.type.value}, preset={counter.preset})"
+    def _title(target: str, network: dict, held: bool) -> str:
         stops = any(b.kind in (BlockKind.STOP, BlockKind.RESET) for b in network["blocks"])
         title = "Start" if not stops else "Stop control for" if network["start"] is None else "Start/Stop control for"
         return f"{title} {target}" + (" with seal-in" if held else "")
@@ -301,11 +359,15 @@ class _Generator:
         last = step_bit[plan.steps[-1].id] if not plan.steps[-1].transitions else None
 
         def equation(title: str, bit, on: Iterable[Expression], blocks: Iterable[Block] = (), held: bool = False,
-                     operations: Iterable[str] = (), timer: Timer | None = None, role: Role = Role.MEMORY) -> None:
+                     operations: Iterable[str] = (), timer: Timer | None = None, role: Role = Role.MEMORY,
+                     counter: CounterBlock | None = None) -> None:
             self.equations.append(Equation(
                 target=bit if isinstance(bit, str) else bit.id, role=role, title=f"{plan.id}: {title}",
                 start=any_of(on), held=held, blocks=tuple(dict.fromkeys(blocks)), operations=tuple(operations),
-                timer=self._timer(timer) if timer else None))
+                timer=self._timer(timer) if timer else None, counter=counter))
+
+        own = [ir.signal_trigger(o) for d in plan.outputs for o in ir.operations_on(d, ActionType.INHIBIT)]
+        self.add_counters(c for trigger in [plan.start, plan.stop, plan.reset, *own] for c in ir.counters_in(trigger))
 
         def off_while(when: Expression) -> Block:
             return Block(kind=BlockKind.SEQUENCE, when=when)
@@ -377,6 +439,10 @@ class _Generator:
                      [all_of([running, trigger_expression(ir, t.trigger)])],
                      [b for b in own_resets if b.when not in [h.when for h in halts]], timer=timer,
                      operations=[o.id for o in ir.operations if o.target == timer.id])
+        for step in plan.steps:
+            for c in map(ir.counter, step.counters):
+                equation(f"step {step.number}: {_counter_title(c)}", f"{step.id}_COUNT", [trigger_expression(ir, c.counts)],
+                         counter=self._counter(c, negate(step_bit[step.id])), operations=self._reset_operations(c))
         for device in plan.outputs:
             steps = [step_bit[s.id] for s in plan.steps if device in s.active_outputs]
             equation(device, device, [run] if len(steps) == len(plan.steps) else steps, inhibits[device],
@@ -386,7 +452,8 @@ class _Generator:
 
     def add_edge_memories(self) -> None:
         """Last in the program, so that every equation before them still sees the previous scan's state."""
-        edges = dict.fromkeys(s for e in self.equations for s in signals(e.condition) if isinstance(s, Edge))
+        read = [x for e in self.equations for x in (e.condition, e.counter and e.counter.reset) if x]
+        edges = dict.fromkeys(s for x in read for s in signals(x) if isinstance(s, Edge))
         for edge in edges:
             bit, state = edge_memory(edge)
             self.equations.append(Equation(target=bit.id, role=Role.MEMORY, start=state,
@@ -395,6 +462,16 @@ class _Generator:
 
 _BLOCK_KINDS = {ActionType.TURN_OFF: BlockKind.STOP, ActionType.RESET: BlockKind.RESET,
                 ActionType.INHIBIT: BlockKind.INHIBIT}
+
+
+def done_bit(block_id: str) -> str:
+    """The bit that carries the output Q of a timer or counter to other rungs."""
+    return f"{block_id}_Q"
+
+
+def _counter_title(c: Counter) -> str:
+    things = f" ({c.noun})" if c.noun else ""
+    return f"count down from {c.preset}{things}" if c.type == CounterType.CTD else f"count to {c.preset}{things}"
 
 
 def timer_instances(timer_id: str, device: str) -> tuple[str, str]:
@@ -407,11 +484,15 @@ def timer_instances(timer_id: str, device: str) -> tuple[str, str]:
 FIRST_SCAN_DONE = "FIRST_SCAN_DONE"
 
 
+def _first_scan_over() -> Equation:
+    """IEC 61131-3 has no first-scan flag. An ordinary bit, set by the last rung, is off exactly once: during the first scan."""
+    return Equation(target=FIRST_SCAN_DONE, role=Role.MEMORY, start=TRUE, title="The first scan after power-up is over")
+
+
 def clear_in_first_scan(equations: list[Equation]) -> list[Equation]:
     """Switch every stored state off in the first scan, for a PLC that may keep its memory without power.
 
-    IEC 61131-3 has no first-scan flag. FIRST_SCAN_DONE is an ordinary bit, set by the last rung, so it is off
-    exactly once: during the first scan. It is the one bit that must not be retained.
+    FIRST_SCAN_DONE is the one bit that must not be retained.
     """
     done = Memory(id=FIRST_SCAN_DONE)
     block = Block(kind=BlockKind.POWER_UP, when=negate(done))
@@ -423,16 +504,19 @@ def clear_in_first_scan(equations: list[Equation]) -> list[Equation]:
         sees_old_state = e.role == Role.OUTPUT and any(
             position.get(s.id, -1) >= i and not equations[position[s.id]].retain for s in signals(condition))
         already_off = any(b.when == negate(Memory(id=bit)) for b in e.blocks for bit in cleared)
+        if e.target == FIRST_SCAN_DONE:
+            continue
         if e.counter and not e.retain:
-            reset = any_of([negate(done), *([e.counter.reset] if e.counter.reset else [])])
+            known = e.counter.reset
+            reset = known if known and any(s.id == FIRST_SCAN_DONE for s in signals(known)) else any_of(
+                [negate(done), *([known] if known else [])])
             e = e.model_copy(update={"counter": e.counter.model_copy(update={"reset": reset})})
         elif (e.held or sees_old_state) and not e.retain:
             if not already_off:
                 e = e.model_copy(update={"blocks": (*e.blocks, block)})
             cleared.add(e.target)
         result.append(e)
-    return [*result, Equation(target=FIRST_SCAN_DONE, role=Role.MEMORY, start=TRUE,
-                              title="The first scan after power-up is over")]
+    return [*result, _first_scan_over()]
 
 
 def _momentary(start: Expression) -> bool:

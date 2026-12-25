@@ -291,7 +291,7 @@ def test_unread_wording_is_refused(text):
 
 
 @pytest.mark.parametrize("text", [
-    "Count 10 parts with Sensor 1, then activate the cylinder.",
+    "Count some parts with Sensor 1, then activate the cylinder.",
     "Wobble the gizmo, then activate the cylinder.",
     "Wobble the gizmo. After 5 seconds, activate the cylinder.",
     "Start Motor 1 when Start is pressed, then wobble the gizmo, then activate the cylinder.",

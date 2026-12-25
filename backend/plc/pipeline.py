@@ -9,6 +9,7 @@ from .ir import ClarificationIssue, ComponentType, LadderProgram, LatchStyle, PL
 from .program_ir import DeviceRole, ProgramIR
 from .binding import WHOLE_PROCESS
 from .context_engine import enrich_instructions
+from .counting import mentions_counting
 from .ir_builder import build_ir, relationship_graph
 from .ir_validator import IRReport, validate_ir, withhold_rungs
 from .logic_engine import assign_addresses, draw_rungs
@@ -16,6 +17,7 @@ from .ladder_generator import generate_diagram
 from .ladder_validator import check_ladder
 from .memory_engine import memory_map
 from .memory_grammar import read_rule
+from .timer_engine import timer_table
 from .validator import validate
 
 
@@ -77,6 +79,7 @@ def process_text(text: str, latching: LatchStyle | str = LatchStyle.SEAL_IN,
         "ladder_validation": {"checked_rungs": len(program.rungs), "notation": program.notation},
         "sequences": [p.model_dump(mode="json") for p in sequences],
         "logic": [e.model_dump(mode="json") for e in report.equations],
+        "timers_counters": [t.model_dump(mode="json") for t in timer_table(ir, report.equations, sequences, program.rungs)],
         "memory": memory_map(ir, report.equations, sequences, program.rungs, report.power_up).model_dump(mode="json"),
     }
 
@@ -120,13 +123,15 @@ def _merge_timer_sequences(instructions: list[ParsedInstruction]) -> list[Parsed
 
     # "must not restart after a power failure" neither completes another sentence nor is completed by one.
     rules = [i for i in instructions if read_rule(i.original, [e.canonical for e in i.inputs])]
-    merged: list[ParsedInstruction | None] = [i for i in instructions if i not in rules]
+    # "Count every product detected by Sensor 1" is complete as well, and commands no device.
+    counting = [i for i in instructions if i not in rules and not i.outputs and mentions_counting(i.original.lower())]
+    merged: list[ParsedInstruction | None] = [i for i in instructions if i not in rules and i not in counting]
 
     _merge_incomplete_timers(merged)
     _merge_trigger_with_target(merged)
     _merge_stop_context(merged)
 
-    return [inst for inst in merged if inst is not None] + rules
+    return sorted([inst for inst in merged if inst is not None] + counting, key=lambda i: i.execution_order) + rules
 
 
 def _merge_incomplete_timers(instructions: list[ParsedInstruction | None]) -> None:
@@ -238,8 +243,6 @@ def _absorb_into(target: ParsedInstruction, source: ParsedInstruction) -> None:
 
     if source.timer and not target.timer:
         target.timer = source.timer
-    if source.counter and not target.counter:
-        target.counter = source.counter
     if source.latching_requested:
         target.latching_assumed = source.latching_assumed and (target.latching_assumed or not target.latching_requested)
         target.latching_requested = True

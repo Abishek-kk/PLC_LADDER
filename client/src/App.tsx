@@ -7,6 +7,7 @@ import LadderDiagram, { type DiagramData } from './components/LadderDiagram';
 import ComponentsPanel from './components/ComponentsPanel';
 import ValidationPanel from './components/ValidationPanel';
 import MemoryPanel, { type MemoryMap } from './components/MemoryPanel';
+import TimersPanel, { type TimerTable } from './components/TimersPanel';
 
 type InputMode = 'upload' | 'record';
 
@@ -31,6 +32,7 @@ interface LadderResult {
   };
   diagram: DiagramData;
   ladder_validation?: { checked_rungs: number };
+  timers_counters?: TimerTable;
   memory?: MemoryMap;
   parsed_sentences: {
     original: string;
@@ -295,6 +297,9 @@ export default function App() {
               outputs={ladderResult.program.all_outputs}
               parsedSentences={ladderResult.parsed_sentences}
             />
+
+            {/* Times and counts */}
+            {ladderResult.timers_counters && <TimersPanel blocks={ladderResult.timers_counters} />}
 
             {/* Stored states */}
             {ladderResult.memory && <MemoryPanel memory={ladderResult.memory} />}

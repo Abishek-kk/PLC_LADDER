@@ -9,8 +9,9 @@ from __future__ import annotations
 from typing import Iterable
 
 from .boolean_engine import Equation, Role, build_equations, expand_edges
+from .boolean_validator import done_bits
 from .expressions import (
-    SIGNALS, And, Constant, Equal, Expression, Not, NotEqual, Signal, TimerDone, to_text,
+    SIGNALS, And, Constant, CounterDone, Equal, Expression, Not, NotEqual, Signal, TimerDone, to_text,
 )
 from .ir import (
     Coil, CoilType, ComponentType, Contact, ContactType, CounterConfig, Instruction, LatchStyle, LogicBlock, LogicType,
@@ -48,12 +49,12 @@ class _Drawer:
     def __init__(self, ir: ProgramIR, equations: list[Equation], latching: LatchStyle):
         self.ir = ir
         self.latching = latching
-        self.timer_bits = {e.timer.id: e.target for e in equations if e.timer and e.role == Role.MEMORY}
+        self.done_bits = done_bits(equations)
         self.rungs: list[Rung] = []
         self.counts = {"T": 0, "C": 0}
         memory = [e for e in equations if e.role == Role.MEMORY]
         self.addresses = assign_addresses(ir) | allocate(equations)
-        self.descriptions = {e.target: f"{e.timer.id} done" if e.timer else e.title for e in memory}
+        self.descriptions = {e.target: f"{block.id} done" if (block := e.timer or e.counter) else e.title for e in memory}
         for e in equations:
             self._draw(e)
 
@@ -75,7 +76,7 @@ class _Drawer:
         return _series(parts) if isinstance(e, And) == value else _parallel(parts)
 
     def _bit(self, signal: Signal) -> str:
-        return self.timer_bits[signal.id] if isinstance(signal, TimerDone) else signal.id
+        return self.done_bits[signal.id] if isinstance(signal, (TimerDone, CounterDone)) else signal.id
 
     def _component(self, name: str) -> dict:
         address = self.addresses[name]

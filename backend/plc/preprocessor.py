@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from .durations import join_split_units
 from .memory_grammar import split_rules
 
 
@@ -66,7 +67,7 @@ def preprocess(text: str) -> list[str]:
     text = _NUMBER_LIST.sub(lambda m: re.sub(r"\d+", rf"{m.group('noun')} \g<0>", m.group("numbers")), text)
     text = _FOLLOWING_LIST.sub(r"\1 \4 \2 \3", text)
 
-    sentences = _split_sentences(text)
+    sentences = _split_sentences(join_split_units(text))
     sentences = [s.strip().rstrip(".").strip() for s in sentences if s.strip()]
     sentences = [s for s in sentences if len(s) > 2]
 

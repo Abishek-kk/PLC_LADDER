@@ -275,18 +275,14 @@ def test_counter_output_can_be_used_by_another_rung():
 
 
 REFUSED = {
-    "down counter": ("Count down 10 pieces with Sensor 1 then turn on the lamp.",
-                     {"INDICATOR_LAMP"}, "counts as finished from power-up"),
+    "up/down counter": ("Count up with Sensor 1 and count down with Sensor 2. Turn on the lamp when the count reaches 10.",
+                        {"INDICATOR_LAMP"}, "needs an up/down counter (CTUD)"),
     "counter reset without a condition": ("Count 5 pieces with Sensor 1 then turn on the lamp. Reset the counter.",
                                           {"INDICATOR_LAMP"}, "counter reset does not say when"),
-    "count that stops something": (
-        "Count 5 pieces with Sensor 1 then stop the conveyor. Start the conveyor when Start is pressed and keep it running.",
-        {"CONVEYOR"}, "The count of 5 can only be used to switch on one device"),
-    "count for two devices": ("Count 10 pieces with Sensor 1 then turn on the lamp and the fan.",
-                              {"INDICATOR_LAMP", "FAN"}, "The count of 10 can only be used to switch on one device"),
-    "stop during a pulse": (
-        "Turn on the alarm with a 2 second pulse when Sensor 1 is active. Stop the alarm when Stop is pressed.",
-        {"ALARM"}, "TP timer keeps its output on"),
+    "two late stops": (
+        "Start the fan when Start is pressed and keep it running. Stop the fan 5 seconds after Sensor 1 is active. "
+        "Stop the fan 9 seconds after Sensor 2 is active.",
+        {"FAN"}, "more than one delayed stop"),
     "reset during an off-delay": (
         "Turn on the fan with an off-delay of 5 seconds when Sensor 1 is active. Reset the timer when Stop is pressed.",
         {"FAN"}, "TOF timer keeps its output on"),

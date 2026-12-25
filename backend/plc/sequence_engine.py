@@ -16,10 +16,10 @@ from typing import Iterable, Optional
 from pydantic import Field
 
 from .binding import looks_like_command
-from .ir import ClarificationIssue, TimerType
+from .ir import ClarificationIssue, CounterType, TimerType
 from .ir_builder import describe_trigger, is_abort, split_device_id, trigger_signature
 from .program_ir import (
-    ActionType, Condition, ControlKind, DeviceRole, Operation, ProgramIR, SignalState, Timer, Trigger, _Strict,
+    ActionType, Condition, ConditionKind, ControlKind, DeviceRole, Operation, ProgramIR, SignalState, Timer, Trigger, _Strict,
 )
 
 _ENDS_ON = (ActionType.TURN_OFF, ActionType.RESET)
@@ -79,6 +79,7 @@ class Step(_Strict):
     completion_condition: str
     depends_on: list[str]
     timers: list[str]
+    counters: list[str] = Field(default_factory=list)  # they count only while this step is active
     sensors: list[str]
     transitions: list[Transition] = Field(default_factory=list)
     on_stop: str
@@ -220,11 +221,13 @@ class _Planner:
         return not ends and any(waits_for_stop(o) for o in self.ir.operations if o.action == ActionType.TURN_ON)
 
     def _conditions(self, op: Operation) -> list[Condition]:
-        ids = dict.fromkeys(c for alternative in self.ir.device_trigger(op) for c in alternative)
+        ids = dict.fromkeys(c for alternative in self.ir.signal_trigger(op) for c in alternative)
         return [self.ir.condition(c) for c in ids]
 
     def _links(self, op: Operation) -> list[str]:
         """Outputs this operation follows on from, as opposed to merely running alongside."""
+        if (timer := self.ir.timer_of(op)) and timer.type != TimerType.TON:
+            return []  # an off-delay or a pulse needs nothing but its own signal
         return [c.source for c in self._conditions(op)
                 if c.source in self.outputs and (c.transition or self.ir.timer_of(op))]
 
@@ -261,7 +264,7 @@ class _Planner:
     def _events(self, devices: list[str]) -> list[_Event]:
         events: dict[object, _Event] = {}
         for op in [o for o in self.process if o.target in devices]:
-            event = events.setdefault(self._signature(op), _Event([], self.ir.device_trigger(op), self.ir.timer_of(op)))
+            event = events.setdefault(self._signature(op), _Event([], self.ir.signal_trigger(op), self.ir.timer_of(op)))
             event.operations.append(op)
             for c in self._conditions(op):
                 known = event.refs if c.source in devices else event.inputs
@@ -347,8 +350,6 @@ class _Planner:
             if state and state.while_conditions:
                 raise _NotOneChain(f"{d} runs only while another condition is true.")
         for e in events:
-            if any(self.ir.counter_of(o) for o in e.operations):
-                raise _NotOneChain("it contains a counter.")
             if e.timer and e.timer.type != TimerType.TON:
                 raise _NotOneChain(f"it contains a {e.timer.type.value} timer.")
             refs = [{c for c in alternative if self.ir.condition(c).source in devices} for alternative in e.trigger]
@@ -510,7 +511,7 @@ class _Planner:
         steps = [self._step(plan_id, i, drafts, bool(stop), devices) for i in range(len(drafts))]
         if repeat == Repeat.CONTINUOUS and drafts[-1].loops_to is not None:
             for step in steps[drafts[-1].loops_to:]:
-                step.transitions[0].needs_new_signal = bool(step.sensors)
+                step.transitions[0].needs_new_signal = bool(step.sensors) and not step.counters
         plan = SequencePlan(
             id=plan_id, outputs=devices, start=start, permissives=self._permissives(drafts), stop=stop, reset=reset,
             implementation=Implementation.STEP_BITS if needs_memory else Implementation.DEVICE_LOGIC,
@@ -518,9 +519,47 @@ class _Planner:
             restart_when_completed=not stop or not drafts[-1].on or ControlKind.RESTART in kinds,
             stop_operations=[o.id for o in stops + resets])
         plan.states = self._state_rules(plan)
-        if needs_memory:
+        self._check_restart(plan)
+        if needs_memory:  # without step bits a count does not belong to a step
+            self._check_counts(plan)
             self._report_start_and_stop(plan, stops, drafts)
         return plan
+
+    def _check_counts(self, plan: SequencePlan) -> None:
+        """A step counts from zero. Whether that is meant has to be clear, and nobody else may depend on the same count."""
+        counters = [self.ir.counter(c) for step in plan.steps for c in step.counters]
+        if not counters:
+            return
+        inside = {o.id for o in self.ir.operations if o.target in plan.outputs}
+        for i, c in enumerate(counters):
+            earlier = [k for k in counters[:i] if k.counts == c.counts]
+            if earlier and not c.from_step:
+                raise _Impossible(f"it is not clear whether the count of {c.preset} goes on from the count of {earlier[-1].preset} or "
+                                  "begins again.", f"Say 'after another {c.preset} {c.noun or 'product'}s', or give the total differently.")
+            if any(c in self.ir.counters_of(o) for o in self.ir.operations if o.id not in inside) or c in counters[:i] \
+                    or c in self.ir.counters_in(plan.start + plan.stop + plan.reset):
+                raise _Impossible(f"the count of {c.preset} is used by a step and by something outside of it.",
+                                  "Use a counter for each of them.")
+            resets = [o for o in self.ir.operations if o.target == c.id]
+            if not c.from_step:
+                step = next(s for s in plan.steps if c.id in s.counters)
+                self.report.warn(
+                    f"Assumption: the count of {c.preset} begins {'at zero' if c.type == CounterType.CTU else 'again'} each time "
+                    f"step {step.number} ({_names(step.active_outputs) or 'all outputs off'}) begins"
+                    + (", not only when it is reset." if resets else ", because nothing says what resets it."),
+                    "Only what is counted during this step brings the sequence to the next one.")
+
+    def _check_restart(self, plan: SequencePlan) -> None:
+        """A sequence begins again on its own start signal. A restart by anything else would have to stop and start it at once."""
+        starts = {self.ir.condition(c).source for a in plan.start for c in a}
+        for control in [c for c in self.ir.controls if c.kind == ControlKind.RESTART]:
+            other = sorted({self.ir.condition(c).source for a in control.trigger for c in a} - starts)
+            if other:
+                text = next(s.text for s in self.ir.statements if s.id == control.statement)
+                self.report.warn(
+                    f"{_names(other)} does not restart the sequence: the ladder begins again at the first step only on "
+                    f"{_names(sorted(starts))}.", f"From: \"{text}\". Say for example 'Reset stops the sequence', and start it again with "
+                    "its start signal.", severity="error")
 
     def _is_reset(self, op: Operation) -> bool:
         """'Clear all steps when Stop is pressed' is a stop; with any other signal it is a reset."""
@@ -530,7 +569,7 @@ class _Planner:
     def _merged(self, operations: list[Operation]) -> Trigger:
         merged: Trigger = []
         for op in operations:
-            merged += [a for a in self.ir.device_trigger(op) if a not in merged]
+            merged += [a for a in self.ir.signal_trigger(op) if a not in merged]
         return merged
 
     def _close_cycle(self, drafts: list[_Draft], needs_memory: bool) -> Repeat:
@@ -595,7 +634,8 @@ class _Planner:
         if index == 0:
             entry = start or "the PLC starts running"
         before = drafts[index - 1].on if index else []
-        sensors = [c.source for c in draft.exit.inputs] if draft.exit and draft.exit_trigger else []
+        counters = self.ir.counters_in(draft.exit_trigger) if draft.exit else []
+        sensors = [d for c in draft.exit.inputs for d in self._devices_of(c)] if draft.exit and draft.exit_trigger else []
         used = [d for o in draft.operations for d in o.trace.devices] + draft.on + sensors
         return Step(
             id=step_id(index), number=index + 1, state=self._activity(draft), entry_condition=entry,
@@ -603,10 +643,16 @@ class _Planner:
             held_outputs=[d for d in draft.on if d in before], devices=list(dict.fromkeys(used)),
             completion_condition=self._condition_text(draft) if draft.exit else "none: this is the last step",
             depends_on=[step_id(index - 1)] if index else [],
-            timers=[draft.exit.timer.id] if draft.exit and draft.exit.timer else [], sensors=sensors,
+            timers=[draft.exit.timer.id] if draft.exit and draft.exit.timer else [],
+            counters=[c.id for c in counters], sensors=sensors,
             transitions=transitions,
-            on_stop=(f"{_names(devices)} OFF, timers cleared, "
+            on_stop=(f"{_names(devices)} OFF, timers {'and counters ' if counters else ''}cleared, "
                      + ("ABORTED" if draft.exit else "IDLE")) if has_stop else "no Stop command was given")
+
+    def _devices_of(self, c: Condition) -> list[str]:
+        """The device a condition is about; for a finished counter the devices it counts."""
+        counter = self.ir.counter(c.source) if c.kind == ConditionKind.COUNTER_DONE else None
+        return [self.ir.condition(i).source for a in counter.counts for i in a] if counter else [c.source]
 
     def _condition_text(self, draft: _Draft) -> str:
         event = draft.exit

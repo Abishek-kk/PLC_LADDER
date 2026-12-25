@@ -7,6 +7,7 @@ true afterwards) are separate types. `ir.py` holds the rung-level models built f
 from __future__ import annotations
 
 from enum import Enum
+from itertools import product
 from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -87,11 +88,18 @@ class Condition(_Strict):
     text: str = ""
 
 
+class GivenAmount(_Strict):
+    """A number and its unit as they were said: '1 minute 30 seconds' is two of them."""
+    value: float
+    unit: str
+
+
 class Timer(_Strict):
     id: str
     type: TimerType
-    preset: Optional[float]
+    preset: Optional[float]  # always in seconds; None: not given, or not usable
     unit: Literal["s"] = "s"
+    given: list[GivenAmount] = Field(default_factory=list)
     enabled_by: Trigger = Field(default_factory=list)
     text: str = ""
 
@@ -99,8 +107,11 @@ class Timer(_Strict):
 class Counter(_Strict):
     id: str
     type: CounterType
-    preset: Optional[int]
-    counts: Trigger = Field(default_factory=list)
+    preset: Optional[int]  # the count that is waited for; a down counter begins there and is done at zero
+    counts: Trigger = Field(default_factory=list)  # one count each time this becomes true
+    noun: str = ""         # what is counted, e.g. "product"
+    from_step: bool = False  # "another 5 products": counts from the step before, not from the beginning
+    statements: list[str] = Field(default_factory=list)  # where the counting was asked for
 
 
 class Trace(_Strict):
@@ -225,32 +236,44 @@ class ProgramIR(_Strict):
                      if s.subject == device_id and s.value == StateValue.ON), None)
 
     def timer_of(self, op: Operation) -> Optional[Timer]:
-        return self._gate(op, ConditionKind.TIMER_DONE, self.timer)
+        for cond in (self.condition(c) for alternative in op.trigger for c in alternative):
+            if cond and cond.kind == ConditionKind.TIMER_DONE:
+                return self.timer(cond.source)
+        return None
 
-    def counter_of(self, op: Operation) -> Optional[Counter]:
-        return self._gate(op, ConditionKind.COUNTER_DONE, self.counter)
+    def counters_in(self, trigger: Trigger) -> list[Counter]:
+        conditions = [self.condition(c) for alternative in trigger for c in alternative]
+        return [self.counter(i) for i in dict.fromkeys(
+            c.source for c in conditions if c and c.kind == ConditionKind.COUNTER_DONE)]
+
+    def counters_of(self, op: Operation) -> list[Counter]:
+        """The counters the operation waits for, also those that a delay is counted from."""
+        return self.counters_in(self.signal_trigger(op))
+
+    def signal_trigger(self, op: Operation) -> Trigger:
+        """What makes the operation happen, or starts its delay: states of devices and finished counters."""
+        timer = self.timer_of(op)
+        return timer.enabled_by if timer else op.trigger
 
     def device_trigger(self, op: Operation) -> Trigger:
-        """The device-level trigger, looking through any timer or counter."""
-        timer, counter = self.timer_of(op), self.counter_of(op)
-        if timer:
-            return timer.enabled_by
-        return counter.counts if counter else op.trigger
-
-    def _gate(self, op: Operation, kind: ConditionKind, lookup):
-        for alternative in op.trigger:
-            for cid in alternative:
-                cond = self.condition(cid)
-                if cond and cond.kind == kind:
-                    return lookup(cond.source)
-        return None
+        """The devices behind the trigger, looking through any timer and counter. For descriptions, not for logic."""
+        def behind(cid: str) -> Trigger:
+            c = self.condition(cid)
+            return self.counter(c.source).counts or [[]] if c.kind == ConditionKind.COUNTER_DONE else [[cid]]
+        found: Trigger = []
+        for alternative in self.signal_trigger(op):
+            for choice in product(*map(behind, alternative)):
+                ids = list(dict.fromkeys(c for part in choice for c in part))
+                if ids and ids not in found:
+                    found.append(ids)
+        return found
 
 
 def condition_expression(c: Condition) -> Expression:
     if c.kind == ConditionKind.TIMER_DONE:
         return TimerDone(id=c.source)
     if c.kind == ConditionKind.COUNTER_DONE:
-        return CounterDone(id=c.source)
+        return literal(CounterDone(id=c.source), c.state == SignalState.ON)
     if c.edge:
         return Edge(id=c.source, direction=c.edge)
     return literal(expressions.Device(id=c.source), c.state == SignalState.ON)

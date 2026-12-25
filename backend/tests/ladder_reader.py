@@ -27,10 +27,10 @@ class Rung:
 # ── From the logic and from the structured rungs ──
 
 def from_equations(result: dict) -> list[Rung]:
-    done = {e["timer"]["id"]: e["target"] for e in result["logic"] if e["timer"]}
+    done = {(e["timer"] or e["counter"])["id"]: e["target"] for e in result["logic"] if e["timer"] or e["counter"]}
 
     def reader(tree):
-        return lambda on: value(tree, on | {timer: on.get(bit, False) for timer, bit in done.items()})
+        return lambda on: value(tree, on | {block: on.get(bit, False) for block, bit in done.items()})
 
     rungs = []
     for e in result["logic"]:
@@ -205,17 +205,29 @@ class _Block:
     before: bool = False
     running: bool = False
 
+    pins: dict = field(default_factory=dict)  # as they are after the last scan
+
     def scan(self, inputs: list[bool], dt: float) -> bool:
+        output = self._output(inputs, dt)
+        power, reset = inputs[0], inputs[1:] == [True]
+        self.pins = {"Q": output, "CU": power, "CD": power, "R": reset, "LD": reset, "CV": self.count, "PV": self.preset} \
+            if self.kind.startswith("CT") else {"IN": power, "Q": output, "ET": self.elapsed, "PT": self.preset - 1e-9}
+        return output
+
+    def _output(self, inputs: list[bool], dt: float) -> bool:
         power, reset = inputs[0], inputs[1:] == [True]
         rising, falling, self.before = power and not self.before, self.before and not power, power
         if self.kind == "CTU":
             self.count = 0 if reset else self.count + rising
             return self.count >= self.preset
+        if self.kind == "CTD":  # at zero, and so "done", until it is loaded for the first time
+            self.count = self.preset if reset else max(self.count - rising, 0)
+            return self.count == 0
         if self.kind == "TON":
             self.elapsed = self.elapsed + dt if power and not rising else 0.0  # the time starts with the scan that sees the change
             return power and self._reached
         if self.kind == "TOF":
-            self.elapsed = 0.0 if power or falling else self.elapsed + dt
+            self.elapsed = 0.0 if power or falling else self.elapsed + dt * self.running
             self.running = power or (self.running and not self._reached)
             return self.running
         assert self.kind == "TP"
@@ -277,6 +289,27 @@ class Program:
     def press(self, button: str) -> set[str]:
         self.run(**{button: True})
         return self.run(**{button: False})
+
+    def block(self, block_id: str) -> dict:
+        """The entry of a timer or counter in the table of the result."""
+        found, = [t for t in self.result["timers_counters"] if t["id"] == block_id]
+        return found
+
+    def pins(self, block_id: str) -> dict:
+        """What is at the inputs and outputs of a block after the last scan."""
+        coil, values = self.block(block_id)["drives"], []
+        for plc in self.plcs.values():
+            values += [b.pins for r, b in zip(plc.rungs, plc.blocks) if b and r.coil == coil]
+        assert len(values) == 3 and values.count(values[0]) == 3, values
+        return values[0]
+
+    def state(self, block_id: str) -> str:
+        """The state of a block by the rules of the table. Exactly one of them may be true."""
+        pins = self.pins(block_id)
+        true = [rule["state"] for rule in self.block(block_id)["states"] if eval(  # noqa: S307 - our own table
+            rule["when"].replace("NOT", "not").replace("AND", "and").replace(" = ", " == "), {}, dict(pins))]
+        assert len(true) == 1, (block_id, pins, true)
+        return true[0]
 
     def stored(self) -> set[str]:
         """Every memory bit and output that is on."""

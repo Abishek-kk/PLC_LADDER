@@ -156,11 +156,6 @@ TIMER_KEYWORDS: dict[str, list[str]] = {
     "TP": ["pulse", "one shot", "tp", "pulse timer"],
 }
 
-COUNTER_KEYWORDS: dict[str, list[str]] = {
-    "CTU": ["count up", "counter", "ctu", "increment", "count"],
-    "CTD": ["count down", "ctd", "decrement"],
-}
-
 LATCHING_PATTERNS: list[str] = [
     r"\bseal(?:s|ed|ing)?[\s-]?(?:(?:it|them|the\s+\w+|motor\s+\d+)\s+)?in\b",
     r"\bsealed\s+in\b",
@@ -216,4 +211,3 @@ OUTPUT_LOOKUP = _build_lookup(OUTPUTS)
 ACTION_START_SORTED = sorted(ACTIONS_START, key=len, reverse=True)
 ACTION_STOP_SORTED = sorted(ACTIONS_STOP, key=len, reverse=True)
 TIMER_LOOKUP = _build_lookup(TIMER_KEYWORDS)
-COUNTER_LOOKUP = _build_lookup(COUNTER_KEYWORDS)

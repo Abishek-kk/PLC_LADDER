@@ -423,6 +423,7 @@ def _reevaluate_ambiguity(instructions: list[ParsedInstruction]) -> None:
 # ------------------------------------------------------------------
 
 def _matches_device_ref(text_ref: str, canonical: str) -> bool:
-    norm = re.sub(r"[\s_]+", "_", text_ref.strip()).upper()
+    """Whether the words name the device, or the other way round. "motor 11" is not Motor 1, and "off and" is no fan."""
+    ref = re.sub(r"[\s_]+|(?<=[A-Z])(?=\d)", "_", text_ref.strip().upper())
     canon = canonical.upper()
-    return norm == canon or norm in canon or canon.replace("_", "") in norm.replace("_", "")
+    return any(re.search(rf"(?<![A-Z0-9]){re.escape(part)}(?!\d)", whole) for part, whole in ((ref, canon), (canon, ref)) if part)

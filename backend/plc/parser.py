@@ -5,10 +5,11 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from .durations import find_durations
 from .dictionary import (
     INPUT_LOOKUP, OUTPUT_LOOKUP,
     ACTION_START_SORTED, ACTION_STOP_SORTED,
-    TIMER_LOOKUP, COUNTER_LOOKUP,
+    TIMER_LOOKUP,
     CONDITION_KEYWORDS, LOGIC_KEYWORDS,
     LATCHING_PATTERNS, MOMENTARY_PATTERNS,
 )
@@ -41,12 +42,6 @@ class ParsedTimer:
 
 
 @dataclass
-class ParsedCounter:
-    counter_type: str  # CTU, CTD
-    preset: int | None = None
-
-
-@dataclass
 class ParsedInstruction:
     original: str
     inputs: list[ParsedEntity] = field(default_factory=list)
@@ -55,7 +50,6 @@ class ParsedInstruction:
     conditions: list[ParsedCondition] = field(default_factory=list)
     logic_operators: list[str] = field(default_factory=list)
     timer: ParsedTimer | None = None
-    counter: ParsedCounter | None = None
     latching_requested: bool = False
     latching_assumed: bool = False  # not said, only concluded from one Stop for several devices
     is_ambiguous: bool = False
@@ -66,10 +60,6 @@ class ParsedInstruction:
     is_sequence_step: bool = False
     sources: list[tuple[int, str]] = field(default_factory=list)  # (order, text) of merged sentences
 
-
-_TIME_UNIT_RE = re.compile(
-    r"\s*(?:seconds?|secs?|s\b|minutes?|mins?|milliseconds?|ms\b|hours?|hrs?)\b"
-)
 
 _WORD_NUMBERS: dict[str, str] = {
     "one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
@@ -92,6 +82,10 @@ def find_entities(text: str, lookup: list[tuple[str, str]]) -> list[ParsedEntity
     """Find all matching entities in text using longest-match-first."""
     found: list[ParsedEntity] = []
     used_spans: list[tuple[int, int]] = []
+    durations = find_durations(text)  # "the fan 1.5 minutes after": the 1 is no device number
+
+    def in_duration(position: int) -> bool:
+        return any(d.start <= position < d.end for d in durations)
 
     for synonym, canonical in lookup:
         pattern = r"\b" + re.escape(synonym) + r"s?\b"
@@ -105,13 +99,13 @@ def find_entities(text: str, lookup: list[tuple[str, str]]) -> list[ParsedEntity
             after = text[m.end():]
 
             num_match = re.match(r"\s+(\d+)\b", after)
-            if num_match and not _TIME_UNIT_RE.match(after[num_match.end():]):
+            if num_match and not in_duration(m.end() + num_match.start(1)):
                 device_num = num_match.group(1)
                 new_end = m.end() + num_match.end()
 
             if not device_num:
                 wn = _WORD_NUM_RE.match(after)
-                if wn and not _TIME_UNIT_RE.match(after[wn.end():]):
+                if wn and not in_duration(m.end() + wn.start(1)):
                     device_num = _WORD_NUMBERS[wn.group(1)]
                     new_end = m.end() + wn.end()
 
@@ -120,7 +114,7 @@ def find_entities(text: str, lookup: list[tuple[str, str]]) -> list[ParsedEntity
                 ord_matches = list(_ORDINAL_RE.finditer(before))
                 if ord_matches:
                     last = ord_matches[-1]
-                    if last.end() == m.start():
+                    if last.end() == m.start() and not in_duration(last.start()):
                         device_num = _ORDINAL_TO_NUM[last.group(1)]
                         new_start = last.start()
 
@@ -182,106 +176,23 @@ def find_logic_operators(text: str) -> list[str]:
 
 def find_timer(text: str) -> ParsedTimer | None:
     """Detect timer references and extract preset if given."""
-    normalized = _normalize_number_words_for_time(text)
+    durations = find_durations(text)
+    preset = durations[0].seconds if durations else None
 
     for synonym, canonical in TIMER_LOOKUP:
-        if re.search(r"\b" + re.escape(synonym).replace(r"\ ", r"[\s-]") + r"\b", normalized):  # also "off-delay"
-            preset = _extract_time_value(normalized)
+        if re.search(r"\b" + re.escape(synonym).replace(r"\ ", r"[\s-]") + r"\b", text):  # also "off-delay"
             return ParsedTimer(timer_type=canonical, preset=preset)
 
-    preset = _extract_time_value(normalized)
-    if preset is not None:
-        timer_context = re.search(
-            r"\b(?:after|wait|delay|following|before|then|in|within|later|automatically)\b",
-            normalized,
-        )
-        if timer_context:
-            timer_type = _infer_timer_type(normalized)
-            return ParsedTimer(timer_type=timer_type, preset=preset)
-
-    if re.search(r"\b(?:after|wait|delay)\s+(?:for\s+)?(?:some|a\s+while|a\s+moment|a\s+bit)\b", text):
-        return ParsedTimer(timer_type="TON", preset=None)
-
+    if durations and re.search(
+            r"\b(?:after|wait|delay|following|before|then|in|within|later|automatically)\b", text):
+        return ParsedTimer(timer_type=_infer_timer_type(text), preset=preset)
     return None
-
-
-def find_counter(text: str) -> ParsedCounter | None:
-    """Detect counter references and extract preset if given."""
-    for synonym, canonical in COUNTER_LOOKUP:
-        if re.search(r"\b" + re.escape(synonym) + r"\b", text):
-            preset = _extract_count_value(text)
-            return ParsedCounter(counter_type=canonical, preset=preset)
-    return None
-
-
-_UNIT_SECONDS: list[tuple[str, float]] = [
-    (r"milliseconds?|ms", 0.001),
-    (r"seconds?|secs?|s", 1.0),
-    (r"minutes?|mins?|m", 60.0),
-    (r"hours?|hrs?|h", 3600.0),
-]
-_QUANTITY = (r"\d+(?:\.\d+)?[\s-]*(?:" + "|".join(u for u, _ in _UNIT_SECONDS) + r")\b")
-_DURATION_RE = re.compile(r"\b" + _QUANTITY + r"(?:\s*(?:,|and)?\s*" + _QUANTITY + r")*")
-
-
-def find_durations(text: str) -> list[tuple[int, int, float]]:
-    """Return (start, end, seconds) for each duration; '1 minute 30 seconds' is one duration."""
-    found = []
-    for m in _DURATION_RE.finditer(text):
-        total = 0.0
-        for value, unit in re.findall(r"(\d+(?:\.\d+)?)[\s-]*([a-z]+)", m.group()):
-            total += float(value) * next(k for u, k in _UNIT_SECONDS if re.fullmatch(u, unit))
-        found.append((m.start(), m.end(), round(total, 6)))
-    return found
-
-
-def _extract_time_value(text: str) -> float | None:
-    durations = find_durations(_normalize_number_words_for_time(text))
-    return durations[0][2] if durations else None
-
-
-def _extract_count_value(text: str) -> int | None:
-    m = re.search(r"(\d+)\s*(?:times?|counts?|cycles?|pieces?|items?)", text)
-    if m:
-        return int(m.group(1))
-    m = re.search(r"(?:to|reach|reaches|preset)\s+(\d+)", text)
-    if m:
-        return int(m.group(1))
-    return None
-
-
-_NUMBER_WORDS: dict[str, int] = {
-    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4,
-    "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
-    "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13,
-    "fourteen": 14, "fifteen": 15, "sixteen": 16, "seventeen": 17,
-    "eighteen": 18, "nineteen": 19, "twenty": 20, "thirty": 30,
-    "forty": 40, "fifty": 50, "sixty": 60,
-}
-
-_TIME_UNITS = r"(?:seconds?|secs?|minutes?|mins?|milliseconds?|ms|hours?|hrs?)"
-
-
-def _normalize_number_words_for_time(text: str) -> str:
-    """Convert number words to digits when adjacent to time units."""
-    text = re.sub(r"\b(?:another|an?)\s+(?=(?:minute|hour)\b)", "1 ", text)
-    text = re.sub(r"\b(?:more|additional|further)[\s-]+(?=" + _TIME_UNITS + r")", "", text)
-    for ten_word, ten_val in [("twenty", 20), ("thirty", 30), ("forty", 40), ("fifty", 50)]:
-        for unit_word, unit_val in _NUMBER_WORDS.items():
-            if unit_val < 1 or unit_val >= 10:
-                continue
-            pattern = r"\b" + ten_word + r"[\s-]" + unit_word + r"\b"
-            text = re.sub(pattern, str(ten_val + unit_val), text)
-
-    for word, val in sorted(_NUMBER_WORDS.items(), key=lambda x: len(x[0]), reverse=True):
-        text = re.sub(r"\b" + word + r"(?=[\s-]+" + _TIME_UNITS + r")", str(val), text)
-        text = re.sub(r"\b" + word + r"(?=-second\b)", str(val), text)
-
-    return text
 
 
 def _infer_timer_type(text: str) -> str:
     """Infer timer type from context clues. Default TON."""
+    for d in reversed(find_durations(text)):
+        text = f"{text[:d.start]}1 s{text[d.end:]}"
     tof_patterns = [
         r"\bkeep\b.{0,30}\brunning\b.{0,20}\bfor\b.{0,10}\d+",
         r"\bcontinue\b.{0,30}\brunning\b.{0,20}\bfor\b.{0,10}\d+",
@@ -309,7 +220,7 @@ _TRIGGER_VERB = r"(?:(?:press|push)(?:ing)?\s+and\s+hold(?:ing)?(?:\s+down)?|pre
 
 # "Stop turns the pump off": what a button does to a device.
 _SWITCHES = (r"(?:turns|switches|shuts|starts|stops|runs|sets|resets|clears|latches|unlatches|activates|deactivates|"
-             r"energi[sz]es|de-?energi[sz]es|enables|disables)")
+             r"energi[sz]es|de-?energi[sz]es|enables|disables|cancels|aborts|halts|restarts)")
 
 
 def button_words(text: str, word: str) -> list[tuple[int, int]]:
@@ -317,7 +228,8 @@ def button_words(text: str, word: str) -> list[tuple[int, int]]:
     button = rf"(?<!emergency )(?P<at>{word})"
     clause = r"\b(?:when|if|once|until|unless|while)\b"
     patterns = (
-        rf"\b(?P<at>{_TRIGGER_VERB}\s+(?:of\s+)?(?:the\s+)?{word})\b",
+        # not in "when Start is pressed start Motor 1", where the second word is a command
+        rf"(?<!\bis )(?<!\bare )(?<!\bbeen )(?<!\bgets )\b(?P<at>{_TRIGGER_VERB}\s+(?:of\s+)?(?:the\s+)?{word})\b",
         rf"\b{button}\s+(?:(?:is|are|has|have|not|being|been)\s+)*{_TRIGGER_VERB}\b",
         rf"\b{button}\s+(?:is|are)\s+(?:(?:not|being|both)\s+)*(?:held|released|active)\b",
         rf"(?:{clause}|\b(?:either|both|neither|of))\s+(?:the\s+)?{button}(?=\s*(?:,|\b(?:or|and|nor)\b))",
@@ -372,7 +284,6 @@ def parse_instruction(sentence: str) -> ParsedInstruction:
     result.conditions = find_conditions(text)
     result.logic_operators = find_logic_operators(text)
     result.timer = find_timer(text)
-    result.counter = find_counter(text)
     result.latching_requested = _detect_latching(text)
 
     _infer_implicit_inputs(text, result)

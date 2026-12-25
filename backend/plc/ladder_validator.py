@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Iterable
 
 from .boolean_engine import Equation, Role, expand_edges
-from .boolean_validator import example
+from .boolean_validator import done_bits, example
 from .expressions import (
     SIGNALS, And, Constant, Equal, Expression, Memory, Not, NotEqual, all_of, any_of, evaluate, literal, negate,
     satisfying_values, substitute,
@@ -89,7 +89,7 @@ def check_rungs(ir: ProgramIR, equations: list[Equation], rungs: list[Rung]) -> 
             drawn.setdefault(coil.name, []).append(rung)
             reason = references.fault(rung)
             faults += [Fault(coil.name, reason)] if reason else []
-    done = {e.timer.id: Memory(id=e.target) for e in equations if e.timer and e.role == Role.MEMORY}
+    done = {block: Memory(id=bit) for block, bit in done_bits(equations).items()}
     for e in equations:
         reason = _rung_fault(e, drawn.get(e.target, []), done)
         faults += [Fault(e.target, reason)] if reason else []

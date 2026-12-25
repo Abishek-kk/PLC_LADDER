@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections import Counter as Tally
 from dataclasses import dataclass, field
 
@@ -17,6 +18,9 @@ from .program_ir import (
 )
 
 
+SHORTEST_USEFUL = 0.01  # seconds; a timer is only looked at once per scan, which often takes about this long
+
+
 @dataclass
 class IRReport:
     issues: list[ClarificationIssue] = field(default_factory=list)
@@ -26,7 +30,7 @@ class IRReport:
     sequences: SequenceReport = field(default_factory=SequenceReport)
     equations: list[Equation] = field(default_factory=list)  # checked; the only ones rungs may be drawn from
     power_up: PowerUp = PowerUp.INITIAL_VALUES
-    retained: set[str] = field(default_factory=set)  # devices whose state or count is kept without power
+    retained: set[str] = field(default_factory=set)  # devices whose state, and counters whose count, is kept without power
 
     @property
     def status(self) -> str:
@@ -56,6 +60,7 @@ def validate_ir(ir: ProgramIR, power_up: PowerUp = PowerUp.INITIAL_VALUES) -> IR
         return report
     _check_unresolved(ir, report)
     _check_timers_and_counters(ir, report)
+    _check_bare_numbers(ir, report)
     _check_device_logic(ir, report)
     report.sequences = plan_sequences(ir, report.withheld)
     for device, (reason, suggestion) in report.sequences.blocked.items():
@@ -160,7 +165,7 @@ def _check_unresolved(ir: ProgramIR, report: IRReport) -> None:
     text = {s.id: s.text for s in ir.statements}
     used = {s for o in ir.operations for s in o.trace.statements}
     used |= {s for state in ir.states for s in state.statements}
-    used |= {x.statement for x in [*ir.unresolved, *ir.controls, *ir.memory_rules]}
+    used |= {x.statement for x in [*ir.unresolved, *ir.controls, *ir.memory_rules]} | {s for c in ir.counters for s in c.statements}
     for sid in [s.id for s in ir.statements if s.id not in used]:
         report.error(f"An instruction was not carried into the program: \"{text[sid]}\"",
                      "Rephrase the instruction and generate again.")
@@ -180,15 +185,30 @@ def _check_unresolved(ir: ProgramIR, report: IRReport) -> None:
 
 def _check_timers_and_counters(ir: ProgramIR, report: IRReport) -> None:
     for o in ir.operations:
-        timer, counter = ir.timer_of(o), ir.counter_of(o)
+        timer = ir.timer_of(o)
         if timer and timer.preset is None:
             report.withhold(o.target, "the timer has no duration.", "Specify the duration, e.g. '5 seconds'.")
         elif timer and (not math.isfinite(timer.preset) or timer.preset <= 0):
             report.withhold(o.target, "the timer preset must be greater than zero.")
-        if counter and counter.preset is None:
-            report.withhold(o.target, "the counter has no target count.", "Specify the count, e.g. '10 pieces'.")
-        elif counter and counter.preset <= 0:
-            report.withhold(o.target, "the counter preset must be greater than zero.")
+        elif timer and timer.preset < SHORTEST_USEFUL:
+            report.warn(f"The time of {timer.text} for {o.target} is shorter than one scan of many PLCs, so it may last longer.",
+                        "Check the scan time of your PLC.")
+        for counter in ir.counters_of(o):
+            if counter.preset is None:
+                report.withhold(o.target, "the counter has no target count.", "Specify the count, e.g. '10 pieces'.")
+            elif counter.preset <= 0:
+                report.withhold(o.target, "the counter preset must be greater than zero.")
+
+
+def _check_bare_numbers(ir: ProgramIR, report: IRReport) -> None:
+    """'Start the pump 5 after Start is pressed': pump number 5, or 5 seconds without the unit?"""
+    for d in [d for d in ir.devices if d.instance is not None]:
+        name = d.type.lower().replace("_", " ").split()[-1]
+        alone = sum(x.type == d.type for x in ir.devices) == 1
+        for s in ir.statements if alone else []:
+            if re.search(rf"\bthe\s+(?:\w+\s+)?{name}\s+{d.instance}\s+(?:after|later)\b", s.text.lower()):
+                report.warn(f"Assumption: '{d.instance}' was read as the number of the {name}, not as a time.",
+                            f"From: \"{s.text}\". If it is a time, say the unit, for example '{d.instance} seconds after'.")
 
 
 def _check_device_logic(ir: ProgramIR, report: IRReport) -> None:
@@ -199,7 +219,7 @@ def _check_device_logic(ir: ProgramIR, report: IRReport) -> None:
         held = bool((state := ir.on_state(d.id)) and state.held)
 
         for o in on + off + inhibit:
-            if impossible(ir, ir.device_trigger(o)):
+            if impossible(ir, ir.signal_trigger(o)):
                 report.withhold(d.id, f"the condition of '{o.trace.normalized}' can never be true: it needs the same "
                                       "device to be on and off at once.", "Correct the condition.")
         for a in on:
@@ -284,7 +304,9 @@ def _check_automatic_restart(ir: ProgramIR, report: IRReport) -> None:
                     continue  # the same event also stops what started it
                 names = " and ".join(dict.fromkeys(c.source for c in sources))
                 state = "off" if sources and sources[0].state == SignalState.OFF else "on"
-                because = f"if {names} is still {state}" if names else "because nothing else holds it off"
+                counts = " and ".join(str(c.preset) for c in ir.counters_of(start))
+                because = (f"if the count of {counts} is still reached" if counts else
+                           f"if {names} is still {state}" if names else "because nothing else holds it off")
                 report.warn(
                     f"{d.id} will start again by itself once '{describe_trigger(ir, stop.trigger)}' is no longer "
                     f"true, {because}.",
@@ -302,7 +324,7 @@ def _check_logic(ir: ProgramIR, report: IRReport) -> None:
         if not memory.failures:
             if report.power_up == PowerUp.FIRST_SCAN:
                 equations = clear_in_first_scan(equations)
-            stale = check_first_scan(equations)
+            stale = check_first_scan(equations) if report.power_up == PowerUp.FIRST_SCAN else {}
             if not stale:
                 break
             for bit, reason in stale.items():
