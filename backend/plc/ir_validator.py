@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 
 from .boolean_engine import Equation, Role, add_flashing, build_equations, clear_in_first_scan, lock_bit, unsupported_devices
 from .boolean_validator import check_equations, check_flashing, impossible, outputs_using
+from .count_check import check_counts
 from .durations import find_durations
 from .expressions import Memory, any_of, satisfying_values, to_text
 from .ir import ClarificationIssue, PowerUp
@@ -86,6 +87,7 @@ def validate_ir(ir: ProgramIR, power_up: PowerUp = PowerUp.INITIAL_VALUES) -> IR
     _check_events(ir, report)
     _check_automatic_restart(ir, report)
     _check_starts_at_power_up(ir, report)
+    check_counts(ir, report.sequences.plans, report)
     _withhold_dependents(ir, report)
     _check_logic(ir, report)
     for issue in relationship_graph(ir).issues:
@@ -251,11 +253,6 @@ def _check_timers_and_counters(ir: ProgramIR, report: IRReport) -> None:
                 report.withhold(o.target, "the counter has no target count.", "Specify the count, e.g. '10 pieces'.")
             elif counter.preset <= 0:
                 report.withhold(o.target, "the counter preset must be greater than zero.")
-            itself = any(c.kind == ConditionKind.COUNTER_DONE and c.source == counter.id for r in ir.operations if r.target == counter.id
-                         for a in r.trigger for c in map(ir.condition, a))
-            if itself and o.action == ActionType.TURN_ON and not ir.timer_of(o) and not ((state := ir.on_state(o.target)) and state.held):
-                report.withhold(o.target, f"its count goes back to zero in the moment it reaches {counter.preset}, so {o.target} would be on for one scan only.",
-                                "Say how long it should be on, or let something else clear the count, for example Reset.")
 
 
 def _check_bare_numbers(ir: ProgramIR, report: IRReport) -> None:
