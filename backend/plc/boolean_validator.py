@@ -19,6 +19,7 @@ from .expressions import (
     FALSE, TRUE, CounterDone, Device, Edge, Equal, Expression, Memory, NotEqual, TimerDone, all_of, any_of,
     satisfying_values, evaluate_partly, literal, negate, paths, signals, substitute, to_text,
 )
+from .filling import guards, stop_signal
 from .ir import CounterType, TimerType
 from .program_ir import (
     ActionType, ConditionKind, Counter, DeviceRole, OperationRole, ProgramIR, SignalState, Timer, condition_expression, trigger_expression,
@@ -299,8 +300,8 @@ class _Asked:
             or delay and o.target == delay.id and o.action == ActionType.RESET)]
         run_on = next((t for o in stops if (t := ir.timer_of(o))), None)
         needed = [o for o in stops if waits_behind_the_delay(o, [delay] if delay else [], run_on)]
-        blocks = [(o.trace.normalized, when(o)) for o in stops if not ir.timer_of(o) and o not in needed]
-        late = [(o.trace.normalized, when(o)) for o in stops if ir.timer_of(o)]
+        blocks = [(o.trace.normalized, stop_signal(ir, o)) for o in stops if not ir.timer_of(o) and o not in needed]
+        late = [(o.trace.normalized, stop_signal(ir, o)) for o in stops if ir.timer_of(o)]
         if state and state.while_conditions:
             level = trigger_expression(ir, state.while_conditions)
             blocks.append((f"run only while {to_text(level)}", negate(level)))
@@ -623,13 +624,19 @@ def _check_sequence(ir: ProgramIR, scan: Scan, plan: SequencePlan, report: Logic
     undisturbed = all_of(negate(scan.ever(when)) for when in [w for _, w in halts] + sum(inhibits.values(), []))
     everything = any_of([bit(run), *(bit(s.id) for s in plan.steps), *map(bit, plan.outputs)])
 
+    guarded = guards(ir, plan)
+
     def over(step, device: str) -> list[Expression]:
-        """The signals that switch the device off at the end of the step, as far as they can be there before the step begins."""
-        used = [negate(bit(f"{step.id}_USED"))] if f"{step.id}_USED" in scan.equations else []
-        found = []
+        """The signals that switch the device off at the end of the step, as far as they can be there before the step begins. For what fills
+        they do so for as long as they last, unless it was on before and gets some more time."""
+        old = bit(f"{step.id}_USED") if f"{step.id}_USED" in scan.equations else None
+        used = [negate(old)] if old else []
+        guard = guarded.get((step.id, device))
+        found = [guard.holds(before(device), old)] if guard else []
         for t in [t for t in step.transitions if not t.timer]:
             ending = set(step.active_outputs) - set(plan.step(t.to).active_outputs)
-            for when in [trigger_expression(ir, [alternative]) for alternative in t.trigger] if device in ending else []:
+            rest = [a for a in t.trigger if not guard or a not in guard.trigger]
+            for when in [trigger_expression(ir, [alternative]) for alternative in rest] if device in ending else []:
                 named = {s.id for s in signals(when)}
                 begins = [s for s in signals(when) if isinstance(s, Edge) or isinstance(s, CounterDone) and s.id not in ir.kept_counters]
                 if not begins and not named & ending and named - set(plan.outputs):

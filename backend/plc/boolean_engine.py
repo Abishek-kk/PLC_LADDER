@@ -17,6 +17,7 @@ from .expressions import (
     TRUE, CounterDone, Device, Edge, Expression, Memory, StepActive, TimerDone, _Node, all_of, any_of, literal, negate,
     signals, substitute, to_text,
 )
+from .filling import guards, stop_signal
 from .ir import CounterType, TimerType
 from .program_ir import (
     ActionType, Counter, DeviceRole, Operation, OperationRole, ProgramIR, RestartInhibit, Timer, condition_expression,
@@ -329,7 +330,7 @@ class _Generator:
         for op in blocking:
             if ir.signal_trigger(op):
                 kind = delayed if ir.timer_of(op) else needed if waits_behind_the_delay(op, delays, run_on) else blocks
-                kind.append(Block(kind=_BLOCK_KINDS[op.action], when=self._when(op)))
+                kind.append(Block(kind=_BLOCK_KINDS[op.action], when=stop_signal(ir, op)))
         if blocking and not blocks and not delayed and not starts and not held:
             return  # an unconditional stop on something nothing starts: the output is simply never driven
 
@@ -475,10 +476,16 @@ class _Generator:
             equation(f"step {step.number}: signal already used", used[step.id], [all_of([step_bit[step.id], left])],
                      [off_while(negate(run)), off_while(negate(signal))], held=True)
 
+        guarded = guards(ir, plan)
+
         def ends_already(step: Step, device: str) -> list[Expression]:
-            """What ends the step together with `device`, and can be there before the step begins."""
-            return [all_of([trigger_expression(ir, t.standing), *([negate(used[step.id])] if step.id in used else [])])
-                    for t in step.transitions if t.standing and device not in plan.step(t.to).active_outputs]
+            """What ends the step together with `device`, and can be there before the step begins. What fills also stays off while the signal
+            of the last cycle is still there."""
+            guard = guarded.get((step.id, device))
+            full = [guard.holds(device, used.get(step.id))] if guard else []
+            standing = [(t, [a for a in t.standing if not guard or a not in guard.trigger]) for t in step.transitions
+                        if device not in plan.step(t.to).active_outputs]
+            return full + [all_of([trigger_expression(ir, rest), *([negate(used[step.id])] if step.id in used else [])]) for _, rest in standing if rest]
 
         def waits_until_allowed(t: Transition) -> list[Block]:
             """What later steps wait for has to be allowed to run before its step begins. That must not hold back anything else:

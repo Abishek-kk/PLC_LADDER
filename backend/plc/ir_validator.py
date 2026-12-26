@@ -12,6 +12,7 @@ from .boolean_validator import check_equations, check_flashing, impossible, outp
 from .count_check import check_counts
 from .durations import find_durations
 from .expressions import Memory, any_of, satisfying_values, to_text
+from .filling import check_filling
 from .ir import ClarificationIssue, PowerUp
 from .ir_builder import describe_trigger, device_role, relationship_graph, same_trigger
 from .memory_engine import apply_power_rules, check_first_scan, check_memory, restarts_by_itself
@@ -88,6 +89,7 @@ def validate_ir(ir: ProgramIR, power_up: PowerUp = PowerUp.INITIAL_VALUES) -> IR
     _check_automatic_restart(ir, report)
     _check_starts_at_power_up(ir, report)
     check_counts(ir, report.sequences.plans, report)
+    check_filling(ir, [p for p in report.sequences.plans if p.implementation == Implementation.STEP_BITS], report)
     _withhold_dependents(ir, report)
     _check_logic(ir, report)
     for issue in relationship_graph(ir).issues:
