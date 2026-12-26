@@ -1,15 +1,18 @@
 import { useState, useCallback } from 'react';
-import { Waves, Cpu, Zap } from 'lucide-react';
+import { Waves, Cpu, Zap, Sparkles } from 'lucide-react';
 import AudioUpload from './components/AudioUpload';
 import VoiceRecorder from './components/VoiceRecorder';
 import TranscriptionResult from './components/TranscriptionResult';
+import TypedText from './components/TypedText';
+import AiConsent from './components/AiConsent';
+import AiReview, { type Answer, type Interpretation } from './components/AiReview';
 import LadderDiagram, { type DiagramData } from './components/LadderDiagram';
 import ComponentsPanel from './components/ComponentsPanel';
 import ValidationPanel from './components/ValidationPanel';
 import MemoryPanel, { type MemoryMap } from './components/MemoryPanel';
 import TimersPanel, { type TimerTable } from './components/TimersPanel';
 
-type InputMode = 'upload' | 'record';
+type InputMode = 'upload' | 'record' | 'type';
 
 interface TranscriptionData {
   text: string;
@@ -46,6 +49,26 @@ interface LadderResult {
   }[];
 }
 
+/** The way from the user's text to sentences that the user confirms. Without it, only the engine works. */
+type AiStep = { step: 'consent' } | { step: 'asking' } | { step: 'review'; result: Interpretation; round: number };
+
+const AGREED = 'text-may-be-sent-to-groq';
+
+const isIncomplete = (r: LadderResult) => r.ir_validation === undefined || r.ir_validation.status !== 'valid';
+
+async function post<T>(url: string, body: unknown): Promise<T> {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const answer = await res.json().catch(() => null);
+    throw new Error(typeof answer?.detail === 'string' ? answer.detail : `Server error (${res.status})`);
+  }
+  return res.json();
+}
+
 const PIPELINE_STEPS = [
   'Preprocessing text...',
   'Recognizing components...',
@@ -66,15 +89,35 @@ export default function App() {
   const [isGenerating, setIsGenerating] = useState(false);
   const [pipelineStep, setPipelineStep] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  const [typedText, setTypedText] = useState('');
+  const [usersText, setUsersText] = useState('');              // what the ladder is about, before the AI
+  const [engineResult, setEngineResult] = useState<LadderResult | null>(null); // what the engine alone made of it
+  const [ai, setAi] = useState<AiStep | null>(null);
+  const [aiMessage, setAiMessage] = useState<string | null>(null);
+  const [answers, setAnswers] = useState<Answer[]>([]);
+
+  const clearLadder = useCallback(() => {
+    setLadderResult(null);
+    setEngineResult(null);
+    setAi(null);
+    setAiMessage(null);
+    setAnswers([]);
+    setError(null);
+  }, []);
+
+  const switchMode = (to: InputMode) => {
+    if ((to === 'type') !== (mode === 'type')) clearLadder();
+    setMode(to);
+    setError(null);
+  };
 
   const handleTranscribe = useCallback(async () => {
     const source = mode === 'upload' ? audioFile : recordedBlob;
     if (!source) return;
 
     setIsTranscribing(true);
-    setError(null);
     setTranscription(null);
-    setLadderResult(null);
+    clearLadder();
 
     const formData = new FormData();
     if (source instanceof File) {
@@ -99,9 +142,9 @@ export default function App() {
     } finally {
       setIsTranscribing(false);
     }
-  }, [mode, audioFile, recordedBlob]);
+  }, [mode, audioFile, recordedBlob, clearLadder]);
 
-  const handleGenerateLadder = useCallback(async (text: string) => {
+  const generate = useCallback(async (text: string): Promise<LadderResult | null> => {
     setIsGenerating(true);
     setError(null);
     setLadderResult(null);
@@ -112,30 +155,60 @@ export default function App() {
     }, 400);
 
     try {
-      const res = await fetch('/api/generate-ladder', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text }),
-      });
-      if (!res.ok) {
-        const body = await res.json().catch(() => null);
-        throw new Error(body?.detail || `Server error (${res.status})`);
-      }
-      const data: LadderResult = await res.json();
-      setLadderResult(data);
+      return await post<LadderResult>('/api/generate-ladder', { text });
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Ladder generation failed');
+      return null;
     } finally {
       clearInterval(stepInterval);
       setIsGenerating(false);
     }
   }, []);
 
+  /** Lets the AI rewrite the text. If it cannot, the result of the engine is shown with a simple message. */
+  const askAi = useCallback(async (text: string, given: Answer[], engine: LadderResult | null) => {
+    setAiMessage(null);
+    setLadderResult(null);
+    if (localStorage.getItem(AGREED) !== 'yes') {
+      setAi({ step: 'consent' });
+      return;
+    }
+    setAi({ step: 'asking' });
+    let message = 'The AI could not be used. Your own engine still works without it.';
+    try {
+      const result = await post<Interpretation>('/api/interpret', { text, answers: given, agreed: true });
+      if (result.status !== 'unavailable') {
+        setAi({ step: 'review', result, round: Date.now() });
+        return;
+      }
+      message = result.message;
+    } catch {
+      // the engine goes on without the AI
+    }
+    setAi(null);
+    setAiMessage(message);
+    setLadderResult(engine);
+  }, []);
+
+  /** The engine tries first. Only what it refuses goes to the AI. */
+  const handleGenerateLadder = useCallback(async (text: string) => {
+    clearLadder();
+    const result = await generate(text);
+    if (!result) return;
+    setUsersText(text);
+    setEngineResult(result);
+    if (isIncomplete(result)) askAi(text, [], result);
+    else setLadderResult(result);
+  }, [clearLadder, generate, askAi]);
+
+  const handleConfirm = useCallback(async (sentences: string) => {
+    setLadderResult(await generate(sentences));
+  }, [generate]);
+
   const handleReset = useCallback(() => {
     setTranscription(null);
-    setLadderResult(null);
-    setError(null);
-  }, []);
+    clearLadder();
+  }, [clearLadder]);
 
   const hasAudio = mode === 'upload' ? audioFile !== null : recordedBlob !== null;
 
@@ -172,7 +245,7 @@ export default function App() {
         <div className="flex justify-center">
           <div className="inline-flex rounded-lg border border-border bg-surface p-1 shadow-card">
             <button
-              onClick={() => { setMode('upload'); setError(null); }}
+              onClick={() => switchMode('upload')}
               className={`rounded-md px-5 py-2 text-sm font-medium transition-all duration-200 ${
                 mode === 'upload'
                   ? 'bg-primary text-white shadow-card'
@@ -182,7 +255,7 @@ export default function App() {
               Upload Audio
             </button>
             <button
-              onClick={() => { setMode('record'); setError(null); }}
+              onClick={() => switchMode('record')}
               className={`rounded-md px-5 py-2 text-sm font-medium transition-all duration-200 ${
                 mode === 'record'
                   ? 'bg-primary text-white shadow-card'
@@ -191,12 +264,24 @@ export default function App() {
             >
               Record Voice
             </button>
+            <button
+              onClick={() => switchMode('type')}
+              className={`rounded-md px-5 py-2 text-sm font-medium transition-all duration-200 ${
+                mode === 'type'
+                  ? 'bg-primary text-white shadow-card'
+                  : 'text-muted hover:text-ink'
+              }`}
+            >
+              Type Text
+            </button>
           </div>
         </div>
 
-        {/* Audio Input */}
+        {/* Input */}
         <div>
-          {mode === 'upload' ? (
+          {mode === 'type' ? (
+            <TypedText text={typedText} onChange={setTypedText} onGenerateLadder={handleGenerateLadder} isBusy={isGenerating || ai?.step === 'asking'} />
+          ) : mode === 'upload' ? (
             <AudioUpload file={audioFile} onFileChange={setAudioFile} />
           ) : (
             <VoiceRecorder blob={recordedBlob} onBlobChange={setRecordedBlob} />
@@ -211,7 +296,7 @@ export default function App() {
         )}
 
         {/* Transcribe Button */}
-        {!transcription && (
+        {mode !== 'type' && !transcription && (
           <div className="flex justify-center">
             <button
               onClick={handleTranscribe}
@@ -252,13 +337,43 @@ export default function App() {
         )}
 
         {/* Transcription Result */}
-        {transcription && (
+        {mode !== 'type' && transcription && (
           <TranscriptionResult
             data={transcription}
             onReset={handleReset}
             onGenerateLadder={handleGenerateLadder}
-            isGenerating={isGenerating}
+            isGenerating={isGenerating || ai?.step === 'asking'}
           />
+        )}
+
+        {/* Help of the AI: consent, waiting, and the sentences that the user confirms */}
+        {ai?.step === 'consent' && (
+          <AiConsent
+            onAgree={() => { localStorage.setItem(AGREED, 'yes'); askAi(usersText, answers, engineResult); }}
+            onDecline={() => { setAi(null); setLadderResult(engineResult); }}
+          />
+        )}
+        {ai?.step === 'asking' && (
+          <div className="card flex items-center gap-3 p-6 text-sm text-ink" role="status">
+            <Sparkles className="h-4 w-4 animate-pulse text-primary" />
+            Groq is turning your text into clear sentences...
+          </div>
+        )}
+        {ai?.step === 'review' && (
+          <AiReview
+            key={ai.round}
+            result={ai.result}
+            isBusy={isGenerating}
+            onAnswer={(given) => { const all = [...answers, ...given]; setAnswers(all); askAi(usersText, all, engineResult); }}
+            onConfirm={handleConfirm}
+            onRetry={() => askAi(usersText, answers, engineResult)}
+            onClose={() => { setAi(null); setAnswers([]); setLadderResult(engineResult); }}
+          />
+        )}
+        {aiMessage && (
+          <div className="rounded-lg border border-warning/30 bg-warning/10 px-4 py-3 text-sm text-ink" role="status">
+            {aiMessage}
+          </div>
         )}
 
         {/* Pipeline Processing Status */}
@@ -286,11 +401,20 @@ export default function App() {
         {/* Ladder Result */}
         {ladderResult && (
           <div className="space-y-6">
+            {!ai && (
+              <div className="flex justify-center">
+                <button onClick={() => askAi(usersText, answers, engineResult)} className="btn-secondary">
+                  <Sparkles className="h-4 w-4 text-primary" />
+                  Improve with AI
+                </button>
+              </div>
+            )}
+
             {/* Validation */}
             <ValidationPanel
               issues={ladderResult.program.issues}
               rungCount={ladderResult.program.rungs.length}
-              incomplete={ladderResult.ir_validation !== undefined && ladderResult.ir_validation.status !== 'valid'}
+              incomplete={isIncomplete(ladderResult)}
               withheld={Object.keys(ladderResult.ir_validation?.withheld ?? {})}
             />
 
@@ -317,7 +441,7 @@ export default function App() {
       <footer className="border-t border-border bg-surface mt-8">
         <div className="mx-auto max-w-5xl px-4 sm:px-6 lg:px-8 py-6">
           <p className="text-center text-xs text-muted">
-            All processing is performed locally. Speech recognition: Whisper. Logic generation: deterministic rule-based engine. Generated logic must be reviewed by qualified personnel before deployment.
+            Voice is processed on this computer. Text is sent to Groq only when you use AI.
           </p>
         </div>
       </footer>

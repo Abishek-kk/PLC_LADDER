@@ -121,6 +121,22 @@ def test_the_browser_shows_the_mark_instead_of_the_check():
     assert "INCOMPLETE" not in complete and "matches its Boolean equation" in complete
 
 
+@needs_client
+def test_every_drawing_says_that_it_is_a_draft():
+    """On the page and in the picture itself, so that an exported SVG or PNG carries it."""
+    results = [process_text(t) for t in (f"{MOTOR} Flash the lamp when Sensor 1 is on.", MOTOR)]
+    run = subprocess.run(["node", str(pathlib.Path(__file__).with_name("render_diagram.mjs"))], input=json.dumps([{"diagram": r["diagram"]} for r in results]),
+                         capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert run.returncode == 0, run.stderr
+    for result, page in zip(results, json.loads(run.stdout)):
+        picture = re.search(r'<svg[^>]*role="img".*?</svg>', page, re.S).group()
+        height = float(re.search(r'viewBox="0 0 [\d.]+ ([\d.]+)"', picture).group(1))
+        for line in ("Draft only. A qualified PLC engineer must check and test this before use.", "Emergency stops need separate safety-rated hardware."):
+            assert page.count(line) == 2 and picture.count(line) == 1
+            y = float(re.search(rf'y="([\d.]+)">{re.escape(line)}', picture).group(1))
+            assert result["diagram"]["height"] < y < height  # below the ladder, and inside the picture
+
+
 # ── No word is dropped ──
 
 @pytest.mark.parametrize("text, word", [

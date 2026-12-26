@@ -4,6 +4,7 @@ dist/
 *.pyc
 __pycache__/
 backend/uploads/
+backend/ai_answers.*
 *.egg-info/
 .venv/
 venv/

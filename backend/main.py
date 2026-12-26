@@ -11,6 +11,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from plc import process_text
+from plc.ai_prompt import Answer
+from plc.ai_rewriter import AIRewriter
 from plc.ir import LatchStyle, PowerUp
 from plc.transcription import WHISPER_PROMPT, suggest_corrections
 
@@ -31,6 +33,8 @@ UPLOAD_DIR.mkdir(exist_ok=True)
 model = None
 MODEL_NAME = os.environ.get("WHISPER_MODEL", "base")
 
+ai = AIRewriter()
+
 
 def get_model():
     global model
@@ -49,7 +53,7 @@ async def startup():
 @app.get("/api/health")
 async def health():
     loaded = model is not None
-    return {"status": "ok", "model": MODEL_NAME, "loaded": loaded}
+    return {"status": "ok", "model": MODEL_NAME, "loaded": loaded, "ai_key_set": ai.has_key}
 
 
 def convert_to_wav(input_path: str) -> str:
@@ -163,6 +167,26 @@ async def generate_ladder(req: GenerateRequest):
         return JSONResponse(result)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Ladder generation failed: {str(e)}")
+
+
+class InterpretRequest(BaseModel):
+    text: str
+    answers: list[Answer] = []
+    agreed: bool = False  # the user has said that the text may be sent to Groq
+
+
+@app.post("/api/interpret")
+def interpret(req: InterpretRequest):
+    """Lets the AI rewrite the text into sentences for the engine. It draws nothing: the user confirms the sentences first."""
+    if not req.text or not req.text.strip():
+        raise HTTPException(status_code=400, detail="No text provided")
+    if not req.agreed:
+        raise HTTPException(status_code=403, detail="Your text will be sent to Groq. Please agree first.")
+
+    try:
+        return JSONResponse(ai.interpret(req.text, req.answers))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"The text could not be interpreted: {type(e).__name__}")
 
 
 if __name__ == "__main__":

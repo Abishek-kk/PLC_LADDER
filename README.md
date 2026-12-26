@@ -1,98 +1,99 @@
-# Voice to Text — Whisper Large-v3
+# PLC Voice Logic
 
-A web application that converts spoken audio to text using the OpenAI Whisper Large-v3 model running locally. Upload an audio file or record your voice directly in the browser, and get an accurate transcription with no external API calls.
+Say or type what a machine should do, and get a ladder diagram (IEC 61131-3) for it.
 
-## Features
+- **Speech to text** runs on your own computer with OpenAI Whisper.
+- **Your own rule-based engine** reads the text, builds the ladder and checks it. No AI ever makes a rung.
+- **Groq (optional)** only helps with free wording: it turns any text into short, clear sentences for the engine. You check them before a ladder is drawn.
 
-- **Audio Upload** — drag-and-drop or browse for WAV, MP3, M4A, WebM files (up to 100 MB)
-- **Live Voice Recording** — record from your microphone with start, pause, resume and stop controls; real-time audio visualizer and timer
-- **Accurate Transcription** — powered by Whisper Large-v3 running locally on your machine
-- **Multilingual** — automatic language detection; supports English and many other languages
-- **Results** — view, edit, copy to clipboard, or download the transcript as a TXT file; timed segments for longer audio
-- **Fully Offline** — after installation, no internet connection required; no data leaves your machine
+> Draft only. A qualified PLC engineer must check and test every ladder before use. Emergency stops need separate safety-rated hardware.
+
+## How it works
+
+1. Upload audio, record your voice, or type a text. Then click **Generate Ladder Logic**.
+2. The engine tries first. If it can draw everything, you see the ladder and a button **Improve with AI**.
+3. If the engine refuses a part, the text goes to Groq (the app asks you before the first time).
+4. You see your text and the sentences of Groq side by side. You can edit them. If something is missing or unclear, you get questions with choices.
+5. The ladder is drawn only after you click **Confirm and generate**.
+
+Normal code checks every answer of Groq: no number, time or device may be lost or added, every sentence must come from your text, and the engine must accept it. If the engine cannot build a part, the app says which one.
+
+Without a key, without internet or when the free limit is used up, the app works with the engine alone.
+
+## Privacy
+
+Voice is processed on this computer. Text is sent to Groq only when you use AI. Answers of Groq are remembered in `backend/ai_answers.json` on this computer, so the same text does not use the free limit twice.
 
 ## Requirements
 
 | Component | Purpose |
 |---|---|
-| Python 3.9+ | Backend (FastAPI + Whisper) |
-| Node.js 18+ | Frontend build |
+| Python 3.10+ | Backend (FastAPI, engine, Whisper) |
+| Node.js 18+ | Frontend |
 | FFmpeg | Audio format conversion (must be on PATH) |
 | CUDA GPU (optional) | Faster transcription; CPU works but is slower |
 
 ## Installation
 
-### 1. Backend (Python)
-
 ```bash
 cd backend
 pip install -r requirements.txt
-```
 
-This will download the Whisper Large-v3 model (~3 GB) on first run.
-
-### 2. Frontend (Node.js)
-
-```bash
-cd client
+cd ../client
 npm install
 ```
 
+Whisper downloads its model on the first run (`base`; set the environment variable `WHISPER_MODEL` to use another one, for example `large-v3`).
+
+### Key for Groq (optional)
+
+1. Make a free key at https://console.groq.com/keys
+2. Copy `backend/.env.example` to `backend/.env`
+3. Put the key there: `GROQ_API_KEY=...`
+
+`backend/.env` is not saved by Git. Never put the key anywhere else. `GROQ_MODEL` is optional (default `openai/gpt-oss-120b`).
+
 ## Running
 
-Start both the backend and frontend:
-
 ```bash
-# Terminal 1 — Backend (port 8000)
-cd backend
-python main.py
-
-# Terminal 2 — Frontend (port 5173)
-cd client
 npm run dev
 ```
 
-Open http://localhost:5173 in your browser. The frontend proxies API requests to the backend at port 8000.
+This starts the backend (port 8000) and the page (port 5173). Open http://localhost:5173. Press Ctrl+C to stop both.
 
 Microphone recording requires `localhost` or `127.0.0.1`.
+
+## Tests
+
+```bash
+cd backend
+python -m pytest tests
+```
+
+The tests use a fake Groq. They need no key and no internet.
 
 ## Architecture
 
 ```
-backend/      Python FastAPI server
-  main.py         API endpoint: POST /api/transcribe, GET /api/health
-  requirements.txt
+backend/          Python FastAPI server
+  main.py             API endpoints
+  plc/                The engine: text -> program -> rungs -> drawing
+    pipeline.py         Runs all steps
+    ai_rewriter.py      Asks Groq, corrects, remembers answers
+    ai_prompt.py        Rules, wording and examples for Groq
+    ai_checks.py        Checks the answers of Groq in normal code
+  tests/              Tests and the simulator
 
-client/       React + Vite + Tailwind CSS frontend
-  src/
-    App.tsx             Main application with mode selector
-    components/
-      AudioUpload.tsx       Drag-and-drop file upload with preview
-      VoiceRecorder.tsx     Microphone recording with visualizer
-      TranscriptionResult.tsx   Editable transcript with copy/download
+client/           React + Vite + Tailwind CSS
+  src/App.tsx         The page
+  src/components/     Audio, text, review of the AI sentences, ladder, tables
 ```
 
 ## API
 
-### `POST /api/transcribe`
-
-Upload an audio file as multipart form data (`audio` field).
-
-Response:
-
-```json
-{
-  "text": "The full transcribed text.",
-  "segments": [
-    { "start": 0.0, "end": 2.5, "text": "The full" },
-    { "start": 2.5, "end": 4.8, "text": "transcribed text." }
-  ],
-  "language": "en",
-  "duration": 3.21,
-  "model": "large-v3"
-}
-```
-
-### `GET /api/health`
-
-Returns model status.
+| Request | What it does |
+|---|---|
+| `POST /api/transcribe` | Audio file (form field `audio`) to text |
+| `POST /api/generate-ladder` | `{"text": "..."}` to ladder, drawing and checks. Uses only the engine |
+| `POST /api/interpret` | `{"text": "...", "answers": [], "agreed": true}` to sentences, assumptions and questions. Uses Groq and draws nothing |
+| `GET /api/health` | Whether the speech model is loaded and whether a key is set (never the key) |

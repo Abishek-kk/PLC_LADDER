@@ -62,6 +62,11 @@ const MIN_ZOOM = 0.2;
 const MAX_ZOOM = 3;
 const MAX_CANVAS = 16000; // longest side of an image that browsers can still draw
 
+// Shown with every diagram, and part of the picture, so that an exported file carries it as well.
+const NOTICE = ['Draft only. A qualified PLC engineer must check and test this before use.', 'Emergency stops need separate safety-rated hardware.'];
+const NOTICE_LINE = 16;
+const NOTICE_HEIGHT = NOTICE.length * NOTICE_LINE + 16;
+
 // Font sizes and the width of the cells come from the server, which reserves room for a monospace font.
 const STYLE = `
   .rail { stroke: #0F172A; stroke-width: 4; }
@@ -86,6 +91,7 @@ const STYLE = `
   .expression { fill: #1D4ED8; }
   .instruction, .note { font-family: Inter, Arial, sans-serif; fill: #64748B; }
   .instruction { font-style: italic; }
+  .notice { font-family: Inter, Arial, sans-serif; font-weight: 600; fill: #B45309; }
 `;
 
 function download(blob: Blob, extension: string) {
@@ -101,6 +107,7 @@ export default function LadderDiagram({ diagram, checkedRungs }: Props) {
   const svgRef = useRef<SVGSVGElement>(null);
   const viewRef = useRef<HTMLDivElement>(null);
   const [zoom, setZoom] = useState(1);
+  const height = diagram.height + NOTICE_HEIGHT;
 
   const zoomBy = useCallback((step: number) => {
     setZoom((z) => Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, z + step)));
@@ -118,9 +125,9 @@ export default function LadderDiagram({ diagram, checkedRungs }: Props) {
     const clone = svgRef.current!.cloneNode(true) as SVGSVGElement;
     clone.removeAttribute('style');
     clone.setAttribute('width', String(diagram.width * scale));
-    clone.setAttribute('height', String(diagram.height * scale));
+    clone.setAttribute('height', String(height * scale));
     return new XMLSerializer().serializeToString(clone);
-  }, [diagram]);
+  }, [diagram, height]);
 
   const exportSVG = useCallback(() => {
     if (svgRef.current) download(new Blob([serialize(1)], { type: 'image/svg+xml' }), 'svg');
@@ -128,17 +135,17 @@ export default function LadderDiagram({ diagram, checkedRungs }: Props) {
 
   const exportPNG = useCallback(() => {
     if (!svgRef.current) return;
-    const scale = Math.min(2, MAX_CANVAS / diagram.width, MAX_CANVAS / diagram.height);
+    const scale = Math.min(2, MAX_CANVAS / diagram.width, MAX_CANVAS / height);
     const img = new Image();
     img.onload = () => {
       const canvas = document.createElement('canvas');
       canvas.width = Math.round(diagram.width * scale);
-      canvas.height = Math.round(diagram.height * scale);
+      canvas.height = Math.round(height * scale);
       canvas.getContext('2d')!.drawImage(img, 0, 0);
       canvas.toBlob((blob) => blob && download(blob, 'png'));
     };
     img.src = 'data:image/svg+xml;base64,' + btoa(unescape(encodeURIComponent(serialize(scale))));
-  }, [diagram, serialize]);
+  }, [diagram, height, serialize]);
 
   if (!diagram.rungs.length) return null;
 
@@ -185,19 +192,24 @@ export default function LadderDiagram({ diagram, checkedRungs }: Props) {
         </div>
       </div>
 
+      <p className="border-b border-border bg-warning/10 px-5 py-2 text-xs font-medium text-ink">{NOTICE.join(' ')}</p>
+
       <div ref={viewRef} className="overflow-auto p-4 bg-white" style={{ maxHeight: '75vh' }}>
         <svg
           ref={svgRef}
-          viewBox={`0 0 ${diagram.width} ${diagram.height}`}
-          style={{ display: 'block', margin: '0 auto', width: diagram.width * zoom, height: diagram.height * zoom, maxWidth: 'none' }}
+          viewBox={`0 0 ${diagram.width} ${height}`}
+          style={{ display: 'block', margin: '0 auto', width: diagram.width * zoom, height: height * zoom, maxWidth: 'none' }}
           role="img"
           aria-label={`${diagram.incomplete ? 'Incomplete ladder' : 'Ladder'} diagram with ${diagram.rungs.length} rungs`}
           xmlns="http://www.w3.org/2000/svg"
         >
           <defs><style>{STYLE}</style></defs>
-          <rect width={diagram.width} height={diagram.height} fill="#ffffff" />
-          {diagram.incomplete && <rect className="frame" x={2} y={2} width={diagram.width - 4} height={diagram.height - 4} />}
+          <rect width={diagram.width} height={height} fill="#ffffff" />
+          {diagram.incomplete && <rect className="frame" x={2} y={2} width={diagram.width - 4} height={height - 4} />}
           {diagram.elements.map((el, i) => <Shape key={i} el={el} />)}
+          {NOTICE.map((line, i) => (
+            <text key={line} className="notice" x={diagram.railX} y={diagram.height + (i + 1) * NOTICE_LINE}>{line}</text>
+          ))}
         </svg>
       </div>
     </div>

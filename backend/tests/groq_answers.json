@@ -1,0 +1,625 @@
+[
+ {
+  "name": "a",
+  "text": "Start Motor 1 when Start is pressed. Stop it when Stop is pressed. Start Motor 2 5 seconds after Motor 1 starts. Stop Motor 2 when Motor 1 stops.",
+  "rounds": [
+   {
+    "answers": [],
+    "replies": [
+     {
+      "devices": [
+       {
+        "said": "Motor 1",
+        "name": "Motor 1",
+        "kind": "output"
+       },
+       {
+        "said": "Motor 2",
+        "name": "Motor 2",
+        "kind": "output"
+       }
+      ],
+      "sentences": [
+       {
+        "text": "Press Start to run Motor 1.",
+        "source_quote": "Start Motor 1 when Start is pressed."
+       },
+       {
+        "text": "Press Stop to stop Motor 1.",
+        "source_quote": "Stop it when Stop is pressed."
+       },
+       {
+        "text": "Start Motor 2 5 seconds after Motor 1 starts.",
+        "source_quote": "Start Motor 2 5 seconds after Motor 1 starts."
+       },
+       {
+        "text": "Motor 2 must only run while Motor 1 is running.",
+        "source_quote": "Stop Motor 2 when Motor 1 stops."
+       }
+      ],
+      "assumptions": [],
+      "questions": []
+     }
+    ],
+    "status": "ready"
+   }
+  ]
+ },
+ {
+  "name": "b",
+  "text": "hey i want the belt to go when i hit the green start button, and after 10 boxes go past sensor 1 it should stop. reset button makes the count zero. stop button stops it anytime",
+  "rounds": [
+   {
+    "answers": [],
+    "replies": [
+     {
+      "devices": [
+       {
+        "said": "belt",
+        "name": "conveyor",
+        "kind": "output"
+       },
+       {
+        "said": "green start button",
+        "name": "Start",
+        "kind": "input"
+       },
+       {
+        "said": "stop button",
+        "name": "Stop",
+        "kind": "input"
+       },
+       {
+        "said": "reset button",
+        "name": "Reset",
+        "kind": "input"
+       },
+       {
+        "said": "sensor 1",
+        "name": "Sensor 1",
+        "kind": "input"
+       }
+      ],
+      "sentences": [
+       {
+        "text": "Press Start to run the conveyor.",
+        "source_quote": "hey i want the belt to go when i hit the green start button"
+       },
+       {
+        "text": "Count each box detected by Sensor 1.",
+        "source_quote": "after 10 boxes go past sensor 1"
+       },
+       {
+        "text": "After 10 boxes, stop the conveyor.",
+        "source_quote": "after 10 boxes go past sensor 1 it should stop"
+       },
+       {
+        "text": "Reset the count when Reset is pressed.",
+        "source_quote": "reset button makes the count zero"
+       },
+       {
+        "text": "Press Stop to stop the conveyor.",
+        "source_quote": "stop button stops it anytime"
+       }
+      ],
+      "assumptions": [],
+      "questions": []
+     }
+    ],
+    "status": "ready"
+   }
+  ]
+ },
+ {
+  "name": "c",
+  "text": "first motor one, then 5 sec later motor two, then 3 sec later motor three, everything off when stop is pressed",
+  "rounds": [
+   {
+    "answers": [],
+    "replies": [
+     {
+      "devices": [
+       {
+        "said": "motor one",
+        "name": "Motor 1",
+        "kind": "output"
+       },
+       {
+        "said": "motor two",
+        "name": "Motor 2",
+        "kind": "output"
+       },
+       {
+        "said": "motor three",
+        "name": "Motor 3",
+        "kind": "output"
+       }
+      ],
+      "sentences": [],
+      "assumptions": [],
+      "questions": [
+       {
+        "question": "What starts Motor 1?",
+        "about": "first motor one",
+        "options": [
+         "Press Start",
+         "Press Button 1"
+        ]
+       }
+      ]
+     }
+    ],
+    "status": "questions"
+   },
+   {
+    "answers": [
+     {
+      "question": "What starts Motor 1?",
+      "answer": "Press Start",
+      "about": "first motor one",
+      "replaces": ""
+     }
+    ],
+    "replies": [
+     {
+      "devices": [
+       {
+        "said": "Motor 1",
+        "name": "Motor 1",
+        "kind": "output"
+       },
+       {
+        "said": "Motor 2",
+        "name": "Motor 2",
+        "kind": "output"
+       },
+       {
+        "said": "Motor 3",
+        "name": "Motor 3",
+        "kind": "output"
+       }
+      ],
+      "sentences": [
+       {
+        "text": "Press Start to run Motor 1.",
+        "source_quote": "first motor one"
+       },
+       {
+        "text": "After 5 seconds, start Motor 2.",
+        "source_quote": "then 5 sec later motor two"
+       },
+       {
+        "text": "After 3 seconds, start Motor 3.",
+        "source_quote": "then 3 sec later motor three"
+       },
+       {
+        "text": "Press Stop to stop everything.",
+        "source_quote": "everything off when stop is pressed"
+       }
+      ],
+      "assumptions": [],
+      "questions": []
+     }
+    ],
+    "status": "ready"
+   }
+  ]
+ },
+ {
+  "name": "d",
+  "text": "Start the pump and stop it after some time.",
+  "rounds": [
+   {
+    "answers": [],
+    "replies": [
+     {
+      "devices": [],
+      "sentences": [],
+      "assumptions": [],
+      "questions": [
+       {
+        "question": "How long should the pump run before it stops?",
+        "about": "stop it after some time",
+        "options": [
+         "5 seconds",
+         "10 seconds",
+         "30 seconds",
+         "Other"
+        ]
+       }
+      ]
+     }
+    ],
+    "status": "questions"
+   },
+   {
+    "answers": [
+     {
+      "question": "How long should the pump run before it stops?",
+      "answer": "10 seconds",
+      "about": "stop it after some time",
+      "replaces": ""
+     }
+    ],
+    "replies": [
+     {
+      "devices": [
+       {
+        "said": "pump",
+        "name": "pump",
+        "kind": "output"
+       }
+      ],
+      "sentences": [
+       {
+        "text": "Press Start to run the pump.",
+        "source_quote": "Start the pump"
+       },
+       {
+        "text": "After 10 seconds, stop the pump.",
+        "source_quote": "stop it after some time"
+       }
+      ],
+      "assumptions": [],
+      "questions": []
+     }
+    ],
+    "status": "questions"
+   },
+   {
+    "answers": [
+     {
+      "question": "How long should the pump run before it stops?",
+      "answer": "10 seconds",
+      "about": "stop it after some time",
+      "replaces": ""
+     },
+     {
+      "question": "What starts the pump?",
+      "answer": "The Start button",
+      "about": "Start the pump",
+      "replaces": ""
+     }
+    ],
+    "replies": [
+     {
+      "devices": [
+       {
+        "said": "pump",
+        "name": "pump",
+        "kind": "output"
+       },
+       {
+        "said": "Start button",
+        "name": "Start",
+        "kind": "input"
+       }
+      ],
+      "sentences": [
+       {
+        "text": "Press Start to run the pump.",
+        "source_quote": "Start the pump"
+       },
+       {
+        "text": "After 10 seconds, stop the pump.",
+        "source_quote": "stop it after some time"
+       }
+      ],
+      "assumptions": [],
+      "questions": []
+     }
+    ],
+    "status": "ready"
+   }
+  ]
+ },
+ {
+  "name": "e",
+  "text": "When the Start button is pressed, run the conveyor. When the bottle sensor detects a bottle, stop the conveyor and open the fill valve for 6 seconds. After filling, close the valve, wait 1 second, and run the conveyor again. Do not fill the same bottle twice. Count each filled bottle. After 12 bottles, stop the conveyor and turn on the batch complete light. Pressing the Reset button clears the count and turns off the light. If no bottle is detected for 20 seconds while the conveyor is running, stop the conveyor and turn on the alarm until Reset is pressed. The Stop button stops everything but keeps the count.",
+  "rounds": [
+   {
+    "answers": [],
+    "replies": [
+     {
+      "devices": [
+       {
+        "said": "conveyor",
+        "name": "conveyor",
+        "kind": "output"
+       },
+       {
+        "said": "fill valve",
+        "name": "fill valve",
+        "kind": "output"
+       },
+       {
+        "said": "bottle sensor",
+        "name": "bottle sensor",
+        "kind": "input"
+       },
+       {
+        "said": "batch complete light",
+        "name": "batch complete light",
+        "kind": "output"
+       },
+       {
+        "said": "alarm",
+        "name": "alarm",
+        "kind": "output"
+       },
+       {
+        "said": "Start button",
+        "name": "Start button",
+        "kind": "input"
+       },
+       {
+        "said": "Stop button",
+        "name": "Stop button",
+        "kind": "input"
+       },
+       {
+        "said": "Reset button",
+        "name": "Reset button",
+        "kind": "input"
+       }
+      ],
+      "sentences": [
+       {
+        "text": "Press Start to run the conveyor.",
+        "source_quote": "When the Start button is pressed, run the conveyor."
+       },
+       {
+        "text": "When the bottle sensor detects a bottle, stop the conveyor.",
+        "source_quote": "When the bottle sensor detects a bottle, stop the conveyor and open the fill valve for 6 seconds."
+       },
+       {
+        "text": "When the bottle sensor detects a bottle, open the fill valve for 6 seconds.",
+        "source_quote": "When the bottle sensor detects a bottle, stop the conveyor and open the fill valve for 6 seconds."
+       },
+       {
+        "text": "After 6 seconds, close the fill valve.",
+        "source_quote": "After filling, close the valve"
+       },
+       {
+        "text": "After 1 second, run the conveyor.",
+        "source_quote": "wait 1 second, and run the conveyor again"
+       },
+       {
+        "text": "Count each bottle filled.",
+        "source_quote": "Count each filled bottle"
+       },
+       {
+        "text": "After 12 bottles, stop the conveyor.",
+        "source_quote": "After 12 bottles, stop the conveyor and turn on the batch complete light"
+       },
+       {
+        "text": "After 12 bottles, turn on the batch complete light.",
+        "source_quote": "After 12 bottles, stop the conveyor and turn on the batch complete light"
+       },
+       {
+        "text": "Press Reset to reset the count.",
+        "source_quote": "Pressing the Reset button clears the count and turns off the light"
+       },
+       {
+        "text": "Press Reset to turn off the batch complete light.",
+        "source_quote": "Pressing the Reset button clears the count and turns off the light"
+       },
+       {
+        "text": "If the bottle sensor stays inactive for 20 seconds while the conveyor is running, stop the conveyor.",
+        "source_quote": "If no bottle is detected for 20 seconds while the conveyor is running, stop the conveyor and turn on the alarm until Reset is pressed"
+       },
+       {
+        "text": "If the bottle sensor stays inactive for 20 seconds while the conveyor is running, turn on the alarm.",
+        "source_quote": "If no bottle is detected for 20 seconds while the conveyor is running, stop the conveyor and turn on the alarm until Reset is pressed"
+       },
+       {
+        "text": "Keep the alarm on until Reset is pressed.",
+        "source_quote": "If no bottle is detected for 20 seconds while the conveyor is running, stop the conveyor and turn on the alarm until Reset is pressed"
+       },
+       {
+        "text": "Press Stop to stop everything.",
+        "source_quote": "The Stop button stops everything but keeps the count"
+       }
+      ],
+      "assumptions": [
+       "A bottle is only filled once per detection.",
+       "The count is retained after Stop is pressed."
+      ],
+      "questions": []
+     },
+     {
+      "devices": [
+       {
+        "said": "conveyor",
+        "name": "conveyor",
+        "kind": "output"
+       },
+       {
+        "said": "fill valve",
+        "name": "fill valve",
+        "kind": "output"
+       },
+       {
+        "said": "bottle sensor",
+        "name": "bottle sensor",
+        "kind": "input"
+       },
+       {
+        "said": "batch complete light",
+        "name": "batch complete light",
+        "kind": "output"
+       },
+       {
+        "said": "alarm",
+        "name": "alarm",
+        "kind": "output"
+       },
+       {
+        "said": "Start button",
+        "name": "Start button",
+        "kind": "input"
+       },
+       {
+        "said": "Stop button",
+        "name": "Stop button",
+        "kind": "input"
+       },
+       {
+        "said": "Reset button",
+        "name": "Reset button",
+        "kind": "input"
+       }
+      ],
+      "sentences": [
+       {
+        "text": "Press Start to run the conveyor.",
+        "source_quote": "When the Start button is pressed, run the conveyor."
+       },
+       {
+        "text": "When the bottle sensor detects a bottle, stop the conveyor.",
+        "source_quote": "When the bottle sensor detects a bottle, stop the conveyor and open the fill valve for 6 seconds."
+       },
+       {
+        "text": "When the bottle sensor detects a bottle, open the fill valve for 6 seconds.",
+        "source_quote": "When the bottle sensor detects a bottle, stop the conveyor and open the fill valve for 6 seconds."
+       },
+       {
+        "text": "After 6 seconds, close the fill valve.",
+        "source_quote": "After filling, close the valve"
+       },
+       {
+        "text": "After 1 second, run the conveyor.",
+        "source_quote": "wait 1 second, and run the conveyor again"
+       },
+       {
+        "text": "Do not fill the same bottle twice.",
+        "source_quote": "Do not fill the same bottle twice."
+       },
+       {
+        "text": "Count each bottle detected by the bottle sensor.",
+        "source_quote": "Count each filled bottle"
+       },
+       {
+        "text": "When the count reaches 12 bottles, stop the conveyor and turn on the batch complete light.",
+        "source_quote": "After 12 bottles, stop the conveyor and turn on the batch complete light"
+       },
+       {
+        "text": "Press Reset to reset the count, turn off the batch complete light and turn off the alarm.",
+        "source_quote": "Pressing the Reset button clears the count and turns off the light"
+       },
+       {
+        "text": "When the conveyor is running and the bottle sensor is inactive for 20 seconds, stop the conveyor.",
+        "source_quote": "If no bottle is detected for 20 seconds while the conveyor is running, stop the conveyor and turn on the alarm until Reset is pressed"
+       },
+       {
+        "text": "When the conveyor is running and the bottle sensor is inactive for 20 seconds, turn on the alarm.",
+        "source_quote": "If no bottle is detected for 20 seconds while the conveyor is running, stop the conveyor and turn on the alarm until Reset is pressed"
+       },
+       {
+        "text": "Press Stop to stop everything while keeping the count.",
+        "source_quote": "The Stop button stops everything but keeps the count"
+       }
+      ],
+      "assumptions": [
+       "A bottle is only filled once per detection."
+      ],
+      "questions": []
+     },
+     {
+      "devices": [
+       {
+        "said": "conveyor",
+        "name": "conveyor",
+        "kind": "output"
+       },
+       {
+        "said": "fill valve",
+        "name": "fill valve",
+        "kind": "output"
+       },
+       {
+        "said": "bottle sensor",
+        "name": "bottle sensor",
+        "kind": "input"
+       },
+       {
+        "said": "batch complete light",
+        "name": "batch complete light",
+        "kind": "output"
+       },
+       {
+        "said": "alarm",
+        "name": "alarm",
+        "kind": "output"
+       },
+       {
+        "said": "Start button",
+        "name": "Start button",
+        "kind": "input"
+       },
+       {
+        "said": "Stop button",
+        "name": "Stop button",
+        "kind": "input"
+       },
+       {
+        "said": "Reset button",
+        "name": "Reset button",
+        "kind": "input"
+       }
+      ],
+      "sentences": [
+       {
+        "text": "Press Start to run the conveyor.",
+        "source_quote": "When the Start button is pressed, run the conveyor."
+       },
+       {
+        "text": "When the bottle sensor detects a bottle, stop the conveyor.",
+        "source_quote": "When the bottle sensor detects a bottle, stop the conveyor and open the fill valve for 6 seconds."
+       },
+       {
+        "text": "When the bottle sensor detects a bottle, open the fill valve for 6 seconds.",
+        "source_quote": "When the bottle sensor detects a bottle, stop the conveyor and open the fill valve for 6 seconds."
+       },
+       {
+        "text": "After 6 seconds, close the fill valve.",
+        "source_quote": "After filling, close the valve"
+       },
+       {
+        "text": "After 1 second, run the conveyor.",
+        "source_quote": "wait 1 second, and run the conveyor again"
+       },
+       {
+        "text": "Count each bottle detected by the bottle sensor.",
+        "source_quote": "Count each filled bottle"
+       },
+       {
+        "text": "When the count reaches 12 bottles, stop the conveyor and turn on the batch complete light.",
+        "source_quote": "After 12 bottles, stop the conveyor and turn on the batch complete light"
+       },
+       {
+        "text": "Press Reset to reset the count, turn off the batch complete light and turn off the alarm.",
+        "source_quote": "Pressing the Reset button clears the count and turns off the light"
+       },
+       {
+        "text": "If the bottle sensor stays inactive for 20 seconds while the conveyor is running, stop the conveyor.",
+        "source_quote": "If no bottle is detected for 20 seconds while the conveyor is running, stop the conveyor and turn on the alarm until Reset is pressed"
+       },
+       {
+        "text": "If the bottle sensor stays inactive for 20 seconds while the conveyor is running, turn on the alarm.",
+        "source_quote": "If no bottle is detected for 20 seconds while the conveyor is running, stop the conveyor and turn on the alarm until Reset is pressed"
+       },
+       {
+        "text": "Press Stop to stop everything.",
+        "source_quote": "The Stop button stops everything but keeps the count."
+       }
+      ],
+      "assumptions": [],
+      "questions": []
+     }
+    ],
+    "status": "cannot_build"
+   }
+  ]
+ }
+]
