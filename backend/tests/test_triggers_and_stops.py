@@ -465,6 +465,26 @@ def test_storing_too_much_or_too_little_is_rejected(text, target, held, reason):
         assert reason in " ".join(why for why, _ in checked_equations(text, on_target(target, held=held)).values())
 
 
+FOLLOWER = ("Start Motor 1 when Start is pressed. Stop it when Stop is pressed. Start Motor 2 5 seconds after Motor 1 starts. "
+            "Stop Motor 2 when Motor 1 stops.")
+
+
+@pytest.mark.parametrize("more, trip", [("", "STOP_BUTTON"), (" If the overload trips, stop Motor 1.", "OVERLOAD_RELAY")])
+def test_a_device_that_stops_together_with_another_one(more, trip, style):
+    """What stops Motor 1 cancels the whole sequence, so the last sentence is fulfilled in the same moment."""
+    plc = Program(FOLLOWER + more, style)
+    assert plc.press("START_BUTTON") == ONE and plc.run(4.8) == ONE and plc.run(0.5) == BOTH
+    assert plc.press(trip) == NONE and seen(plc, 12) == NONE
+    assert plc.press("START_BUTTON") == ONE and plc.press(trip) == NONE and seen(plc, 12) == NONE  # stopped before Motor 2 came
+
+
+@pytest.mark.parametrize("last", [
+    "Stop Motor 2 5 seconds after Motor 1 stops.", "When Motor 1 stops and Sensor 1 is active, stop Motor 2.", "When Motor 1 stops, start Motor 3."])
+def test_what_needs_more_than_the_stop_itself_is_still_refused(last):
+    result = process_text(FOLLOWER.replace("Stop Motor 2 when Motor 1 stops.", last))
+    assert result["ir_validation"]["status"] != "valid" and "MOTOR_1" in result["ir_validation"]["withheld"]
+
+
 def test_a_stop_between_steps_still_works_with_a_sensor_sequence(style):
     text = "When Sensor 2 is active, start Motor 1. After 5 seconds, start Motor 2. Press Stop to stop everything."
     plc = Program(text, style)

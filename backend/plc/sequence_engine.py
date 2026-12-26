@@ -140,6 +140,12 @@ class _NotOneChain(Exception):
     """The operations are valid but do not follow one another in a single order."""
 
 
+# "The Stop button stops everything but keeps the count". Not "keep the count of the boxes", which tells to count them.
+_KEEPS_COUNT = re.compile(
+    r"\b(?:keep|hold|retain|remember|save)s?\s+(?:the\s+|its\s+)?(?:[a-z]+\s+)?count(?:er)?\b(?!\s+(?:of|up|down|with|by|each|every)\b)"
+    r"|\bcount(?:er)?\s+(?:(?:is|must\s+be|should\s+be)\s+kept|stays|remains|must\s+stay)\b|\bwithout\s+(?:resetting|clearing|losing)\s+(?:the\s+)?count\b")
+
+
 class _Impossible(Exception):
     """The sequence can never run as described."""
 
@@ -555,6 +561,8 @@ class _Planner:
             if never:
                 word = "start" if never.state == SignalState.ON else "stop"
                 by_stop = [o for o in self.aborts if o.target == never.source and word == "stop"]
+                if by_stop and e.refs == [never] and not (e.starts or e.timer or e.before or e.inputs):
+                    continue  # "stop Motor 2 when Motor 1 stops": what stops Motor 1 cancels the whole sequence, so Motor 2 stops with it
                 if by_stop:
                     raise _Impossible(
                         f"the step for {who} can never be reached: it waits for {never.source} to stop, but only "
@@ -607,6 +615,9 @@ class _Planner:
         counters = [self.ir.counter(c) for step in plan.steps for c in step.counters]
         if not counters:
             return
+        if plan.stop and any(_KEEPS_COUNT.search(s.text) for s in self.ir.statements):
+            raise _Impossible("the count must be kept when the sequence is stopped, but a step of a sequence counts from zero each time it begins. "
+                              "The ladder cannot do that yet.", "Leave out that the count is kept, if it may begin at zero after a stop.")
         inside = {o.id for o in self.ir.operations if o.target in plan.outputs}
         for i, c in enumerate(counters):
             earlier = [k for k in counters[:i] if k.counts == c.counts]

@@ -686,6 +686,25 @@ def test_17_a_total_that_could_go_on_or_begin_again_is_refused():
         process_text(TWO_BATCHES.format("5"))["ir_validation"]["withheld"]["MOTOR_2"])
 
 
+KEPT = ("Press Start to run the conveyor. Count each bottle detected by the bottle sensor. After 3 bottles, stop the conveyor{lamp}. "
+        "When Reset is pressed, reset the count{off}. ")
+
+
+@pytest.mark.parametrize("stop", ["The Stop button stops everything but keeps the count.", "Press Stop to stop the conveyor and keep the count.",
+                                  "Press Stop to stop everything. The count stays."])
+def test_17_a_count_that_must_be_kept_is_refused_in_a_sequence(stop):
+    """A step counts from zero, so the bottles before Stop would be forgotten."""
+    result = process_text(KEPT.format(lamp=" and turn on the lamp", off=" and turn off the lamp") + stop)
+    assert result["ir_validation"]["status"] != "valid"
+
+
+def test_17_a_count_outside_of_a_sequence_is_kept(plc):
+    p = plc(KEPT.format(lamp="", off="") + "The Stop button stops everything but keeps the count.")
+    p.press("START_BUTTON")
+    assert [p.press("SENSOR") for _ in range(2)] == [{"CONVEYOR"}] * 2 and p.press("STOP_BUTTON") == set()
+    assert p.press("START_BUTTON") == {"CONVEYOR"} and p.press("SENSOR") == set()  # the third bottle
+
+
 def test_17_a_count_that_belongs_to_no_step_is_not_said_to_begin_again(plc):
     """Motor and lamp need no step bits, so the count goes on whatever the motor does. The texts have to say the same."""
     p = plc(f"{AFTER_THE_MOTOR} Count products with Sensor 1. After the motor starts and after 5 products, turn on the lamp.")
