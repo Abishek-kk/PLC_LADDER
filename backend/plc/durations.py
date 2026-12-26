@@ -252,6 +252,14 @@ _ONE_AT_ONCE = re.compile(
     rf"(?:(?!\b(?:and|when|if|after)\b)[^.,;])+?\s+(?:after\s+(?:another\s+)?{_TIME}|{_TIME}\s+later)\b)")
 
 
+# "Start Motor 1 and 5 seconds later Motor 2": the same command for Motor 2, and only that one has the delay.
+_ONE_LATER = re.compile(
+    rf"\b(?P<verb>(?:start|stop|open|close|activate|deactivate|extend|retract|(?:turn|switch)\s+(?:on|off)))\s+(?P<first>(?:(?!\b(?:and|when|if|after)\b)[^.,;])+?)"
+    rf"(?P<joint>,?\s+and\s+(?:then\s+)?|,\s+then\s+)(?P<time>(?:after\s+(?:another\s+)?{_TIME}|{_TIME}\s+later)),?\s+"
+    r"(?P<other>(?!(?:when|if|once|while|then|it|they|both)\b)(?:(?!(?:start|stop|run|open|close|turn|switch|activate|deactivate|extend|retract)(?:s|e?d)?\b"
+    r"|(?:and|must|should|will|is|are|on|off|when|if|after)\b)[\w-]+\s*){1,4})(?=$|[.,;]|(?:and|when|if)\b)")
+
+
 def say_commands_fully(text: str) -> str:
     """Before the text is cut into sentences: 'wait until C, then ...' is 'once C, ...', and 'switch the pump on and off again
     after 20 seconds' has two commands."""
@@ -275,6 +283,7 @@ def say_commands_fully(text: str) -> str:
     text = re.sub(r"\bwithout\s+(?:(?:any|a|further|more|additional)\s+)*delays?\b", "immediately", text)
     text = _HOLD_TO.sub(held, text)
     text = _ONE_AT_ONCE.sub(each, text)
+    text = _ONE_LATER.sub(r"\g<verb> \g<first>\g<joint>\g<time> \g<verb> \g<other>", text)
     return _OTHER_STATE.sub(other, _WAIT_UNTIL.sub(until, text))
 
 

@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from 'react';
-import { ZoomIn, ZoomOut, RotateCcw, Download, MoveHorizontal, ShieldCheck } from 'lucide-react';
+import { ZoomIn, ZoomOut, RotateCcw, Download, MoveHorizontal, ShieldCheck, TriangleAlert } from 'lucide-react';
 
 interface Cell {
   x: number;
@@ -28,7 +28,7 @@ interface Block extends Omit<Cell, 'lineY'> {
   pins: Pin[];
 }
 
-type TextRole = 'heading' | 'title' | 'expression' | 'instruction' | 'note';
+type TextRole = 'warning' | 'heading' | 'title' | 'expression' | 'instruction' | 'note';
 
 export type DiagramElement =
   | { type: 'rail'; side: 'left' | 'right'; x: number; y1: number; y2: number }
@@ -48,6 +48,8 @@ export interface DiagramData {
   height: number;
   railX: number;
   rightRailX: number;
+  /** Something was not understood or withheld. The drawing says so itself, so that an exported picture does as well. */
+  incomplete?: boolean;
 }
 
 interface Props {
@@ -77,6 +79,8 @@ const STYLE = `
   .letter { font-weight: 700; fill: #15803D; }
   .kind { font-weight: 700; fill: #5B21B6; }
   .number { font-size: 12px; font-weight: 700; fill: #475569; }
+  .warning { font-family: Inter, Arial, sans-serif; font-weight: 700; fill: #DC2626; }
+  .frame { stroke: #DC2626; stroke-width: 4; fill: none; }
   .heading, .title { font-family: Inter, Arial, sans-serif; font-weight: 600; }
   .heading { fill: #64748B; }
   .expression { fill: #1D4ED8; }
@@ -145,7 +149,12 @@ export default function LadderDiagram({ diagram, checkedRungs }: Props) {
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-5 py-3">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
           <h2 className="text-sm font-semibold text-ink">Ladder Logic Diagram</h2>
-          {checkedRungs !== undefined && checkedRungs > 0 && (
+          {diagram.incomplete ? (
+            <span className="inline-flex items-center gap-1 rounded-full bg-error/10 px-2 py-0.5 text-xs font-semibold text-error" role="alert">
+              <TriangleAlert className="h-3.5 w-3.5" />
+              INCOMPLETE: do not use this ladder
+            </span>
+          ) : checkedRungs !== undefined && checkedRungs > 0 && (
             <span className="inline-flex items-center gap-1 text-xs text-success"
               title="Contacts, branches, coils and blocks were read back from this drawing and compared with the Boolean equations.">
               <ShieldCheck className="h-3.5 w-3.5" />
@@ -182,11 +191,12 @@ export default function LadderDiagram({ diagram, checkedRungs }: Props) {
           viewBox={`0 0 ${diagram.width} ${diagram.height}`}
           style={{ display: 'block', margin: '0 auto', width: diagram.width * zoom, height: diagram.height * zoom, maxWidth: 'none' }}
           role="img"
-          aria-label={`Ladder diagram with ${diagram.rungs.length} rungs`}
+          aria-label={`${diagram.incomplete ? 'Incomplete ladder' : 'Ladder'} diagram with ${diagram.rungs.length} rungs`}
           xmlns="http://www.w3.org/2000/svg"
         >
           <defs><style>{STYLE}</style></defs>
           <rect width={diagram.width} height={diagram.height} fill="#ffffff" />
+          {diagram.incomplete && <rect className="frame" x={2} y={2} width={diagram.width - 4} height={diagram.height - 4} />}
           {diagram.elements.map((el, i) => <Shape key={i} el={el} />)}
         </svg>
       </div>

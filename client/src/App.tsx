@@ -31,6 +31,7 @@ interface LadderResult {
     issues: { message: string; severity: string; suggestion: string }[];
   };
   diagram: DiagramData;
+  ir_validation?: { status: string; withheld: Record<string, string> };
   ladder_validation?: { checked_rungs: number };
   timers_counters?: TimerTable;
   memory?: MemoryMap;
@@ -289,6 +290,8 @@ export default function App() {
             <ValidationPanel
               issues={ladderResult.program.issues}
               rungCount={ladderResult.program.rungs.length}
+              incomplete={ladderResult.ir_validation !== undefined && ladderResult.ir_validation.status !== 'valid'}
+              withheld={Object.keys(ladderResult.ir_validation?.withheld ?? {})}
             />
 
             {/* Components */}

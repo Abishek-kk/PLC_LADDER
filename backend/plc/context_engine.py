@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from .detection import name_the_sensors
+from .dictionary import OUTPUT_LOOKUP
 from .parser import ParsedInstruction, ParsedEntity, ParsedAction, named_outputs
 
 
@@ -37,12 +38,13 @@ _CONDITION_DEVICE_PATTERN = re.compile(
 
 
 def enrich_instructions(
-    instructions: list[ParsedInstruction],
+    instructions: list[ParsedInstruction], names: dict[str, str] | None = None,
 ) -> list[ParsedInstruction]:
+    """`names` says what the devices are called that were given a number, see `names`."""
     if not instructions:
         return instructions
 
-    name_the_sensors(instructions)
+    name_the_sensors(instructions, names or {})
     for i, inst in enumerate(instructions):
         inst.execution_order = i + 1
         inst.sources = [(i + 1, inst.original)]
@@ -58,6 +60,9 @@ def enrich_instructions(
     _handle_termination_groups(instructions)
     _mark_sequence_steps(instructions)
     _reevaluate_ambiguity(instructions)
+    for inst in instructions:
+        for e in inst.outputs:
+            e.called = (names or {}).get(e.canonical, "")
 
     return instructions
 
@@ -130,9 +135,9 @@ def _resolve_references(instructions: list[ParsedInstruction]) -> None:
                         span=(0, 0),
                     ))
 
-        all_match = re.search(r"\ball\s+(\w+s?)\b", text)
-        if all_match:
-            type_word = all_match.group(1).rstrip("s").upper()
+        for group in re.finditer(r"\ball\s+(?:of\s+)?(?:the\s+)?(\w+)\b", text):  # "stop all motors and all valves"
+            word = group.group(1).rstrip("s")
+            type_word = next((canonical for name, canonical in OUTPUT_LOOKUP if name == word), word.upper())
             # "all motors" includes motors that are only named in a later sentence.
             later = [o.canonical for i in instructions[instructions.index(inst) + 1:] for o in i.outputs]
             matching = list(dict.fromkeys(

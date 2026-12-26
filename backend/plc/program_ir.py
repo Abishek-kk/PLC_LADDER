@@ -119,6 +119,15 @@ class Timer(_Strict):
     text: str = ""
 
 
+class Flash(_Strict):
+    """A light that is on and off by turns for as long as something switches it on."""
+    device: str
+    on: Timer
+    off: Timer
+    statements: list[str]
+    note: str = ""  # what was concluded because it is not said
+
+
 class Counter(_Strict):
     id: str
     type: CounterType
@@ -260,6 +269,7 @@ class ProgramIR(_Strict):
     unresolved: list[Unresolved] = Field(default_factory=list)
     questions: list[Question] = Field(default_factory=list)
     restart_inhibits: list[RestartInhibit] = Field(default_factory=list)  # one per output at most
+    flashes: list[Flash] = Field(default_factory=list)  # one per light at most
 
     def device(self, device_id: str) -> Optional[Device]:
         return next((d for d in self.devices if d.id == device_id), None)

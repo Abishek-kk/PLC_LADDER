@@ -18,7 +18,8 @@ from pydantic import Field
 from .binding import looks_like_command
 from .expressions import CounterDone, Edge, signals
 from .ir import ClarificationIssue, CounterType, TimerType
-from .ir_builder import describe_trigger, split_device_id, trigger_signature, uses_stop_device
+from .ir_builder import describe_trigger, trigger_signature, uses_stop_device
+from .names import kind_of
 from .program_ir import (
     ActionType, Condition, ConditionKind, ControlKind, DeviceRole, MemoryRuleKind, Operation, OperationRole, ProgramIR, SignalState, Timer,
     Trigger, _Strict, trigger_expression,
@@ -301,7 +302,8 @@ class _Planner:
 
     def plan(self, devices: list[str]) -> None:
         events = self._events(devices)
-        linked = any(self._links(o) for e in events for o in e.operations) or any(
+        comes_back = self._comes_back(devices, events)
+        linked = comes_back or any(self._links(o) for e in events for o in e.operations) or any(
             e.after or e.starts and e.stops for e in events)
         if (len(events) < 2 or not linked) and not any(e.before or self._has_requirement(e) for e in events):
             return
@@ -312,7 +314,7 @@ class _Planner:
             self._check_understood(devices, events)
             self._check_new_press(events, stops)
             drafts = self._chain(devices, events)
-            plan = self._describe(devices, drafts, stops, needs_memory)
+            plan = self._describe(devices, drafts, stops, needs_memory, comes_back)
         except _NotOneChain as problem:
             if self._drops_out(events):
                 for d in devices:
@@ -332,6 +334,15 @@ class _Planner:
                 self.report.blocked.setdefault(d, (str(problem), problem.suggestion))
             return
         self.report.plans.append(plan)
+
+    def _comes_back(self, devices: list[str], events: list[_Event]) -> bool:
+        """'Press Start to run the conveyor. When S1 is on, stop it. When S1 is off, start it': S1 is off already when the PLC starts, but the
+        conveyor has to wait for the start button. Only then do the two rules about S1 hold, again and again until it is stopped."""
+        if len(devices) > 1 or len(events) != 3 or any(e.timed.timer or e.refs or len(e.trigger) != 1 or len(e.trigger[0]) != 1 for e in events):
+            return False
+        by = {(bool(e.starts), c.source, c.state) for e in events for c in e.inputs if not self._has_requirement(e)}
+        return any((False, source, SignalState.ON) in by and (True, source, SignalState.OFF) in by and "BUTTON" not in source for _, source, _ in by) \
+            and any(starts and kind_of(source) == "START_BUTTON" and state == SignalState.ON for starts, source, state in by)
 
     def _begins_by_sensor(self, event: _Event) -> bool:
         """Whether a sensor alone can begin the sequence with this event. Unlike a push button, it can stay on for as long as it likes."""
@@ -430,7 +441,7 @@ class _Planner:
                               for e in events)
             raise _Impossible(f"the sequence can never start ({waits}).",
                               "Say which button or sensor starts the first step.")
-        with_start = [e for e in roots if any(split_device_id(d)[0] == "START_BUTTON" for c in e.timed.inputs for d in self._devices_of(c))]
+        with_start = [e for e in roots if any(kind_of(d) == "START_BUTTON" for c in e.timed.inputs for d in self._devices_of(c))]
         return (with_start or roots)[0]
 
     @staticmethod
@@ -560,12 +571,12 @@ class _Planner:
 
     # -- result --------------------------------------------------------
 
-    def _describe(self, devices: list[str], drafts: list[_Draft], stops: list[Operation], needs_memory: bool
-                  ) -> SequencePlan:
+    def _describe(self, devices: list[str], drafts: list[_Draft], stops: list[Operation], needs_memory: bool,
+                  comes_back: bool) -> SequencePlan:
         if any(self.ir.timer_of(o) for o in stops):
             raise _NotOneChain("it has a delayed stop.")
         plan_id = f"SEQ{len(self.report.plans) + 1}"
-        repeat = self._close_cycle(drafts, needs_memory)
+        repeat = self._close_cycle(drafts, needs_memory, comes_back)
         kinds = {c.kind for c in self.ir.controls}
         resets = [o for o in self.resets if o.target in devices]
         stop, reset = self._merged(stops), self._merged(resets)
@@ -574,7 +585,7 @@ class _Planner:
         steps = [self._step(plan_id, i, drafts, bool(stop), devices) for i in range(len(drafts))]
         if repeat == Repeat.CONTINUOUS and drafts[-1].loops_to is not None:
             for step in steps[drafts[-1].loops_to:]:
-                step.transitions[0].needs_new_signal = bool(step.sensors) and not step.counters
+                step.transitions[0].needs_new_signal = bool(step.sensors) and not step.counters and not comes_back
         plan = SequencePlan(
             id=plan_id, outputs=devices, start=start, permissives=self._permissives(drafts), stop=stop, reset=reset,
             runs_while=self._runs_while(drafts),
@@ -587,6 +598,7 @@ class _Planner:
         self._check_restart(plan)
         if needs_memory:  # without step bits a count does not belong to a step
             self._check_counts(plan)
+            self._check_late_start(plan)
             self._report_start_and_stop(plan, stops, drafts)
         return plan
 
@@ -613,6 +625,16 @@ class _Planner:
                     f"step {step.number} ({_names(step.active_outputs) or 'all outputs off'}) begins"
                     + (", not only when it is reset." if resets else ", because nothing says what resets it."),
                     "Only what is counted during this step brings the sequence to the next one.")
+
+    def _check_late_start(self, plan: SequencePlan) -> None:
+        """'Start stops the lamp and starts the motor. Sensor 1 turns on the lamp': as a sequence, Start would do nothing before Sensor 1."""
+        begins = {self.ir.condition(c).source for a in plan.start for c in a}
+        for step in plan.steps[1:]:
+            for op in [o for o in self.ir.operations if o.id in step.operations and o.action == ActionType.TURN_ON]:
+                only = [self.ir.condition(a[0]).source for a in self.ir.device_trigger(op) if len(a) == 1]
+                if "START_BUTTON" in only and "START_BUTTON" not in begins:
+                    raise _Impossible(f"it is not clear whether START_BUTTON may also start {op.target} before {_names(sorted(begins))} has begun "
+                                      "the sequence.", f"Say 'Independently, ...' in the instruction of {op.target}, or say what has to come first.")
 
     def _check_restart(self, plan: SequencePlan) -> None:
         """A sequence begins again on its own start signal. A restart by anything else would have to stop and start it at once."""
@@ -641,9 +663,13 @@ class _Planner:
             merged += [a for a in self.ir.signal_trigger(op) if a not in merged]
         return merged
 
-    def _close_cycle(self, drafts: list[_Draft], needs_memory: bool) -> Repeat:
+    def _close_cycle(self, drafts: list[_Draft], needs_memory: bool, comes_back: bool) -> Repeat:
         kinds = {c.kind for c in self.ir.controls}
         last = drafts[-1]
+        if comes_back:
+            drafts.pop()
+            drafts[-1].loops_to = 0
+            return Repeat.CONTINUOUS
         started_before = {d for draft in drafts[:-2] for d in draft.on} - set(drafts[-2].on)
         runs_again = sorted(started_before & set(last.entry.starts))
         start_inputs = drafts[0].entry.inputs
@@ -816,7 +842,7 @@ class _Planner:
                     f"{_names(started)} starts after {describe_trigger(self.ir, pressed[0].trigger)}, because the instructions name it "
                     f"after the step in which that stops {_names(o.target for o in pressed)}.",
                     "If it must stop everything instead, say 'Stop everything when Stop is pressed' as the last instruction.")
-        if any(split_device_id(self.ir.condition(c).source)[0] == "EMERGENCY_STOP" for a in plan.stop for c in a):
+        if any(kind_of(self.ir.condition(c).source) == "EMERGENCY_STOP" for a in plan.stop for c in a):
             self.report.warn(
                 "The emergency stop in this ladder only cancels the sequence. It does not replace a safety-rated "
                 "emergency-stop circuit.", "Wire the emergency stop through dedicated safety hardware.")

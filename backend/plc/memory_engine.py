@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Iterable, Optional
 
-from .boolean_engine import FIRST_SCAN_DONE, BlockKind, Equation, Role, expand_edges, lock_bit, output_targets
+from .boolean_engine import FIRST_SCAN_DONE, BlockKind, Equation, Role, expand_edges, flash_bit, flash_timers, lock_bit, output_targets
 from .boolean_validator import Scan, before, control_of, done_bits, example, outputs_using
 from .expressions import FALSE, Memory, TimerDone, all_of, any_of, negate, signals, to_text
 from .ir import CounterType, PowerUp, Rung, TimerType
@@ -410,6 +410,11 @@ def _kind_and_purpose(e: Equation, plans: list[SequencePlan], owner: str) -> tup
         if e.target == lock_bit(owner):
             return MemoryKind.SIGNAL, (f"remembers that {owner} was stopped while its start signal was there, so that it does not start "
                                        "again until that has ended and come again")
+        if e.target == flash_bit(owner):
+            return MemoryKind.RUN_STATE, f"on for as long as {owner} is to flash"
+        if e.timer and e.timer.id in flash_timers(owner):
+            on = e.timer.id == flash_timers(owner)[0]
+            return MemoryKind.EVENT, f"the time that {owner} is {'on' if on else 'off'} in each flash is over"
         if e.timer:
             over = e.timer.type == TimerType.TON
             return MemoryKind.EVENT, (f"the delay before {owner} starts is over" if over else

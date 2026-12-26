@@ -42,12 +42,12 @@ def what_is_missing(text: str) -> str:
             f"Name the sensor, for example '{m.group()} by Sensor 1'.")
 
 
-def name_the_sensors(instructions: list[ParsedInstruction]) -> None:
+def name_the_sensors(instructions: list[ParsedInstruction], names: dict[str, str]) -> None:
     """Fills in the sensor where exactly one is said to detect the thing."""
     texts = [i.original for i in instructions]
     for at, inst in enumerate(instructions):
         m = unnamed(inst.original)
-        found = _detectors(texts, singular(m.group("thing"))) if m and m.group("thing") else {}
+        found = _detectors(texts, singular(m.group("thing")), names) if m and m.group("thing") else {}
         if len(found) != 1:
             continue
         sensor, = found.values()
@@ -56,7 +56,7 @@ def name_the_sensors(instructions: list[ParsedInstruction]) -> None:
         instructions[at] = said
 
 
-def _detectors(texts: list[str], thing: str) -> dict[str, str]:
+def _detectors(texts: list[str], thing: str, names: dict[str, str]) -> dict[str, str]:
     """The sensors that are said to detect the thing, by their name in the program, with the words for them."""
     found: dict[str, str] = {}
     for text in texts:
@@ -64,7 +64,7 @@ def _detectors(texts: list[str], thing: str) -> dict[str, str]:
             if "BUTTON" in e.canonical:
                 continue
             before, after = text[:e.span[0]], text[e.span[1]:]
-            label = re.search(r"\b(?:the|a)\s+([a-z]+)\s+$", before)
+            label = re.search(r"\b(?:the|a)\s+([a-z]+)\s+$", before) or re.fullmatch(r"([a-z]+)", names.get(e.canonical, ""))
             sees = re.match(rf"{_SEES}(?P<thing>[a-z]+)", after)
             seen_by = _ABOUT.search(before) and any(
                 singular(w.group()) == thing and re.match(_BY, before[w.start():]) for w in re.finditer(r"[a-z]+", before))

@@ -29,7 +29,8 @@ STUB = 12          # wire between the box and the edge of its cell
 
 # Font size and widest average character in px. The client draws the texts in these sizes.
 NAME = (11, 6.7)
-TEXTS = {"heading": (12, 7.2), "title": (12, 7.2), "expression": (11, 6.7), "instruction": (11, 6.4), "note": (11, 6.4)}
+TEXTS = {"warning": (13, 8.4), "heading": (12, 7.2), "title": (12, 7.2), "expression": (11, 6.7), "instruction": (11, 6.4),
+         "note": (11, 6.4)}
 TEXT_LINE = 16
 
 POLARITY_NOTE = (
@@ -44,13 +45,18 @@ _COUNTER_PINS = {CounterType.CTU: ("CU", "R"), CounterType.CTD: ("CD", "LD")}
 
 
 def generate_diagram(program: LadderProgram) -> dict:
-    """Convert a LadderProgram into drawable elements for SVG rendering."""
+    """Convert a LadderProgram into drawable elements for SVG rendering.
+
+    A drawing of an incomplete ladder says so itself, above and below the rungs, so that an exported picture says it as well.
+    """
     coil_width = max([_cell(o.name) for r in program.rungs for o in r.outputs], default=MIN_CELL)
     needed = [LEAD + max(map(_width, _networks(r))) + _block_width(r) for r in program.rungs]
     right = max(RAIL_X + max(needed, default=0) + LEAD + coil_width, MIN_WIDTH - MARGIN)
     page = _Page(right, coil_width)
 
-    y = page.text("heading", f"{program.title}: {program.notation}", MARGIN) + TEXT_LINE
+    warning = _incomplete(program.withheld) if program.incomplete and program.rungs else ""
+    y = page.text("warning", warning, MARGIN) + TEXT_LINE / 2 if warning else MARGIN
+    y = page.text("heading", f"{program.title}: {program.notation}", y) + TEXT_LINE
     top, rungs = y - TEXT_LINE / 2, []
     for rung in program.rungs:
         bottom = page.draw(rung, y)
@@ -60,11 +66,18 @@ def generate_diagram(program: LadderProgram) -> dict:
     if rungs:
         page.add("rail", side="left", x=RAIL_X, y1=top, y2=y - TEXT_LINE)
         page.add("rail", side="right", x=right, y1=top, y2=y - TEXT_LINE)
+        if warning:
+            y = page.text("warning", warning, y) + TEXT_LINE / 2
         y = page.text("note", POLARITY_NOTE, y)
         if any(r.logic.stop_conditions for r in program.rungs):
             y = page.text("note", SAFETY_NOTE, y)
     return {"elements": page.elements, "rungs": rungs, "width": right + MARGIN, "height": y + MARGIN,
-            "railX": RAIL_X, "rightRailX": right}
+            "railX": RAIL_X, "rightRailX": right, "incomplete": bool(warning)}
+
+
+def _incomplete(withheld: list[str]) -> str:
+    missing = f"There is no rung for {', '.join(withheld)}." if withheld else "Not every instruction was understood."
+    return f"INCOMPLETE - DO NOT USE. {missing} Answer the open questions and generate the ladder again."
 
 
 def time_literal(seconds: float) -> str:

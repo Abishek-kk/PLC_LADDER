@@ -2,7 +2,7 @@
 
 import pytest
 
-from plc.lights import is_light, tell_lights_apart
+from plc.names import is_light, tell_devices_apart as tell_lights_apart
 from plc.pipeline import process_text
 from ladder_reader import Program
 from test_ir import messages

@@ -47,7 +47,7 @@ _WORDS = [
     ("NOT_ALL", r"not\s+(?:both|all)(?:\s+of)?"),
     ("ANY", r"any"),
     ("NONE_OF", r"(?:none|neither)\s+of"),
-    ("ALL_OF", r"(?:all|each|both)(?:\s+(?:two|three|four))?\s+of|all"),
+    ("ALL_OF", r"(?:all|each|both)(?:\s+(?:two|three|four))?\s+of|all(?:\s+(?:two|three|four|five|six)(?!\s+of))?"),
     ("UNLESS", r"unless|except\s+(?:when|if)|(?:but\s+)?(?:never|not)\s+(?:when|if|while)"),
     ("NEITHER", r"neither"), ("EITHER", r"either"), ("BOTH", r"both"),
     ("NOT_ANY", r"but\s+not(?!\s+(?:both|together|when|if))"),
@@ -80,6 +80,17 @@ def compares(text: str, end: int) -> tuple[bool, int] | None:
         if m:
             return equal, m.end()
     return None
+
+
+def words(text: str, start: int, end: int) -> list[re.Match]:
+    """The words of this part that the grammar understands."""
+    return list(_TOKEN.finditer(text, start, min(end, len(text))))
+
+
+def quantity(text: str) -> re.Match | None:
+    """'at least two of the three doors ...': a number of devices, in words that are not next to the devices."""
+    return next((m for m in _TOKEN.finditer(text) if m.lastgroup in _QUANTIFIERS | {"COUNTED", "MIN_COUNT", "EITHER"}
+                 or m.group("COUNTED") or m.group("MIN_COUNT")), None)
 
 
 def leftover(text: str) -> str:

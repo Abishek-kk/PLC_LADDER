@@ -1,7 +1,6 @@
 """Sequence engine tests: plan, state, transition conditions and outputs, checked scan by scan."""
 
 import random
-import re
 
 import pytest
 
@@ -550,10 +549,7 @@ def test_operations_behind_the_steps(text, operations):
 def test_labelled_dataset():
     """Correct results may only increase. The entries that still fail are listed by `evaluate_sequences.py -v`."""
     outcome = evaluate()
-    assert {got for *_, got in outcome["wrong"]} == {"NONE"}, "a sequence was planned, but in the wrong order"
-    assert len(outcome["wrong"]) <= 1 and len(outcome["refused"]) <= 3
-    for text, *_ in outcome["wrong"]:
-        assert re.search("in which order|does not wait for START_BUTTON", messages(process_text(text), "warning"))
+    assert not outcome["wrong"] and len(outcome["refused"]) <= 3
 
 
 # ── Output for the later stages ──

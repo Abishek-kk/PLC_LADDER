@@ -567,6 +567,54 @@ def lock_bit(device: str) -> str:
     return f"{device}_LOCK"
 
 
+# ── Flashing lights ──
+
+def flash_bit(light: str) -> str:
+    """The bit that is on as long as the light is to flash."""
+    return f"{light}_FLASH"
+
+
+def flash_timers(light: str) -> tuple[str, str]:
+    return f"{light}_ON", f"{light}_OFF"
+
+
+def add_flashing(ir: ProgramIR, equations: list[Equation]) -> list[Equation]:
+    """What switched the light on now switches its flash bit, and two timers switch the light by turns while that is on.
+
+    Whoever waits for the light waits for the flashing, and not for a single flash.
+    """
+    result: list[Equation] = []
+    flashing = {f.device: f for f in ir.flashes if any(e.target == f.device and e.role == Role.OUTPUT for e in equations)}
+    bits: dict[Expression, Expression] = {Device(id=d): Memory(id=flash_bit(d)) for d in flashing}
+    for e in equations:
+        e = _reads(e, bits) if bits else e
+        flash = flashing.get(e.target)
+        if not flash:
+            result.append(e)
+            continue
+        light, bit = e.target, Memory(id=flash_bit(e.target))
+        on, off = flash_timers(light)
+        words = light.replace("_", " ").title()
+        result += [
+            e.model_copy(update={"target": bit.id, "role": Role.MEMORY, "title": f"{words}: flashes while this is on"}),
+            Equation(target=f"{on}_TIME", role=Role.MEMORY, title=f"{words}: on time of each flash", operations=e.operations,
+                     start=all_of([bit, negate(TimerDone(id=off))]), timer=TimerBlock(id=on, type=TimerType.TON, preset=flash.on.preset)),
+            Equation(target=f"{off}_TIME", role=Role.MEMORY, title=f"{words}: off time between two flashes", operations=e.operations,
+                     start=TimerDone(id=on), timer=TimerBlock(id=off, type=TimerType.TON, preset=flash.off.preset)),
+            Equation(target=light, role=Role.OUTPUT, title=f"{words}: flashing", operations=e.operations, start=bit,
+                     blocks=(Block(kind=BlockKind.TIME, when=TimerDone(id=on)),)),
+        ]
+    return result
+
+
+def _reads(e: Equation, bits: dict[Expression, Expression]) -> Equation:
+    names = {d.key: bit for d, bit in bits.items()}
+    return e.model_copy(update={
+        "start": e.start and substitute(e.start, names),
+        "blocks": tuple(b.model_copy(update={"when": substitute(b.when, names)}) for b in e.blocks),
+        "counter": e.counter and e.counter.model_copy(update={"reset": e.counter.reset and substitute(e.counter.reset, names)})})
+
+
 def _counter_title(c: Counter) -> str:
     things = f" ({c.noun})" if c.noun else ""
     return f"count down from {c.preset}{things}" if c.type == CounterType.CTD else f"count to {c.preset}{things}"

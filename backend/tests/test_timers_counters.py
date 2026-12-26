@@ -1183,7 +1183,5 @@ def test_labelled_dataset(section):
     faults = {text: fault for _, text, expected in cases if (fault := check(text, expected, "SET_RESET"))}
     refusals = [t for t, f in faults.items() if f.startswith("REFUSED")]
     wrong = {t: f for t, f in faults.items() if t not in refusals}
-    # "Start the pump 5 after Start is pressed" is read as pump number 5, which is said in a warning.
-    known = {"U": ["Start the pump 5 after Start is pressed."], "W": ["Start the fan 5 after Start is pressed."]}.get(section, [])
-    assert list(wrong) == known, wrong
+    assert not wrong
     assert len(refusals) <= {"G": 1, "H": 1, "U": 2, "W": 4, "X": 7}.get(section, 0), refusals

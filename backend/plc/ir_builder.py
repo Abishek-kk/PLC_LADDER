@@ -13,7 +13,7 @@ from .dictionary import ABORT_INPUTS, INPUTS, MOMENTARY_PATTERNS, OUTPUTS
 from .durations import asks_for_pause, is_wait
 from .expressions import all_of, negate, paths, satisfying_values, to_text
 from .ir import CounterType, TimerType
-from .lights import is_light
+from .names import kind_of
 from .memory_grammar import is_retentive, read_rule
 from .parser import ParsedInstruction, named_outputs
 from .program_ir import (
@@ -22,6 +22,7 @@ from .program_ir import (
     SignalState, State, StateValue, Statement, Timer, Trace, Trigger, Unresolved, trigger_expression,
 )
 from .relationship_graph import RelationshipEdge, RelationshipGraph, RelType
+from .unread import POWER_WORDS, unread_words
 
 # LEVEL_SENSOR is split into these two by the context engine.
 _INPUT_TYPES = set(INPUTS) | {"LEVEL_LOW", "LEVEL_HIGH"}
@@ -65,10 +66,10 @@ def split_device_id(device_id: str) -> tuple[str, int | None]:
 
 
 def device_role(device_id: str) -> DeviceRole | None:
-    base = split_device_id(device_id)[0]
-    if base in _OUTPUT_TYPES or is_light(device_id):
+    kind = kind_of(device_id)
+    if kind in _OUTPUT_TYPES:
         return DeviceRole.OUTPUT
-    return DeviceRole.INPUT if base in _INPUT_TYPES else None
+    return DeviceRole.INPUT if kind in _INPUT_TYPES else None
 
 
 def _no_sensor(noun: str) -> str:
@@ -83,7 +84,7 @@ def uses_stop_device(ir: ProgramIR, op: Operation) -> bool:
     """A stop caused by a stop button or a protective device. What it means for the process is decided by `_Builder._role_of_stop`."""
     trigger = ir.device_trigger(op)
     return op.action in _ENDS_ON and bool(trigger) and all(
-        any(split_device_id(ir.condition(c).source)[0] in ABORT_INPUTS for c in alternative)
+        any(kind_of(ir.condition(c).source) in ABORT_INPUTS for c in alternative)
         for alternative in trigger)
 
 
@@ -111,6 +112,7 @@ class _Builder:
     def __init__(self) -> None:
         self.counted: list[_Counted] = []
         self.counters: dict[str, _Counted] = {}  # counter id -> what it counts
+        self.being_built: list[_Counted] = []    # counts whose counter is not complete yet
         self.reset_values: dict[str, list[int | None]] = {}  # operation id -> 10 in "set the counter to 10 when S"
         self.count_problems: list[str] = []
         self.reset_nouns: dict[str, str] = {}  # operation id -> "bottle" in "reset the bottle counter"
@@ -155,6 +157,8 @@ class _Builder:
             if (counting or gives_number) and not usable and not binding.holds and not binding.problems:
                 continue  # it only says what is counted
             if controlled and not usable and not binding.holds:
+                if binding.unread:
+                    self.ir.unresolved.append(Unresolved(statement=ids[0], reason=binding.unread, affects_stop=True))
                 continue
             if inst.is_ambiguous and not usable:
                 reasons = binding.problems if counting else []
@@ -297,6 +301,9 @@ class _Builder:
         if not counted.facts:
             problem(_no_sensor(count.noun or counted.noun))
             return None
+        if counted in self.being_built:
+            problem(f"What counts the {things} would be the count itself. Say which sensor or button counts them.")
+            return None
         number = count.number
         if counted.down:
             if counted.number is None:
@@ -315,7 +322,10 @@ class _Builder:
             if number is None:
                 problem("The counter has no target count. Specify the count, e.g. '10 products'.")
                 return None
-        return self._condition(ConditionKind.COUNTER_DONE, self._counter(counted, number, count.more), text=fact.text)
+        self.being_built.append(counted)
+        counter = self._counter(counted, number, count.more)
+        self.being_built.pop()
+        return self._condition(ConditionKind.COUNTER_DONE, counter, text=fact.text)
 
     def _counter(self, counted: _Counted, number: int, more: bool = False) -> str:
         """The same count of the same thing is one counter. 'Another 5 products' always begins a new one."""
@@ -353,7 +363,7 @@ class _Builder:
         """Remember 'drilling' from 'the drilling motor', and 'pumping' from a pump."""
         text = inst.original.lower()
         for e in inst.outputs:
-            word = _ACTIVITY.search(text[:e.span[0]]) if e.span[1] else None
+            word = _ACTIVITY.search(f"{e.called} " if e.called or not e.span[1] else text[:e.span[0]])
             if word:
                 self.activities.setdefault(word.group(1), e.canonical)
             stem = split_device_id(e.canonical)[0].lower()
@@ -418,6 +428,7 @@ class _Builder:
         trigger: Trigger = []
         for alternative in facts:
             ids = []
+            alternative = [replace(f, lasts=None) if f.count else f for f in alternative]  # a count that lasts was refused in the binding
             for lasts in dict.fromkeys(f.lasts for f in alternative if f.lasts):
                 # "Sensor 1 and Sensor 2 have been active for 5 seconds": one timer for both together
                 states = self._trigger([[replace(f, lasts=None, transition=False) for f in alternative if f.lasts == lasts]])
@@ -816,6 +827,10 @@ class _Builder:
             self.new_starts.append((MemoryRule(kind=rule.kind, devices=one, statement=ids[0], button=rule.button), rule.after_stop))
         elif rule.kind:
             self.rules.append(MemoryRule(kind=rule.kind, scope=rule.scope, devices=named, statement=ids[0]))
+            text = inst.original.lower()
+            if rule.kind != MemoryRuleKind.RESET_PRIORITY and (
+                    unread := unread_words(text, [e.span for e in inst.inputs + inst.outputs], [(0, len(text), POWER_WORDS)])):
+                self.ir.unresolved.append(Unresolved(statement=ids[0], reason=unread, devices=[d for d in named if self._device(d)], affects_stop=True))
         else:
             self.ir.unresolved.append(Unresolved(
                 statement=ids[0], reason=rule.problem, devices=[d for d in named if self._device(d)],

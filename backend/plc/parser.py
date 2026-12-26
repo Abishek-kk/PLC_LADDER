@@ -21,6 +21,7 @@ class ParsedEntity:
     original: str
     span: tuple[int, int]
     contact_hint: str = ""
+    called: str = ""  # "drilling" for the drilling motor, if it was given a number, see `names`
 
 
 @dataclass
@@ -80,6 +81,11 @@ _WORD_NUM_RE = re.compile(
 )
 
 
+# "Turn on the buzzer three times", "run the pump at 50 percent": a number of something else, not the number of the device.
+_COUNTS_SOMETHING = re.compile(rf"\s+(?!1\b|one\b)(?:\d+|{'|'.join(_WORD_NUMBERS)})\s*(?:%|(?:times|cycles|strokes|pulses|percent|degrees|revolutions|products|parts|"
+                               r"pieces|items|objects|boxes|bottles|packages)\b)")
+
+
 def find_entities(text: str, lookup: list[tuple[str, str]]) -> list[ParsedEntity]:
     """Find all matching entities in text using longest-match-first."""
     found: list[ParsedEntity] = []
@@ -100,12 +106,13 @@ def find_entities(text: str, lookup: list[tuple[str, str]]) -> list[ParsedEntity
             new_start, new_end = m.start(), m.end()
             after = text[m.end():]
 
-            num_match = re.match(r"\s+(\d+)\b", after)
+            something = _COUNTS_SOMETHING.match(after)
+            num_match = re.match(r"\s+(\d+)\b", after) if not something else None
             if num_match and not in_duration(m.end() + num_match.start(1)):
                 device_num = num_match.group(1)
                 new_end = m.end() + num_match.end()
 
-            if not device_num:
+            if not device_num and not something:
                 wn = _WORD_NUM_RE.match(after)
                 if wn and not in_duration(m.end() + wn.start(1)):
                     device_num = _WORD_NUMBERS[wn.group(1)]

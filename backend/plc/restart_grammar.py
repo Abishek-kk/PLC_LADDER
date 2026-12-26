@@ -91,6 +91,7 @@ _NAMED_PRESS = re.compile(r"\b(?:press\w*|push\w*|command|signal|pulse|input|but
 _RUNS_AGAIN = re.compile(r"\b(?:again|once\s+more|anew|re-?start\w*|from\s+the\s+(?:beginning|start|first\s+step)|(?:next|every|each|another|a\s+new)\s+"
                          r"(?:run|cycle|start|sequence))\b")
 _ONE_DEVICE = re.compile(rf"\b{_DEVICE}(?:\s*\d+|\b(?!s\b))")
+_SEVERAL = re.compile(rf"\b{_NAMED}(?:\s*,\s*(?:and\s+)?|\s+and\s+)(?:the\s+)?{_NAMED}")  # as good as "the motors"
 # What a sentence about a new start always has. Most sentences do not, and need not be looked at any closer.
 _HINT = re.compile(r"\b(?:again|new|anew|another|fresh|second|once\s+more|manual|re-?start\w*|itself|themselves|own|automatic\w*|released|every)\b")
 
@@ -114,7 +115,8 @@ def read_new_start(sentence: str) -> NewStart | None:
     press = _ANY_PRESS.search(text)
     rest = text[:press.start()] + " " + text[press.end():] if press else text
     stays_off = re.search(rf"\b{_OFF}\s+until\b", text) and re.search(r"\b(?:again|new|another|once\s+more)\b", text)
-    if not (after_stop or stays_off or _RUNS_AGAIN.search(rest)) and (_ONE_DEVICE.search(rest) or not re.search(rf"\b{_ACT}\b", rest)):
+    if not (after_stop or stays_off or _RUNS_AGAIN.search(rest)) and (
+            _ONE_DEVICE.search(rest) and not _SEVERAL.search(rest) or not re.search(rf"\b{_ACT}\b", rest)):
         return None  # "A new Start press is required before Motor 2 can start", "wait for a new Start press": steps, and no way back
     number = re.search(r"\bstart(?:\s+(?:push\s*button|button|switch|pb))?\s*(\d+)\b", press.group() if press else "")
     named = press and (_NAMED_PRESS.search(press.group()) or not re.fullmatch(rf"{_NEW}start", press.group()))

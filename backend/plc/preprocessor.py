@@ -31,13 +31,20 @@ _TECH_NORMALIZATIONS = {
 }
 
 
-# "one of the sensors sensor 1 or sensor 2" → "one of sensor 1 or sensor 2"
-_NOUN_BEFORE_LIST = re.compile(r"\b(?:the )?([a-z]+(?: [a-z]+)?)s ?:? ?(?=\1 \d)")
+# "one of the sensors sensor 1 or sensor 2", "one of the two sensors sensor 1 or sensor 2" → "one of sensor 1 or sensor 2"
+_NOUN_BEFORE_LIST = re.compile(r"\b(?:the (?:(?:two|three|four|five|six|\d+) )?)?([a-z]+(?: [a-z]+)?)s ?:? ?(?=\1 \d)")
 # "sensors 1, 2 and 3" → "sensor 1, sensor 2 and sensor 3"
 _NUMBER_LIST = re.compile(
     r"\b(?P<noun>sensor|(?:limit |float )?switch|button)(?:e?s)?"
     r" (?P<numbers>\d+(?: ?, ?\d+)*,? (?:and|or) \d+)\b(?![.:]\d)"
     r"(?! ?-?(?:%|m?s\b|sec|min|hour|times|counts?|pieces?|cycles?|parts?|items?|products?|of\b|more\b|degrees?))")
+# "whichever of sensor 1 or sensor 2 comes on first starts the fan" → "when sensor 1 or sensor 2 is active, start the fan"
+_WHICHEVER = re.compile(r"\bwhichever of ([^,.;]+?) (?:comes on|turns on|goes on|is on|is active|is activated) first,? "
+                        r"(start|stop|turn|switch|open|close|extend|retract|activate|deactivate)s\b")
+# "the overload of motor 1" → "the motor 1 overload"
+_OVERLOAD_OF = re.compile(r"\b(?:the |an )?overload(?: relay)? (?:of|on|for) (?:the )?((?:(?!when\b|if\b|and\b|or\b)[a-z]+ )?(?:motor|pump|fan|conveyor)(?: \d+)?)\b")
+# "seal in the motor", "seal the motor in" → "latch the motor". Only as an order: "the seal-in contact" is a thing.
+_SEAL_IN = re.compile(r"(^|[.,;] ?|\b(?:then|and|must|should|to) )seal (?:in (?=the [a-z]|[a-z]+ \d)|((?:the )?(?!it\b|them\b)[a-z]+(?: \d+)?) in\b)")
 # "none of the following is active: A, B" → "none of A, B is active"
 _FOLLOWING_LIST = re.compile(
     r"\b((?:none|any|all|both|either|neither|(?:at least |at most |exactly |only )?(?:one|two|three|\d+)) of) the following"
@@ -64,6 +71,9 @@ def preprocess(text: str) -> list[str]:
     text = re.sub(r"\bif and only if\b|\biff\b", "if", text)
     text = re.sub(r" or both\b(?= (?:is|are)\b|[,.;]|$)", "", text)  # "or" already includes both
     text = _WHO_PRESSES.sub(r"\1 \2", text)
+    text = _WHICHEVER.sub(r"when \1 is active, \2", text)
+    text = _OVERLOAD_OF.sub(r"the \1 overload", text)
+    text = _SEAL_IN.sub(lambda m: f"{m.group(1)}latch {m.group(2) or ''}", text)
     text = _NOUN_BEFORE_LIST.sub("", text)
     text = _NUMBER_LIST.sub(lambda m: re.sub(r"\d+", rf"{m.group('noun')} \g<0>", m.group("numbers")), text)
     text = _FOLLOWING_LIST.sub(r"\1 \4 \2 \3", text)

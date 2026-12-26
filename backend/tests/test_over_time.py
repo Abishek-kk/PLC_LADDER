@@ -132,6 +132,32 @@ def test_the_sensor_must_be_off_for_the_whole_time(text):
     assert t.is_like(CONVEYOR=[(1, 41)]), t
 
 
+@pytest.mark.parametrize("missing", ["no bottle is detected by Sensor 1", "Sensor 1 stays off", "Sensor 1 does not detect a bottle"])
+@pytest.mark.parametrize("rule", [
+    "If {} for 20 seconds while the conveyor is running, stop the conveyor.",
+    "If {} for 20 seconds while the conveyor is running, turn on the alarm.",
+    "While the conveyor is running, if {} for 20 seconds, stop the conveyor.",
+    "If the conveyor is running and {} for 20 seconds, stop the conveyor.",
+    "Stop the conveyor if {} for 20 seconds while the conveyor is running.",
+])
+def test_a_time_that_only_counts_while_an_output_runs_is_refused_and_not_dropped(missing, rule):
+    """Without the second part the 20 seconds also pass while the conveyor is stopped, and Start then does nothing."""
+    p = Program(rule.format(missing) + RUN)
+    assert p.result["ir_validation"]["status"] == "incomplete"
+    assert "The time of 20 seconds may only count while" in told(p)
+
+
+@pytest.mark.parametrize("text", [
+    "While Sensor 2 is active, if Sensor 1 has been active for 5 seconds, start Motor 1.",
+    "If Motor 1 is running and Sensor 1 has been active for 5 seconds, start Motor 2. Press Start to run Motor 1 and keep it running.",
+])
+def test_a_second_condition_that_is_read_stays_allowed(text):
+    p = Program(text)
+    assert p.result["ir_validation"]["status"] == "valid"
+    motor = "MOTOR_2" if "Motor 2" in text else "MOTOR_1"
+    assert p.play(20, START_BUTTON=[(1, 1.5)], SENSOR_2=[(1, 20)], SENSOR_1=[(4, 15)])[motor][0][0] == pytest.approx(9, abs=0.1)
+
+
 def test_a_condition_without_a_time_is_still_immediate():
     t = Program("If no bottle is detected by Sensor 1, turn on the lamp.").play(6, SENSOR_1=[(2, 4)])
     assert t.is_like(0.1, INDICATOR_LAMP=[(0, 2), (4, 6)])
@@ -146,7 +172,7 @@ def test_something_detected_is_the_sensor_being_on(seen):
     ("When the bottle sensor detects a bottle, start Motor 1.", "SENSOR"),
     ("When a bottle is detected by Sensor 3, start Motor 1.", "SENSOR_3"),
     ("Count the bottles with Sensor 2. After 12 bottles, start Motor 1. Reset clears the count.", "SENSOR_2"),
-    ("When the bottle sensor is active, start Motor 1. When Sensor 4 detects a box, start Motor 2.", "SENSOR_1"),
+    ("When the bottle sensor is active, start Motor 1. When Sensor 4 detects a box, start Motor 2.", "BOTTLE_SENSOR"),
 ])
 @pytest.mark.parametrize("missing", ["no bottle is detected", "no bottles are detected", "a bottle is not detected", "bottles are not detected"])
 def test_the_sensor_is_taken_from_another_sentence_and_the_user_is_told(known, sensor, missing):

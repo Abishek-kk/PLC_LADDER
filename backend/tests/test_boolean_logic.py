@@ -423,11 +423,11 @@ def test_references_are_declared(results):
             assert names(equation["condition"]) <= known, (text, equation["text"])
 
 
-@pytest.mark.parametrize("sets, wrong, refused", [("ABCDE", 0, 5), ("F", 3, 3), ("G", 0, 1), ("H", 1, 5)])
-def test_labelled_dataset(sets, wrong, refused):
-    """Pinned against regressions. The first-run scores in the dataset file say more about accuracy."""
+@pytest.mark.parametrize("sets, refused", [("ABCDE", 5), ("F", 3), ("G", 1), ("H", 6)])
+def test_labelled_dataset(sets, refused):
+    """Pinned against regressions. The first-run scores in the dataset file say more about accuracy. A wrong ladder is never accepted."""
     outcome = [evaluate_dataset(s) for s in sets]
-    for kind, limit in (("wrong", wrong), ("refused", refused)):
+    for kind, limit in (("wrong", 0), ("refused", refused)):
         found = [item for o in outcome for item in o[kind]]
         assert len(found) <= limit, found
 

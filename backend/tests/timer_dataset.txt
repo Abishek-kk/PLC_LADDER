@@ -12,6 +12,7 @@
 # First complete run of the new engine:  39 correct, 11 refused although possible,  1 wrong of 51.
 # Sentences that failed then were used to improve it, so later scores say nothing about unseen sentences.
 # One label was corrected after that run was prepared: it waited 6.3 s where the sentence needs 7 s.
+# "Flash the lamp for 2 seconds" was a single pulse at first. A light that flashes goes on and off, so its times are asked for now.
 
 [A] durations
 > Start the pump two and a half seconds after Start is pressed. Stop the pump when Stop is pressed.
@@ -71,7 +72,7 @@
 > Give a 3 second pulse on the alarm when Sensor 2 is triggered.
   S2! 2.6 => ALARM ; 0.7 => -
 > Flash the lamp for 2 seconds when Start is pressed.
-  START! 1.7 => LAMP ; 0.6 => -
+  refuse LAMP
 > When Reset is pressed, sound the horn for half a second.
   RESET! 0.3 => ALARM ; 0.4 => -
 > Turn on the heater for 10 minutes when Start is pressed. Stop turns the heater off at once.

@@ -116,7 +116,7 @@ def _source(ir: ProgramIR, operations: list[Operation], more: Iterable[str] = ()
 
 def _asked_timer(ir: ProgramIR, block_id: str) -> Timer:
     devices = [d.id for d in ir.devices]
-    return next(t for t in ir.timers if block_id == t.id or any(block_id in timer_instances(t.id, d) for d in devices))
+    return next(t for t in [t for f in ir.flashes for t in (f.on, f.off)] + ir.timers if block_id == t.id or any(block_id in timer_instances(t.id, d) for d in devices))
 
 
 def _timer(ir: ProgramIR, equations: list[Equation], e: Equation, outputs: list[str], steps: dict[str, str],

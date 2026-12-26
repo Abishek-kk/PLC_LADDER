@@ -7,12 +7,14 @@ import re
 from collections import Counter as Tally
 from dataclasses import dataclass, field
 
-from .boolean_engine import Equation, Role, build_equations, clear_in_first_scan, lock_bit, unsupported_devices
-from .boolean_validator import check_equations, impossible, outputs_using
+from .boolean_engine import Equation, Role, add_flashing, build_equations, clear_in_first_scan, lock_bit, unsupported_devices
+from .boolean_validator import check_equations, check_flashing, impossible, outputs_using
+from .durations import find_durations
 from .expressions import Memory, any_of, satisfying_values, to_text
 from .ir import ClarificationIssue, PowerUp
 from .ir_builder import describe_trigger, device_role, relationship_graph, same_trigger
 from .memory_engine import apply_power_rules, check_first_scan, check_memory, restarts_by_itself
+from .names import kind_of
 from .sequence_engine import Implementation, SequenceReport, plan_sequences
 from .program_ir import (
     ActionType, Condition, ConditionKind, DeviceRole, MemoryRuleKind, Operation, OperationRole, ProgramIR, Resolution, SignalState,
@@ -21,6 +23,7 @@ from .program_ir import (
 
 
 SHORTEST_USEFUL = 0.01  # seconds; a timer is only looked at once per scan, which often takes about this long
+_ALL_MOTORS = re.compile(r"\b(?:all|every|each)\b(?:\s+(?:of|the|one|single|other))*\s+motors?\b")
 _ROLES = {
     ActionType.TURN_ON: {OperationRole.EVENT, OperationRole.LEVEL, OperationRole.STEP},
     ActionType.INHIBIT: {OperationRole.REQUIREMENT, OperationRole.GLOBAL_STOP}, ActionType.TURN_OFF: {OperationRole.STOP, OperationRole.GLOBAL_STOP},
@@ -68,6 +71,8 @@ def validate_ir(ir: ProgramIR, power_up: PowerUp = PowerUp.INITIAL_VALUES) -> IR
     _check_timers_and_counters(ir, report)
     _check_bare_numbers(ir, report)
     _check_device_logic(ir, report)
+    _check_flashing_lights(ir, report)
+    _check_runs_again(ir, report)
     report.sequences = plan_sequences(ir, report.withheld)
     for device, (reason, suggestion) in report.sequences.blocked.items():
         report.withhold(device, reason, suggestion)
@@ -75,6 +80,8 @@ def validate_ir(ir: ProgramIR, power_up: PowerUp = PowerUp.INITIAL_VALUES) -> IR
     for device, reason in unsupported_devices(ir, report.sequences.managed).items():
         report.withhold(device, reason)
     report.retained = apply_power_rules(ir, report.sequences.plans, report.withheld, report)
+    _check_all_motors(ir, report)
+    _check_always_on(ir, report)
     _report_readings(ir, report)
     _check_events(ir, report)
     _check_automatic_restart(ir, report)
@@ -167,6 +174,9 @@ def _check_structure(ir: ProgramIR, report: IRReport) -> None:
     for u in [*ir.unresolved, *ir.questions]:
         if u.statement not in statements or not set(u.devices) <= devices:
             faults.append("An unresolved item refers to a statement or device that does not exist.")
+    for f in ir.flashes:
+        if f.device not in outputs or not f.statements or not set(f.statements) <= statements or not (f.on.preset and f.off.preset):
+            faults.append(f"The flashing of '{f.device}' does not say which light, for how long, or where it was asked for.")
     for r in ir.restart_inhibits:
         check_trigger(f"The restart inhibition of {r.device}", r.signal)
         check_trigger(f"The restart inhibition of {r.device}", r.released_by)
@@ -241,17 +251,30 @@ def _check_timers_and_counters(ir: ProgramIR, report: IRReport) -> None:
                 report.withhold(o.target, "the counter has no target count.", "Specify the count, e.g. '10 pieces'.")
             elif counter.preset <= 0:
                 report.withhold(o.target, "the counter preset must be greater than zero.")
+            itself = any(c.kind == ConditionKind.COUNTER_DONE and c.source == counter.id for r in ir.operations if r.target == counter.id
+                         for a in r.trigger for c in map(ir.condition, a))
+            if itself and o.action == ActionType.TURN_ON and not ir.timer_of(o) and not ((state := ir.on_state(o.target)) and state.held):
+                report.withhold(o.target, f"its count goes back to zero in the moment it reaches {counter.preset}, so {o.target} would be on for one scan only.",
+                                "Say how long it should be on, or let something else clear the count, for example Reset.")
 
 
 def _check_bare_numbers(ir: ProgramIR, report: IRReport) -> None:
-    """'Start the pump 5 after Start is pressed': pump number 5, or 5 seconds without the unit?"""
+    """'Start the pump 5 after Start is pressed': pump number 5, or 5 seconds without the unit? It is asked, unless Pump 5 is named elsewhere."""
     for d in [d for d in ir.devices if d.instance is not None]:
+        if any(x is not d and x.type == d.type and x.instance is not None for x in ir.devices):
+            continue  # "Start Pump 1 ... Start the pump 2 after Pump 1 is running"
         name = d.type.lower().replace("_", " ").split()[-1]
-        alone = sum(x.type == d.type for x in ir.devices) == 1
-        for s in ir.statements if alone else []:
-            if re.search(rf"\bthe\s+(?:\w+\s+)?{name}\s+{d.instance}\s+(?:after|later)\b", s.text.lower()):
-                report.warn(f"Assumption: '{d.instance}' was read as the number of the {name}, not as a time.",
-                            f"From: \"{s.text}\". If it is a time, say the unit, for example '{d.instance} seconds after'.")
+        number = re.compile(rf"\b{name}\s+{d.instance}\b(?!\s*[.:]\d)")
+        for s in ir.statements:
+            text = s.text.lower()
+            m = re.search(rf"\bthe\s+(?:\w+\s+)?({name}\s+{d.instance})\s+(?:after|later)\b", text)
+            if not m or any(x.start == 0 for x in find_durations(text[m.end():].lstrip())) or any(
+                    n.start() != m.start(1) for x in ir.statements for n in number.finditer(x.text.lower()) if x is s or x.text != s.text):
+                continue
+            for target in [d.id] if d.role == DeviceRole.OUTPUT else {o.target for o in ir.operations if s.id in o.trace.statements}:
+                report.withhold(target, f"it is not clear whether '{d.instance}' in '{m.group()}' is the number of the {name} or a time without its unit.",
+                                f"Say for example '{d.instance} seconds after' if it is a time, or '{name.title()} {d.instance}' without 'the' if it is "
+                                "the number.")
 
 
 def _check_device_logic(ir: ProgramIR, report: IRReport) -> None:
@@ -282,6 +305,10 @@ def _check_device_logic(ir: ProgramIR, report: IRReport) -> None:
                                 "Say which button or sensor stops it.")
             else:
                 report.warn(f"{d.id} is told to stop, but nothing ever starts it, so it needs no rung.")
+        elif held and not on and off and any(set(o.trace.statements) & set(state.statements) and ir.operations_on(o.target, ActionType.TURN_ON)
+                                             for o in ir.operations if o.target != d.id and o.trigger):
+            # "If the guard door opens, stop the motor and keep the alarm on until Reset is pressed"
+            report.withhold(d.id, "it is told to stay on, but nothing turns it on.", "Say 'turn it on and keep it on until ...'.")
         elif held and not on:
             report.warn(f"{d.id} has no start condition: it is told to keep running, but nothing starts it.", "Say what starts it.")
         elif off and not on:
@@ -296,6 +323,64 @@ def _check_device_logic(ir: ProgramIR, report: IRReport) -> None:
         if device and device.role == DeviceRole.OUTPUT and device.id not in driven:
             report.warn(f"{device.id} is used as a condition, but no instruction turns it on.",
                         "Check that it is controlled elsewhere.")
+
+
+def _check_runs_again(ir: ProgramIR, report: IRReport) -> None:
+    """'Start the fan when Motor 1 starts and stop it when S2 is active': S2 goes off, and Motor 1 still runs. Does the fan come back?"""
+    text = {s.id: s.text for s in ir.statements}
+    ruled = {d for r in ir.memory_rules for d in r.devices}
+    for on in ir.operations_of(ActionType.TURN_ON):
+        for off in ir.operations_on(on.target, ActionType.TURN_OFF):
+            if on.target in ruled or not set(on.trace.statements) & set(off.trace.statements) or ir.timer_of(on) or ir.timer_of(off):
+                continue
+            starts, stops = ([ir.condition(c) for a in ir.device_trigger(o) for c in a] for o in (on, off))
+            if len(starts) == 1 and len(stops) == 1 and starts[0].transition and starts[0].state == SignalState.ON \
+                    and ir.device(starts[0].source).role == DeviceRole.OUTPUT and ir.device(stops[0].source).role == DeviceRole.INPUT \
+                    and "BUTTON" not in stops[0].source and not stops[0].edge:
+                source, sensor, state = starts[0].source, stops[0].source, stops[0].state.value.lower()
+                report.withhold(on.target, f"it is not said whether it may run again by itself when {sensor} is no longer {state} and {source} still runs "
+                                           f"(\"{text[on.trace.statements[0]]}\").",
+                                f"If it may, say 'run ... while {source} is running and {sensor} is {'not active' if state == 'on' else 'active'}'. If it must "
+                                "stay off, add 'It must not restart until Start is pressed again.'")
+
+
+def _check_all_motors(ir: ProgramIR, report: IRReport) -> None:
+    """'Press Start to run the conveyor and Motor 1. Press Stop to stop all motors': a conveyor has a motor, but nobody has called it one."""
+    said = [m.group() for o in ir.operations_of(ActionType.TURN_OFF) if kind_of(o.target) == "MOTOR"
+            for s in ir.statements if s.id in o.trace.statements and (m := _ALL_MOTORS.search(s.text))]
+    held = {s.subject for s in ir.states if s.held}
+    for d in [d.id for d in ir.devices if said and kind_of(d.id) in ("CONVEYOR", "PUMP", "FAN") and d.id not in {*held, *report.sequences.managed}]:
+        starts = ir.operations_on(d, ActionType.TURN_ON)
+        by_button = [o for o in starts if any(kind_of(ir.condition(c).source).endswith("_BUTTON") for a in ir.device_trigger(o) for c in a)]
+        if by_button and not ir.operations_on(d, ActionType.TURN_OFF):
+            report.withhold(d, f"it is not clear whether '{said[0]}' includes {d}, and nothing else stops it.", "Say 'everything', or name each device.")
+
+
+def _check_always_on(ir: ProgramIR, report: IRReport) -> None:
+    """'Switch on the fan and the heater. Turn on the heater when Sensor 1 is active': always on, or only with the sensor? Joined, the sensor would
+    do nothing."""
+    text = {s.id: s.text for s in ir.statements}
+    for d in [d.id for d in ir.devices if d.role == DeviceRole.OUTPUT and d.id not in {*report.withheld, *report.sequences.managed}]:
+        starts = ir.operations_on(d, ActionType.TURN_ON)
+        always = [o for o in starts if not ir.device_trigger(o) and not o.required and not ir.timer_of(o)]
+        if always and (under := [o for o in starts if ir.device_trigger(o)]):
+            report.withhold(d, f"it is switched on without a condition (\"{text[always[0].trace.statements[0]]}\") and also under a condition "
+                               f"(\"{text[under[0].trace.statements[0]]}\"), which would then do nothing.",
+                            "Say in one instruction when it must be on.")
+
+
+def _check_flashing_lights(ir: ProgramIR, report: IRReport) -> None:
+    """One light either flashes or is on. What waits for a flashing light waits for the flashing, and the user is told."""
+    text = {s.id: s.text for s in ir.statements}
+    for f in ir.flashes:
+        steady = [o for o in ir.operations_on(f.device, ActionType.TURN_ON) if not set(o.trace.statements) & set(f.statements)]
+        if steady:
+            report.withhold(f.device, f"it is told to flash (\"{text[f.statements[0]]}\") and also to be on (\"{text[steady[0].trace.statements[0]]}\").",
+                            "One light cannot do both. Use one light for each, or say in both sentences that it flashes.")
+        if f.note:
+            report.warn(f"Assumption: {f.note}", f"From: \"{text[f.statements[0]]}\". Say 'X seconds on and Y seconds off' if it is meant otherwise.")
+        for o in [o for o in ir.operations if o.target != f.device and any(c.source == f.device for a in ir.device_trigger(o) for c in map(ir.condition, a))]:
+            report.warn(f"{o.target} waits for the flashing of {f.device} as a whole, not for a single flash.", f"From: \"{text[o.trace.statements[0]]}\"")
 
 
 def _report_readings(ir: ProgramIR, report: IRReport) -> None:
@@ -368,13 +453,18 @@ def _check_starts_at_power_up(ir: ProgramIR, report: IRReport) -> None:
         return any(o.required for o in ir.operations_on(device, ActionType.TURN_ON))
 
     outputs = [d.id for d in ir.devices if d.role == DeviceRole.OUTPUT and d.id not in report.withheld]
-    buttons = list(dict.fromkeys(c.source for d in outputs for a in starts(d) for c in a if c.source.startswith("START_BUTTON")))
+    buttons = list(dict.fromkeys(c.source for d in outputs for a in starts(d) for c in a if kind_of(c.source) == "START_BUTTON"))
     for device in [d for d in outputs if d not in report.sequences.managed and (buttons or only_permitted(d))]:
         for alternative in starts(device):
             if alternative and all(c.state == SignalState.OFF and not c.edge and ir.device(c.source)
                                    and ir.device(c.source).role == DeviceRole.INPUT for c in alternative):
                 names = " and ".join(dict.fromkeys(c.source for c in alternative))
-                if buttons:
+                own = [c.source for o in ir.operations_on(device, ActionType.TURN_ON) for a in ir.device_trigger(o) for c in map(ir.condition, a)
+                       if c.source in buttons and alternative not in [list(map(ir.condition, x)) for x in ir.device_trigger(o)]]
+                if own:  # said in another instruction. "When Start is pressed or S1 is off" is one choice, and it is clear.
+                    report.withhold(device, f"it is started with {own[0]}, but it would also run without it as soon as the PLC starts, because of "
+                                            f"'{names} off'.", f"If that is only needed while it runs, say 'it must only run while {names} {'are' if ' and ' in names else 'is'} off'.")
+                elif buttons:
                     report.warn(
                         f"{device} does not wait for {' or '.join(buttons)}: it starts because {names} is off, and that is already so when "
                         "the PLC starts.",
@@ -398,8 +488,13 @@ def _check_logic(ir: ProgramIR, report: IRReport) -> None:
             if report.power_up == PowerUp.FIRST_SCAN:
                 equations = clear_in_first_scan(equations)
             stale = check_first_scan(equations) if report.power_up == PowerUp.FIRST_SCAN else {}
-            if not stale:
+            flashing = add_flashing(ir, equations)
+            faults = check_flashing(ir, flashing) if not stale else {}
+            if not stale and not faults:
+                equations = flashing
                 break
+            for light, reason in faults.items():
+                report.withhold(light, reason, "This is a fault in the ladder generator, not in your instructions.")
             for bit, reason in stale.items():
                 for device in outputs_using(bit, equations):
                     report.withhold(device, reason, "This is a fault in the ladder generator, not in your instructions.")

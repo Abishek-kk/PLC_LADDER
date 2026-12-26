@@ -222,3 +222,5 @@ class LadderProgram(BaseModel):
     all_inputs: list[PLCComponent] = Field(default_factory=list)
     all_outputs: list[PLCComponent] = Field(default_factory=list)
     issues: list[ClarificationIssue] = Field(default_factory=list)
+    incomplete: bool = False  # not everything that was said is on the rungs
+    withheld: list[str] = Field(default_factory=list)  # the outputs without a rung

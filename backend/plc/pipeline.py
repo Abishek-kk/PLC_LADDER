@@ -6,19 +6,20 @@ from __future__ import annotations
 from .preprocessor import preprocess
 from .parser import parse_compound_instruction, ParsedInstruction, ParsedEntity
 from .ir import ClarificationIssue, ComponentType, LadderProgram, LatchStyle, PLCComponent, PowerUp, Rung
-from .program_ir import DeviceRole, ProgramIR, Unresolved
+from .program_ir import DeviceRole, ProgramIR
 from .binding import WHOLE_PROCESS
 from .context_engine import enrich_instructions
 from .counting import mentions_counting
 from .durations import begins_with_delay, is_wait
+from .flashing import flashes_of, move_adjectives, read_flashing
 from .ir_builder import build_ir, relationship_graph
 from .ir_validator import IRReport, validate_ir, withhold_rungs
-from .lights import tell_lights_apart
 from .logic_engine import assign_addresses, draw_rungs
 from .ladder_generator import generate_diagram
 from .ladder_validator import check_ladder
 from .memory_engine import memory_map
 from .memory_grammar import read_rule
+from .names import LIGHT, Kind, tell_devices_apart
 from .timer_engine import timer_table
 from .validator import validate
 
@@ -42,18 +43,29 @@ def process_text(text: str, latching: LatchStyle | str = LatchStyle.SEAL_IN,
             "parsed_sentences": [],
         }
 
-    lights = tell_lights_apart(sentences)
+    names = tell_devices_apart(move_adjectives(sentences))
+    flashes = read_flashing(names.sentences)
+    names.problems += [(i, reason, LIGHT) for i, reason in flashes.problems]
+    names.sentences = flashes.sentences
+    flashing: list[tuple[str, str, float, float, str, str]] = []
     all_parsed: list[ParsedInstruction] = []
-    unclear: list[Unresolved] = []
-    for i, sentence in enumerate(lights.sentences):
-        unclear += [Unresolved(statement=f"S{len(all_parsed) + 1}", reason=reason) for at, reason in lights.problems if at == i]
+    unclear: list[tuple[str, str, Kind | None]] = []
+    said: dict[str, str] = {}
+    for i, sentence in enumerate(names.sentences):
+        unclear += [(f"S{len(all_parsed) + 1}", reason, kind) for at, reason, kind in names.problems if at == i]
         parsed = parse_compound_instruction(sentence)
+        as_said = [p.original for p in parse_compound_instruction(sentences[i])] if sentence != sentences[i] else []
+        if len(as_said) == len(parsed):
+            said |= {f"S{len(all_parsed) + n}": text for n, text in enumerate(as_said, 1)}
+        flashing += [(f"S{len(all_parsed) + n}", names.say(light), *how) for at, light, *how in flashes.found if at == i
+                     for n, p in enumerate(parsed, 1) if len(parsed) == 1 or any(o.canonical == light for o in p.outputs)]
         all_parsed.extend(parsed)
 
-    all_parsed = enrich_instructions(all_parsed)
+    all_parsed = enrich_instructions(all_parsed, names.words())
     all_parsed = _merge_timer_sequences(all_parsed)
 
-    ir = lights.restore(build_ir(all_parsed), unclear)
+    ir = names.restore(build_ir(all_parsed), unclear, said)
+    ir.flashes = flashes_of(ir, flashing)
     report = validate_ir(ir, PowerUp(power_up))
     sequences = report.sequences.plans
     program, diagram = _checked_ladder(ir, report, LatchStyle(latching))
@@ -64,9 +76,9 @@ def process_text(text: str, latching: LatchStyle | str = LatchStyle.SEAL_IN,
     for p in all_parsed:
         reasons = [u.reason for u in ir.unresolved if u.statement in {f"S{order}" for order, _ in p.sources}]
         parsed_info.append({
-            "original": lights.say(p.original),
-            "inputs": [{"name": lights.say(e.canonical), "original": lights.say(e.original)} for e in p.inputs],
-            "outputs": [{"name": lights.say(e.canonical), "original": lights.say(e.original)} for e in p.outputs],
+            "original": ". ".join(said.get(f"S{order}", names.say(text)) for order, text in p.sources),
+            "inputs": [{"name": names.say(e.canonical), "original": names.say(e.original)} for e in p.inputs],
+            "outputs": [{"name": names.say(e.canonical), "original": names.say(e.original)} for e in p.outputs],
             "actions": [{"type": a.action_type, "original": a.original} for a in p.actions],
             "logic_operators": p.logic_operators,
             "is_ambiguous": bool(reasons),
@@ -92,7 +104,8 @@ def process_text(text: str, latching: LatchStyle | str = LatchStyle.SEAL_IN,
 def _checked_ladder(ir: ProgramIR, report: IRReport, latching: LatchStyle) -> tuple[LadderProgram, dict]:
     """The rungs and their drawing. Whatever does not say the same as its equation is taken out and never shown."""
     while True:
-        program = LadderProgram(rungs=draw_rungs(ir, report.equations, latching))
+        program = LadderProgram(rungs=draw_rungs(ir, report.equations, latching), incomplete=report.status != "valid",
+                                withheld=list(report.withheld))
         diagram = generate_diagram(program)
         faults = check_ladder(ir, report.equations, program.rungs, diagram)
         if not faults:

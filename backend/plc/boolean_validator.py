@@ -16,8 +16,8 @@ from .boolean_engine import (
     timer_instances, waits_behind_the_delay,
 )
 from .expressions import (
-    FALSE, TRUE, CounterDone, Edge, Equal, Expression, Memory, NotEqual, TimerDone, all_of, any_of, satisfying_values,
-    evaluate_partly, literal, negate, paths, signals, substitute, to_text,
+    FALSE, TRUE, CounterDone, Device, Edge, Equal, Expression, Memory, NotEqual, TimerDone, all_of, any_of,
+    satisfying_values, evaluate_partly, literal, negate, paths, signals, substitute, to_text,
 )
 from .ir import CounterType, TimerType
 from .program_ir import (
@@ -688,3 +688,29 @@ def impossible(ir: ProgramIR, trigger) -> bool:
     return bool(trigger) and all(
         any((source, state) != (s, v) and source == s for source, state in map(item, alternative)
             for s, v in map(item, alternative)) for alternative in trigger)
+
+
+# ── Flashing lights ──
+
+def check_flashing(ir: ProgramIR, equations: list[Equation]) -> dict[str, str]:
+    """Light -> what is wrong with the rungs that let it flash. It is worked out from the IR alone."""
+    by_target = {e.target: e for e in equations}
+    faults: dict[str, str] = {}
+    for f in ir.flashes:
+        light = by_target.get(f.device)
+        if light is None:
+            continue
+        read = list(signals(light.condition))
+        timer = next((e for e in equations if e.timer and any(s.id == e.timer.id for s in read)), None)
+        other = next((e for e in equations if timer and e.timer and e is not timer and any(s.id == e.timer.id for s in signals(timer.condition))), None)
+        switch = [s for s in read if isinstance(s, Memory)]
+        if not timer or not other or len(switch) != 1 or switch[0].id not in by_target:
+            faults[f.device] = "its rung does not flash."
+        elif (timer.timer.type, timer.timer.preset, other.timer.type, other.timer.preset) != (TimerType.TON, f.on.preset, TimerType.TON, f.off.preset):
+            faults[f.device] = "its on and off times are not the ones that were asked for."
+        elif light.condition != all_of([switch[0], negate(TimerDone(id=timer.timer.id))]) or other.condition != TimerDone(id=timer.timer.id) \
+                or timer.condition != all_of([switch[0], negate(TimerDone(id=other.timer.id))]):
+            faults[f.device] = "its two timers do not take turns."
+        elif any(isinstance(s, Device) and s.id == f.device for e in equations for s in signals(e.condition)):
+            faults[f.device] = "something waits for a single flash of it."
+    return faults
