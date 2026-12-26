@@ -3,13 +3,15 @@ diagram. The rungs and the diagram are compared with the equations before anythi
 
 from __future__ import annotations
 
+import re
+
 from .preprocessor import preprocess
 from .parser import parse_compound_instruction, ParsedInstruction, ParsedEntity
 from .ir import ClarificationIssue, ComponentType, LadderProgram, LatchStyle, PLCComponent, PowerUp, Rung
 from .program_ir import DeviceRole, ProgramIR
 from .binding import WHOLE_PROCESS
 from .context_engine import enrich_instructions
-from .counting import mentions_counting
+from .counting import find_counts, mentions_counting
 from .durations import begins_with_delay, is_wait
 from .flashing import flashes_of, move_adjectives, read_flashing
 from .ir_builder import build_ir, relationship_graph
@@ -22,6 +24,9 @@ from .memory_grammar import read_rule
 from .names import LIGHT, Kind, tell_devices_apart
 from .timer_engine import timer_table
 from .validator import validate
+
+# "Press Start again for the next bottle" repeats an earlier command: it is not the condition of the sentence after it.
+_PRESS_AGAIN = re.compile(r"\bpress(?:es|ing|ed)?\b.*(?:\bagain\b|\bfor\s+(?:the\s+next|each|every)\b)")
 
 
 def process_text(text: str, latching: LatchStyle | str = LatchStyle.SEAL_IN,
@@ -142,14 +147,15 @@ def _merge_timer_sequences(instructions: list[ParsedInstruction]) -> list[Parsed
     # "must not restart after a power failure" neither completes another sentence nor is completed by one.
     rules = [i for i in instructions if read_rule(i.original, [e.canonical for e in i.inputs])]
     # "Count every product detected by Sensor 1" is complete as well, and commands no device.
-    counting = [i for i in instructions if i not in rules and not i.outputs and mentions_counting(i.original.lower())]
-    merged: list[ParsedInstruction | None] = [i for i in instructions if i not in rules and i not in counting]
+    alone = [i for i in instructions if i not in rules and not i.outputs
+             and (mentions_counting(i.original.lower()) or not i.timer and _PRESS_AGAIN.search(i.original.lower()))]
+    merged: list[ParsedInstruction | None] = [i for i in instructions if i not in rules and i not in alone]
 
     _merge_incomplete_timers(merged)
     _merge_trigger_with_target(merged)
     _merge_stop_context(merged)
 
-    return sorted([inst for inst in merged if inst is not None] + counting, key=lambda i: i.execution_order) + rules
+    return sorted([inst for inst in merged if inst is not None] + alone, key=lambda i: i.execution_order) + rules
 
 
 def _merge_incomplete_timers(instructions: list[ParsedInstruction | None]) -> None:
@@ -213,6 +219,8 @@ def _merge_trigger_with_target(instructions: list[ParsedInstruction | None]) -> 
             other = instructions[j]
             if other is None:
                 continue
+            if find_counts(other.original.lower(), [], [o.span for o in other.outputs]):
+                continue  # "Press Start. After 12 bottles, turn on the lamp.": it waits for the count, and not for Start as well
             if other.outputs and (not other.inputs or begins_with_delay(other.original)):
                 _absorb_into(inst, other)
                 instructions[j] = None

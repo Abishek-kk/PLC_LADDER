@@ -304,3 +304,27 @@ def test_a_light_that_was_on_for_a_time_is_off_after_it():
 
 def test_no_word_is_both_free_and_important():
     assert not [w for w in _JOINING + _READ_FOR_THE_SENTENCE if MUST_BE_USED.fullmatch(w)]
+
+
+# ── A press alone in a sentence ──
+
+@pytest.mark.parametrize("press", ["Press Start again for the next bottle.", "Press Start again for each bottle.", "Press Start again."])
+@pytest.mark.parametrize("next_one", ["Turn on the lamp.", "Turn on the lamp after 5 seconds.", "After that, turn on the lamp."])
+def test_a_repeated_press_is_not_the_condition_of_the_next_sentence(press, next_one):
+    result = process_text(f"Press Start to run the conveyor. Stop the conveyor when Sensor 1 detects a bottle. {press} {next_one}")
+    assert result["ir_validation"]["status"] == "incomplete" and f'Could not interpret: "{press[:-1].lower()}"' in told(result)
+    assert not [e["text"] for e in result["logic"] if e["target"] != "CONVEYOR" and "START_BUTTON" in e["text"]]
+
+
+@pytest.mark.parametrize("count", ["After 12 bottles, turn on the lamp.", "When the count reaches 12, turn on the lamp."])
+def test_a_press_before_a_count_is_not_a_second_condition(count):
+    """It gave a lamp that was only on while Start was pressed after the twelfth bottle."""
+    result = process_text(f"Press Start. Count the bottles with Sensor 1. {count}")
+    assert result["ir_validation"]["status"] == "incomplete" and 'Could not interpret: "press start"' in told(result)
+    assert not [e["text"] for e in result["logic"] if "START_BUTTON" in e["text"]]
+
+
+def test_a_press_before_a_command_is_its_condition():
+    assert valid("Press Start. Run the motor.") == {"MOTOR": "START_BUTTON"}
+    plc = Program("Press Start. After 5 seconds, turn on the lamp.")
+    assert plc.press("START_BUTTON") == set() and plc.run(5) == {"INDICATOR_LAMP"}

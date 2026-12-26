@@ -43,6 +43,7 @@ _EACH_PRODUCT = re.compile(r"\bfor\s+(?:each|every|the\s+next)\s+(?:product|part
 # An instruction that continues the one before it: "then ...", "after 5 seconds, ...".
 _NEXT_STEP = re.compile(r"\s*(?:and\s+)?(?:then|next|after\s+(?:that|this)|afterwards?|finally|lastly"
                         r"|(?:after|for|wait)\s+(?:another\s+)?[\d.]+\s*(?:s|m|h|seconds?|minutes?|hours?|ms|milliseconds?))\b", re.I)
+_THEN = re.compile(r"\b(?:then|next|finally|subsequently)\b|\bafter\s+that\b|\bfollowing\s+this\b")
 _ACTIVITY = re.compile(r"\b([a-z]+ing)\s+$")
 # "press Start once": one press is enough, so what it starts has to be remembered.
 _ONE_PRESS = re.compile(
@@ -464,7 +465,17 @@ class _Builder:
             return []
         if inst.depends_on_contact == "NC":
             return [Fact(name, SignalState.OFF, True, f"{name} stops")]
-        return self._results(name, timed=bool(inst.timer))
+        return self._results(self._last_to_change(name) if _THEN.search(inst.original.lower()) else name, timed=bool(inst.timer))
+
+    def _last_to_change(self, name: str) -> str:
+        """'Stop A and run B for 5 seconds. Then ...': the next step waits until B has run, although A is named first."""
+        step = max((o.order for o in self.ir.operations if o.target == name), default=0)
+        after: dict[str, float] = {name: 0.0}  # seconds from the beginning of the step
+        for op in [o for o in self.ir.operations if o.order == step and (t := self.ir.timer_of(o)) and t.preset]:
+            timer = self.ir.timer_of(op)
+            begins = max((after.get(self.ir.condition(c).source, 0.0) for a in timer.enabled_by for c in a), default=0.0)
+            after[op.target] = begins + timer.preset
+        return max(after, key=after.get)
 
     def _results(self, name: str, timed: bool = True) -> list[Fact]:
         """The states that the last operation on the device, and what happened together with it, left behind."""

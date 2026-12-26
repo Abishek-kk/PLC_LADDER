@@ -234,3 +234,40 @@ def test_the_missing_sensor_of_a_count_is_reported(text):
 def test_two_counts_of_the_same_thing_are_not_mixed_up():
     p = Program("Count filled bottles with Sensor 1. Count capped bottles with Sensor 2. After 10 capped bottles, turn on the lamp. Reset clears the count.")
     assert "There are 2 things that are counted" in told(p)
+
+
+# ── "Then" ──
+
+@pytest.mark.parametrize("style", ["SEAL_IN", "SET_RESET"])
+@pytest.mark.parametrize("fill", [
+    "stop the conveyor and open the valve for 6 seconds. Then run the conveyor again.",
+    "stop the conveyor and open the valve for 6 seconds, then run the conveyor again.",
+    "stop the conveyor and open the valve for 6 seconds. After that, run the conveyor again.",
+    "open the valve for 6 seconds and stop the conveyor. Then run the conveyor again."])
+def test_then_waits_until_everything_before_it_is_over(fill, style):
+    """The conveyor is named first, but it must not run again while the valve is still open."""
+    p = Program(f"When Start is pressed, run the conveyor. When Sensor 1 detects a bottle, {fill} Repeat the cycle until Stop is pressed.", style)
+    assert p.result["ir_validation"]["status"] == "valid", told(p)
+    t = p.play(20, START_BUTTON=[(0, 0.4)], SENSOR_1=[(2, 8.5), (12, 18.5)])
+    assert t.is_like(0.2, CONVEYOR=[(0, 2), (8, 12), (18, 20)], SOLENOID=[(2, 8), (12, 18)]), t
+
+
+@pytest.mark.parametrize("step, second, third", [
+    ("stop Motor 1 and run Motor 2 for 5 seconds. Then run Motor 3.", (2, 7), (7, 20)),
+    ("run Motor 2 for 5 seconds and stop Motor 1. Then run Motor 3.", (2, 7), (7, 20)),
+    ("stop Motor 1 and run Motor 2 for 5 seconds. Then after 2 seconds, run Motor 3.", (2, 7), (9, 20)),
+    ("stop Motor 1 and start Motor 2 after 5 seconds. Then run Motor 3.", (7, 20), (7, 20)),
+    ("stop Motor 1 and start Motor 2. Then run Motor 3.", (2, 20), (2, 20))])
+def test_then_does_not_depend_on_which_device_is_named_first(step, second, third):
+    p = Program(f"Press Start to run Motor 1. When Sensor 1 is active, {step} Press Stop to stop everything.")
+    assert p.result["ir_validation"]["status"] == "valid", told(p)
+    t = p.play(20, START_BUTTON=[(0, 0.4)], SENSOR_1=[(2, 3)])
+    assert t.is_like(0.2, MOTOR_1=[(0, 2)], MOTOR_2=[second], MOTOR_3=[third]), t
+
+
+def test_a_time_without_then_still_counts_from_the_signal():
+    """'Open the valve for 6 seconds. After 6 seconds, ...' are the same six seconds."""
+    p = Program("When Start is pressed, run the conveyor. When Sensor 1 detects a bottle, stop the conveyor and open the valve for 6 seconds. After 6 seconds, run "
+                "the conveyor again. Repeat the cycle until Stop is pressed.")
+    t = p.play(11, START_BUTTON=[(0, 0.4)], SENSOR_1=[(2, 8.5)])
+    assert t.is_like(0.2, CONVEYOR=[(0, 2), (8, 11)], SOLENOID=[(2, 8)]), t
