@@ -195,10 +195,10 @@ def example(values: Mapping[str, bool]) -> str:
 
 def _check_counters(ir: ProgramIR, scan: Scan, plans: list[SequencePlan], report: LogicReport) -> None:
     """Each counter counts what was asked for, up to its own preset, and is set back by what was asked for and nothing else."""
-    step_of = {c: s for p in plans for s in p.steps for c in s.counters}
+    step_of = {c: (p, s) for p in plans for s in p.steps for c in s.counters}
     for e in [e for e in scan.equations.values() if e.counter]:
         affected = [e.target] if e.role == Role.OUTPUT else outputs_using(e.target, list(scan.equations.values())) or [e.counter.id]
-        reason = _counter_fault(ir, scan, e, ir.counter(e.counter.id), step_of.get(e.counter.id))
+        reason = _counter_fault(ir, scan, e, ir.counter(e.counter.id), *step_of.get(e.counter.id, (None, None)))
         if reason:
             report.fail(affected, reason)
         elif affected == [e.counter.id]:
@@ -206,13 +206,20 @@ def _check_counters(ir: ProgramIR, scan: Scan, plans: list[SequencePlan], report
                                     f"Say what it switches, for example 'After {e.counter.preset} products, stop the conveyor'."))
 
 
-def _counter_fault(ir: ProgramIR, scan: Scan, e: Equation, counter: Counter | None, step) -> str | None:
+def _counter_fault(ir: ProgramIR, scan: Scan, e: Equation, counter: Counter | None, plan: SequencePlan | None, step) -> str | None:
     if not counter or (counter.type, counter.preset) != (e.counter.type, e.counter.preset):
         return "its logic does not wait for the count that was asked for."
     resets = [o for o in ir.operations if o.action == ActionType.RESET and o.target == counter.id and o.trigger]
     asked = any_of(scan.read_by(trigger_expression(ir, o.trigger), e.target) for o in resets)
     names = " and ".join(f"'{o.trace.normalized}'" for o in resets)
-    if step:
+    if step and counter.id in ir.kept_counters:
+        kept = plan.kept(counter.id)
+        if fault := _kept_count_fault(scan, plan, step, e, asked) if kept else "a stop would set its count back, although it has to be kept.":
+            return fault
+        asked = any_of([asked, *(scan.read_by(Memory(id=b), e.target) for b in kept.begins_again)])
+        names = " and ".join(filter(None, [names, "the end of the cycle" if kept.begins_again else ""]))
+        step = None
+    elif step:
         asked = any_of([asked, negate(Memory(id=step.id))])
         names = " and ".join(filter(None, [names, "the end of its step"]))
     drawn = scan.read_by(e.counter.reset, e.target) if e.counter.reset else FALSE
@@ -228,6 +235,22 @@ def _counter_fault(ir: ProgramIR, scan: Scan, e: Equation, counter: Counter | No
             (all_of([reached, negate(drawn), negate(output)]), {}, "it would stay off after the count")):
         if broken := scan.find(wrong, given):
             return f"{reason} ({example(broken)})."
+    return None
+
+
+def _kept_count_fault(scan: Scan, plan: SequencePlan, step, e: Equation, asked: Expression) -> str | None:
+    """While the sequence is stopped, and from its first step until the count is reached, only what is said to reset the count may set it back. But
+    the next cycle must not begin with a count that is reached already."""
+    drawn = scan.read_by(e.counter.reset, e.target) if e.counter.reset else FALSE
+    known = {before(FIRST_SCAN_DONE): True, f"{e.target} elapsed": False, before(e.target): False}
+    for current in [None, *plan.steps[:step.number]]:
+        given = {before(plan.bit("RUN")): current is not None, **{before(s.id): s is current for s in plan.steps}}
+        if broken := scan.find(all_of([drawn, negate(asked)]), {**given, **known}):
+            where = f"in step {current.number}" if current else "while the sequence is stopped"
+            return f"its count would go back {where}, although it has to be kept ({example(broken)})."
+    loop = next((first.number for s in plan.steps for t in s.transitions if (first := plan.step(t.to)).number <= s.number), None)
+    if loop and step.number >= loop and scan.find(all_of([Memory(id=plan.bit("REPEAT")), Memory(id=e.target)])):
+        return "its count would still be reached when the cycle begins again."
     return None
 
 
@@ -608,7 +631,8 @@ def _check_sequence(ir: ProgramIR, scan: Scan, plan: SequencePlan, report: Logic
             ending = set(step.active_outputs) - set(plan.step(t.to).active_outputs)
             for when in [trigger_expression(ir, [alternative]) for alternative in t.trigger] if device in ending else []:
                 named = {s.id for s in signals(when)}
-                if not any(isinstance(s, (Edge, CounterDone)) for s in signals(when)) and not named & ending and named - set(plan.outputs):
+                begins = [s for s in signals(when) if isinstance(s, Edge) or isinstance(s, CounterDone) and s.id not in ir.kept_counters]
+                if not begins and not named & ending and named - set(plan.outputs):
                     found.append(all_of([when, *used]))
         return found
 

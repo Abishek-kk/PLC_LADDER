@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 from .boolean_engine import output_targets
 from .boolean_validator import _Asked
+from .counting import plural
 from .expressions import CounterDone, Device, Edge, Expression, all_of, any_of, literal, negate, satisfying_values, signals, substitute
 from .ir_builder import trigger_signature
 from .names import kind_of
@@ -40,9 +41,12 @@ def check_counts(ir: ProgramIR, plans: list[SequencePlan], report) -> None:
         if waiting and set(waiting) <= set(report.withheld):
             continue
         count = _Count(ir, counter, [p for p in plans if p.implementation == Implementation.STEP_BITS])
-        if fault := count.reset_fault() or count.gate_fault(waiting):
+        if fault := count.reset_fault() or count.event_fault() or count.gate_fault(waiting):
             _refuse(waiting or [counter.id], fault, counter, report)
             continue
+        for device in count.cleared_by_its_own():
+            report.warn(f"Nothing is counted while {device} is on, because its start sets the count of {counter.preset} back.",
+                        "Say 'Reset the count when Reset is pressed' if every product has to be counted.")
         for device in count.off_again():
             report.withhold(device, f"its count goes back to zero in the moment it reaches {counter.preset}, so {device} would be on for one scan only.",
                             "Say how long it should be on, or let something else clear the count, for example Reset.")
@@ -94,7 +98,7 @@ class _Count:
         self.names = " and ".join(self.sensors)
         self.of_products = any(kind_of(d) in _SEES_PRODUCTS for d in self.sensors)
         self.noun = counter.noun if counter.noun not in _EVENTS else "count"
-        self.nouns = "products" if self.noun == "count" else self.noun + ("es" if self.noun.endswith(("x", "s", "ch", "sh")) else "s")
+        self.nouns = "products" if self.noun == "count" else plural(self.noun)
         self.signal = self._when(counter.counts)
         same = trigger_signature(ir, counter.counts)
         self.smaller = {c.id: c.preset for c in ir.counters if c is not counter and c.preset and 0 < c.preset < counter.preset
@@ -144,6 +148,36 @@ class _Count:
         else:
             return None
         return f"its count {reason}, so it never reaches {self.counter.preset}.", "Say another moment, for example 'Reset the count when Reset is pressed'."
+
+    def _reset_events(self) -> list[tuple[str, SignalState]]:
+        """The outputs whose start or stop is said to set the count back: 'Reset the count when Motor 1 starts'."""
+        conditions = [self.ir.condition(c) for o in self.ir.operations if o.action == ActionType.RESET and o.target == self.counter.id
+                      for a in o.trigger for c in a]
+        return list(dict.fromkeys((c.source, c.state) for c in conditions if c.kind == ConditionKind.DEVICE_STATE and c.transition
+                                  and self.ir.device(c.source).role == DeviceRole.OUTPUT))
+
+    def _started_by_it(self, device: str) -> bool:
+        starts = self.ir.operations_on(device, ActionType.TURN_ON)
+        return bool(starts) and all(self.counter in self.ir.counters_of(o) for o in starts)
+
+    def cleared_by_its_own(self) -> list[str]:
+        return [d for d, state in self._reset_events() if state == SignalState.ON and self._started_by_it(d) and d not in self.off_again()]
+
+    def event_fault(self) -> tuple[str, str] | None:
+        """A rung can only hold the count at zero for as long as an output is on, or off. What comes in the meantime would be lost, unless
+        nothing can come: when the conveyor has stopped, it brings nothing more."""
+        ir = self.ir
+        found = [[d for d in output_targets(ir) if kind_of(d) == kind and self.runs_before_a_product(d)] for kind in _CARRIERS]
+        carriers = next(filter(None, found), []) if self.of_products else []
+        for device, state in self._reset_events():
+            on = state == SignalState.ON
+            if on and self._started_by_it(device) or not on and carriers == [device]:
+                continue
+            return (f"its count would be held at zero for as long as {device} is {'on' if on else 'off'}, and not only set back when it "
+                    f"{'starts' if on else 'stops'}. What is counted in the meantime would be lost.",
+                    f"Name the signal that {'starts' if on else 'stops'} {_said(device)}, for example 'Reset the count when Button 1 is pressed'. If the count "
+                    f"has to stay at zero for all that time, say 'Reset the count while {_said(device)} is {'running' if on else 'off'}'.")
+        return None
 
     def off_again(self) -> list[str]:
         """'Reset the count when it reaches 10', or when the lamp of the count turns on: the lamp would be off again in the next scan."""

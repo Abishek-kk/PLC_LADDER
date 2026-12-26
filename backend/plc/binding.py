@@ -362,13 +362,13 @@ _DELAY_REFERENCE = re.compile(
     rf"\b(?:reset\w*|cancel\w*|abort\w*|during|while\s+in)\s+{_DELAY_NOUN}")
 _RESET_NOUN = re.compile(
     r"\s+(?:(?:the|its|this|that|all|any|every|entire|whole|complete|full|current|sequence|internal|stored|memory|step|active)\s+)*"
-    r"(timers?|delays?|countdown|(?:(?!(?:when|if|and|or|with|by|to)\b)[a-z]+\s+)?(?:counters?|count)|sequence|cycle|process|everything|states?|steps|"
+    r"(timers?|delays?|countdown|(?:(?!(?:when|if|and|or|with|by|to)\b)[a-z]+\s+)?(?:counters?|counts?)|sequence|cycle|process|everything|states?|steps|"
     r"memory|flags|bits|latch(?:es)?)\b")
 _PRONOUN_OBJECT = re.compile(r"\s+(?:all\s+of\s+)?(?:it|them|both|all|these|those)\b(?!\s+(?:is|are)\b)")
 # "The counter is reset when ...", "the count must be cleared by ..."
-_COUNTER_SUBJECT = re.compile(r"\b(?P<noun>(?:(?!(?:the|a|and|when|if)\b)[a-z]+\s+)?(?:counters?|count))\s+(?:(?:is|are|gets?|must|should|will|be|then|also)\s+)+$")
+_COUNTER_SUBJECT = re.compile(r"\b(?P<noun>(?:(?!(?:the|a|and|when|if)\b)[a-z]+\s+)?(?:counters?|counts?))\s+(?:(?:is|are|gets?|must|should|will|be|then|also)\s+)+$")
 _RESET_NOUNS = {"timer": "timer", "delay": "timer", "countdown": "timer", "timers": "timers", "delays": "timers",
-                "counter": "counter", "count": "counter", "counters": "counters", "latch": "latch", "state": "latch"}
+                "counter": "counter", "count": "counter", "counters": "counters", "counts": "counters", "latch": "latch", "state": "latch"}
 _CLEARS = ("reset", "reload", "clear", "cancel", "abort")
 _WHOLE_PROCESS_VERBS = (*_CLEARS, "stop", "restart", "halt", "shut", "turn off", "switch off")
 # "clear the latch of Motor 1": the stored state of a device is what holds the device.

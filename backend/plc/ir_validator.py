@@ -165,8 +165,10 @@ def _check_structure(ir: ProgramIR, report: IRReport) -> None:
         if c.statement not in statements:
             faults.append(f"The {c.kind.value} command refers to a statement that does not exist.")
     for r in ir.memory_rules:
-        if r.statement not in statements or not set(r.devices) <= outputs:
-            faults.append(f"The {r.kind.value} rule refers to a statement or output that does not exist.")
+        if r.statement not in statements or not set(r.devices) <= outputs or not set(r.counters) <= counters or not set(r.operations) <= operations:
+            faults.append(f"The {r.kind.value} rule refers to a statement, output, counter or operation that does not exist.")
+        elif (r.kind == MemoryRuleKind.KEEP_COUNT) != bool(r.counters):
+            faults.append(f"The {r.kind.value} rule does not say which count it is about.")
     for r in ir.relationships:
         if r.source not in operations | conditions or r.target not in operations:
             faults.append(f"Relationship {r.id} refers to an operation or condition that does not exist.")

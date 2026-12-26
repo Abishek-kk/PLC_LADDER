@@ -168,11 +168,13 @@ def _counter(ir: ProgramIR, equations: list[Equation], e: Equation, outputs: lis
              rungs: list[Rung]) -> TimerCounter:
     block, asked = e.counter, ir.counter(e.counter.id)
     operations = [o for o in ir.operations if asked in ir.counters_of(o) or o.target == asked.id]
-    enable, step = to_text(e.condition), steps.get(block.id)
+    enable, step, kept = to_text(e.condition), steps.get(block.id), block.id in ir.kept_counters
     reset = to_text(block.reset) if block.reset else None
     by_command = [o for o in ir.operations if o.target == asked.id]
     down = block.type == CounterType.CTD
-    if step:
+    if step and kept:
+        interruption = f"A stop does not change the count, and the next run goes on from there. It is set back by {reset}."
+    elif step:
         interruption = "It belongs to its step: a stop, a reset or an abort ends the step, and the next run counts from the beginning."
     elif by_command:
         interruption = f"A stop does not change the count. Only the reset sets it back ({reset})."
@@ -184,6 +186,6 @@ def _counter(ir: ProgramIR, equations: list[Equation], e: Equation, outputs: lis
         literal=str(block.preset), given=[], text=asked.noun, enable=enable,
         starts=f"each time {enable} becomes true, once per event however long it lasts", reset=reset, elapsed=f"{block.id}.CV",
         done=f"{block.id}.Q", drives=e.target, outputs=outputs, step=step, states=_counter_states(asked, block.reset is not None),
-        initial=BlockState.RESET if step or block.reset and any(s.id == FIRST_SCAN_DONE for s in signals(block.reset)) else BlockState.IDLE,
+        initial=BlockState.RESET if step and not kept or block.reset and any(s.id == FIRST_SCAN_DONE for s in signals(block.reset)) else BlockState.IDLE,
         interruption=interruption, power_up="The count is kept without power." if e.retain else loaded, retain=e.retain,
         **_source(ir, operations, asked.statements))

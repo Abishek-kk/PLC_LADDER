@@ -692,10 +692,12 @@ KEPT = ("Press Start to run the conveyor. Count each bottle detected by the bott
 
 @pytest.mark.parametrize("stop", ["The Stop button stops everything but keeps the count.", "Press Stop to stop the conveyor and keep the count.",
                                   "Press Stop to stop everything. The count stays."])
-def test_17_a_count_that_must_be_kept_is_refused_in_a_sequence(stop):
-    """A step counts from zero, so the bottles before Stop would be forgotten."""
-    result = process_text(KEPT.format(lamp=" and turn on the lamp", off=" and turn off the lamp") + stop)
-    assert result["ir_validation"]["status"] != "valid"
+def test_17_a_count_that_must_be_kept_is_kept_in_a_sequence(plc, stop):
+    """A step counts from zero, so the bottles before Stop would be forgotten. See also `test_keep_count`."""
+    p = plc(KEPT.format(lamp=" and turn on the lamp", off=" and turn off the lamp") + stop)
+    p.press("START_BUTTON")
+    assert [p.press("SENSOR") for _ in range(2)] == [{"CONVEYOR"}] * 2 and p.press("STOP_BUTTON") == set()
+    assert p.press("START_BUTTON") == {"CONVEYOR"} and p.press("SENSOR") == {"INDICATOR_LAMP"}  # the third bottle
 
 
 def test_17_a_count_outside_of_a_sequence_is_kept(plc):

@@ -201,6 +201,10 @@ def singular(noun: str) -> str:
     return "person" if noun == "people" else noun[:-1] if noun.endswith("s") and not noun.endswith("ss") else noun
 
 
+def plural(noun: str) -> str:
+    return noun + ("es" if noun.endswith(("x", "ch", "sh", "s")) else "s")
+
+
 def same_noun(a: str, b: str) -> bool:
     """'part' and 'piece' can be the same thing; 'bottle' and 'box' cannot."""
     return a == b or a in _GENERIC or b in _GENERIC

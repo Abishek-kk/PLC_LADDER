@@ -188,6 +188,11 @@ def substitute(e: Expression, replacements: Mapping[str, Expression]) -> Express
     return e
 
 
+def as_states(e: Expression) -> Expression:
+    """With the state after a change in place of the change itself: when a signal comes, its edge comes with it."""
+    return substitute(e, {s.key: literal(Device(id=s.id), s.direction == "RISING") for s in signals(e) if isinstance(s, Edge)})
+
+
 def satisfying_values(e: Expression, given: Mapping[str, bool] | None = None) -> dict[str, bool] | None:
     """Values that make `e` true, or None when it can never be true. Exact: tries undecided signals one by one."""
     values = dict(given or {})

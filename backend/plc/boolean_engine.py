@@ -12,6 +12,7 @@ from typing import Iterable, Mapping, Optional
 
 from pydantic import computed_field
 
+from .counting import plural
 from .expressions import (
     TRUE, CounterDone, Device, Edge, Expression, Memory, StepActive, TimerDone, _Node, all_of, any_of, literal, negate,
     signals, substitute, to_text,
@@ -179,7 +180,7 @@ def unsupported_devices(ir: ProgramIR, managed: set[str] | frozenset[str] = froz
                                "so a stop could not switch it off at once.")
         elif any(c.from_step for c in counters):
             another = next(c for c in counters if c.from_step)
-            reasons[target] = (f"'another {another.preset} {another.noun or 'product'}s' counts from an earlier step, but the "
+            reasons[target] = (f"'another {another.preset} {plural(another.noun or 'product')}' counts from an earlier step, but the "
                                "instructions form no sequence of steps.")
         elif any(ir.gate_of(o) for o in on + blocks):
             reasons[target] = "it waits for a signal after its delay, which needs the steps of a sequence, and the instructions form none."
@@ -231,12 +232,15 @@ class _Generator:
 
     # -- counters ------------------------------------------------------
 
-    def _counter(self, counter: Counter, outside_step: Expression | None = None) -> CounterBlock:
-        """A step's counter is set back whenever its step is not active, so it also begins right after power-up."""
+    def _counter(self, counter: Counter, begins_again: Iterable[Expression] = (), outside_step: Expression | None = None,
+                 halts: Iterable[Expression] = ()) -> CounterBlock:
+        """A step's counter is set back whenever its step is not active, so it also begins right after power-up. What stops the whole sequence
+        (`halts`) ends the step as well."""
         resets = [self._when(o) for o in self.ir.operations
                   if o.action == ActionType.RESET and o.target == counter.id and o.trigger]
+        resets = [*begins_again, *resets]
         if outside_step is not None:
-            resets.insert(0, outside_step)
+            resets = [outside_step, *(r for r in resets if r not in halts)]
         elif counter.type == CounterType.CTD:
             # A CTD is at zero, and so "done", until it is loaded for the first time.
             resets.insert(0, negate(Memory(id=FIRST_SCAN_DONE)))
@@ -528,8 +532,11 @@ class _Generator:
                      operations=[*t.operations, *(o.id for o in ir.operations if o.target == timer.id)])
         for step in plan.steps:
             for c in map(ir.counter, step.counters):
-                equation(f"step {step.number}: {_counter_title(c)}", f"{step.id}_COUNT", [trigger_expression(ir, c.counts)],
-                         counter=self._counter(c, negate(step_bit[step.id])), operations=self._reset_operations(c))
+                kept = plan.kept(c.id)
+                block = self._counter(c, [step_bit.get(b) or Memory(id=b) for b in kept.begins_again]) if kept else self._counter(
+                    c, outside_step=negate(step_bit[step.id]), halts=[h.when for h in halts])
+                equation(f"step {step.number}: {_counter_title(c)}", f"{step.id}_COUNT", [trigger_expression(ir, c.counts)], counter=block,
+                         operations=self._reset_operations(c))
         for device in plan.outputs:
             # The step bit follows one scan later, so a stop signal that is already there has to act on the output itself.
             steps = [all_of([step_bit[s.id], *map(negate, ends_already(s, device))]) for s in plan.steps if device in s.active_outputs]

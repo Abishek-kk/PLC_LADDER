@@ -16,12 +16,13 @@ from typing import Iterable, Optional
 from pydantic import Field
 
 from .binding import looks_like_command
+from .counting import plural
 from .expressions import CounterDone, Edge, signals
 from .ir import ClarificationIssue, CounterType, TimerType
 from .ir_builder import describe_trigger, trigger_signature, uses_stop_device
 from .names import kind_of
 from .program_ir import (
-    ActionType, Condition, ConditionKind, ControlKind, DeviceRole, MemoryRuleKind, Operation, OperationRole, ProgramIR, SignalState, Timer,
+    ActionType, Condition, ConditionKind, ControlKind, Counter, DeviceRole, MemoryRuleKind, Operation, OperationRole, ProgramIR, SignalState, Timer,
     Trigger, _Strict, trigger_expression,
 )
 
@@ -84,7 +85,7 @@ class Step(_Strict):
     completion_condition: str
     depends_on: list[str]
     timers: list[str]
-    counters: list[str] = Field(default_factory=list)  # they count only while this step is active
+    counters: list[str] = Field(default_factory=list)  # they count only while this step is active, except `SequencePlan.kept_counts`
     sensors: list[str]
     transitions: list[Transition] = Field(default_factory=list)
     on_stop: str
@@ -95,6 +96,12 @@ class StateRule(_Strict):
     state: SequenceState
     step: Optional[str] = None
     when: list[list[str]]
+
+
+class KeptCount(_Strict):
+    """A count that a stop leaves as it is. It does not begin with its step, so it also counts while the sequence is stopped."""
+    counter: str
+    begins_again: list[str] = Field(default_factory=list)  # the bits that set it back without a command: the end of the cycle, or of the whole run
 
 
 class SequencePlan(_Strict):
@@ -112,12 +119,16 @@ class SequencePlan(_Strict):
     steps: list[Step]
     states: list[StateRule] = Field(default_factory=list)
     stop_operations: list[str]
+    kept_counts: list[KeptCount] = Field(default_factory=list)
 
     def bit(self, name: str) -> str:
         return f"{self.id}_{name}"
 
     def step(self, step_id: str) -> Step:
         return next(s for s in self.steps if s.id == step_id)
+
+    def kept(self, counter_id: str) -> KeptCount | None:
+        return next((k for k in self.kept_counts if k.counter == counter_id), None)
 
 
 @dataclass
@@ -138,12 +149,6 @@ class SequenceReport:
 
 class _NotOneChain(Exception):
     """The operations are valid but do not follow one another in a single order."""
-
-
-# "The Stop button stops everything but keeps the count". Not "keep the count of the boxes", which tells to count them.
-_KEEPS_COUNT = re.compile(
-    r"\b(?:keep|hold|retain|remember|save)s?\s+(?:the\s+|its\s+)?(?:[a-z]+\s+)?count(?:er)?\b(?!\s+(?:of|up|down|with|by|each|every)\b)"
-    r"|\bcount(?:er)?\s+(?:(?:is|must\s+be|should\s+be)\s+kept|stays|remains|must\s+stay)\b|\bwithout\s+(?:resetting|clearing|losing)\s+(?:the\s+)?count\b")
 
 
 class _Impossible(Exception):
@@ -214,6 +219,7 @@ class _Planner:
         self.ir = ir
         self.withheld = withheld
         self.report = report
+        self.kept = ir.kept_counters
         outputs = {d.id for d in ir.devices if d.role == DeviceRole.OUTPUT}
         self.outputs = outputs
         self.aborts = [o for o in ir.operations_of(*_ENDS_ON, ActionType.INHIBIT) if o.role == OperationRole.GLOBAL_STOP]
@@ -611,31 +617,59 @@ class _Planner:
         return plan
 
     def _check_counts(self, plan: SequencePlan) -> None:
-        """A step counts from zero. Whether that is meant has to be clear, and nobody else may depend on the same count."""
+        """A step counts from zero, unless a stop has to leave the count as it is. Whether that is meant has to be clear, and nobody else may
+        depend on the same count."""
         counters = [self.ir.counter(c) for step in plan.steps for c in step.counters]
-        if not counters:
-            return
-        if plan.stop and any(_KEEPS_COUNT.search(s.text) for s in self.ir.statements):
-            raise _Impossible("the count must be kept when the sequence is stopped, but a step of a sequence counts from zero each time it begins. "
-                              "The ladder cannot do that yet.", "Leave out that the count is kept, if it may begin at zero after a stop.")
         inside = {o.id for o in self.ir.operations if o.target in plan.outputs}
+        for c in counters:
+            if c.from_step and c.id in self.kept:
+                things = plural(c.noun or "product")
+                raise _Impossible(f"'another {c.preset} {things}' begins a new count with its step, so it is not clear what a stop has to keep.",
+                                  f"Say after how many {things} in total it should happen, or leave out that the count is kept.")
         for i, c in enumerate(counters):
             earlier = [k for k in counters[:i] if k.counts == c.counts]
             if earlier and not c.from_step:
                 raise _Impossible(f"it is not clear whether the count of {c.preset} goes on from the count of {earlier[-1].preset} or "
-                                  "begins again.", f"Say 'after another {c.preset} {c.noun or 'product'}s', or give the total differently.")
+                                  "begins again.", f"Say 'after another {c.preset} {plural(c.noun or 'product')}', or give the total differently.")
             if any(c in self.ir.counters_of(o) for o in self.ir.operations if o.id not in inside) or c in counters[:i] \
                     or c in self.ir.counters_in(plan.start + plan.stop + plan.reset):
                 raise _Impossible(f"the count of {c.preset} is used by a step and by something outside of it.",
                                   "Use a counter for each of them.")
             resets = [o for o in self.ir.operations if o.target == c.id]
-            if not c.from_step:
-                step = next(s for s in plan.steps if c.id in s.counters)
+            step = next(s for s in plan.steps if c.id in s.counters)
+            if c.id in self.kept:
+                self._keep_count(plan, step, c, resets)
+            elif not c.from_step:
                 self.report.warn(
                     f"Assumption: the count of {c.preset} begins {'at zero' if c.type == CounterType.CTU else 'again'} each time "
                     f"step {step.number} ({_names(step.active_outputs) or 'all outputs off'}) begins"
                     + (", not only when it is reset." if resets else ", because nothing says what resets it."),
                     "Only what is counted during this step brings the sequence to the next one.")
+
+    def _keep_count(self, plan: SequencePlan, step: Step, counter: Counter, resets: list[Operation]) -> None:
+        """'Stop stops everything but keeps the count': the next run goes on from there. What the count leads to is done again if the stop came
+        before the end of the cycle, so the count goes back only then. Without a cycle that is what the reset is for, if there is one."""
+        loop = next((plan.steps.index(plan.step(t.to)) for s in plan.steps for t in s.transitions if plan.step(t.to).number != s.number + 1), None)
+        last = plan.steps[-1]
+        if loop is not None and step.number <= loop and not resets:
+            raise _Impossible(f"the count of {counter.preset} comes before the part that repeats, and nothing says what sets it back.",
+                              "Say for example 'Reset the count when Reset is pressed'.")
+        in_cycle = loop is not None and step.number > loop
+        by_itself = [plan.bit("REPEAT")] if in_cycle else [last.id] if loop is None and (not resets or plan.repeat == Repeat.CONTINUOUS) else []
+        if by_itself and any(r.only_reset and counter.id in r.counters for r in self.ir.memory_rules):
+            raise _Impossible(f"only a reset may set the count of {counter.preset} back, but then the next cycle would go on at once, because the count "
+                              "is still reached.", "Leave out that nothing else resets the count, or do not repeat the cycle.")
+        plan.kept_counts.append(KeptCount(counter=counter.id, begins_again=by_itself))
+        after = plan.step(step.transitions[0].to)
+        zero = "to zero" if counter.type == CounterType.CTU else f"to {counter.preset}"
+        said = " or ".join(dict.fromkeys(f"'{describe_trigger(self.ir, o.trigger)}'" for o in resets))
+        whenever = "each time the cycle begins again" if by_itself and plan.repeat == Repeat.CONTINUOUS else \
+            f"when step {last.number} ({_names(last.active_outputs) or 'all outputs off'}) begins, and stays there during that step, because nothing says what resets it"
+        self.report.warn(
+            f"Assumption: the count of {counter.preset} stays as it is after a stop and goes on from there, while the sequence begins again at step 1. "
+            f"The count goes back {zero} " + " and ".join([*([f"at {said}"] if resets else []), *([whenever] if by_itself else [])]) + ".",
+            "What comes during other steps, or while the sequence is stopped, is counted as well. If the count is reached already, the sequence goes "
+            f"on at once with step {after.number} ({_names(after.active_outputs) or 'all outputs off'}).")
 
     def _check_late_start(self, plan: SequencePlan) -> None:
         """'Start stops the lamp and starts the motor. Sensor 1 turns on the lamp': as a sequence, Start would do nothing before Sensor 1."""
@@ -752,6 +786,8 @@ class _Planner:
         counters = self.ir.counters_in(draft.exit_trigger) if draft.exit else []
         sensors = [d for c in draft.exit.inputs for d in self._devices_of(c)] if draft.exit and draft.exit_trigger else []
         used = [d for o in draft.operations for d in o.trace.devices] + draft.on + sensors
+        cleared = "timers and counters cleared" if any(c.id not in self.kept for c in counters) else \
+            "timers cleared, the count is kept" if counters else "timers cleared"
         return Step(
             id=step_id(index), number=index + 1, state=self._activity(draft), entry_condition=entry,
             operations=[o.id for o in draft.operations], active_outputs=list(draft.on),
@@ -761,15 +797,14 @@ class _Planner:
             timers=[draft.exit.timer.id] if draft.exit and draft.exit.timer else [],
             counters=[c.id for c in counters], sensors=sensors,
             transitions=transitions,
-            on_stop=(f"{_names(devices)} OFF, timers {'and counters ' if counters else ''}cleared, "
-                     + ("ABORTED" if draft.exit else "IDLE")) if has_stop else "no Stop command was given")
+            on_stop=f"{_names(devices)} OFF, {cleared}, {'ABORTED' if draft.exit else 'IDLE'}" if has_stop else "no Stop command was given")
 
     def _standing(self, trigger: Trigger, ending: set[str], devices: list[str]) -> Trigger:
-        """A sensor can be on before the step begins. A change cannot, a count begins with its step, and what the
-        sequence itself switches is no signal from outside."""
+        """A sensor can be on before the step begins, and a count that is kept can be reached. A change cannot, any other count begins with its
+        step, and what the sequence itself switches is no signal from outside."""
         def stands(alternative: list[str]) -> bool:
             found = list(signals(trigger_expression(self.ir, [alternative])))
-            return not any(isinstance(s, (Edge, CounterDone)) or s.id in ending for s in found) \
+            return not any(isinstance(s, Edge) or isinstance(s, CounterDone) and s.id not in self.kept or s.id in ending for s in found) \
                 and any(s.id not in devices for s in found)
         return [a for a in trigger if ending and stands(a)]
 

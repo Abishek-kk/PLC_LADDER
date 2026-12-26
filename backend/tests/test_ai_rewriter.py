@@ -651,7 +651,8 @@ def test_the_bottle_line_is_refused_and_every_missing_part_is_named(make):
     result = recorded(make, "e")
     assert result["status"] == "cannot_build" and result["message"].startswith(CANNOT_BUILD)
     parts = " ".join(c["part"] for c in result["cannot_build"])
-    assert "same bottle twice" in parts and "20 seconds" in parts and "keeping the count" in parts
+    assert "same bottle twice" in parts and "20 seconds" in parts
+    assert "keeping the count" not in parts  # the engine can do that since step 7, see `test_keep_count`
     assert any("filled" in p for p in result["problems"])  # "count each filled bottle" is not "count each bottle detected"
     for answer in RECORDED["e"]["rounds"][0]["replies"]:
         ladder = process_text(as_program([s["text"] for s in answer["sentences"]]))

@@ -203,6 +203,7 @@ class MemoryRuleKind(str, Enum):
     NON_RETAIN = "NON_RETAIN"          # everything starts from off again
     RESET_PRIORITY = "RESET_PRIORITY"  # a stop or reset wins over a start at the same moment
     NEW_START = "NEW_START"            # after a stop, and after the end, it takes a new start signal to run again
+    KEEP_COUNT = "KEEP_COUNT"          # a stop leaves the count as it is, also in a sequence, and the next run goes on from there
 
 
 class MemoryScope(str, Enum):
@@ -219,6 +220,9 @@ class MemoryRule(_Strict):
     devices: list[str] = Field(default_factory=list)  # empty: every device. NEW_START always names the ones it is about
     statement: str
     button: str = ""  # NEW_START: the button that has to be pressed anew. Empty: whatever starts them has to come again
+    counters: list[str] = Field(default_factory=list)    # KEEP_COUNT: the counters it is about
+    operations: list[str] = Field(default_factory=list)  # KEEP_COUNT: the stops that must not set them back
+    only_reset: bool = False                             # KEEP_COUNT: nothing else than a reset that is said may set them back
 
 
 class Unresolved(_Strict):
@@ -295,6 +299,11 @@ class ProgramIR(_Strict):
         delays = {t.id for o in self.operations_on(target, ActionType.TURN_ON) if (t := self.timer_of(o))}
         return [o for o in self.operations if o.action in (ActionType.TURN_OFF, ActionType.RESET, ActionType.INHIBIT)
                 and (o.target == target or o.target in delays)]
+
+    @property
+    def kept_counters(self) -> set[str]:
+        """The counters that a stop has to leave as they are, see `MemoryRuleKind.KEEP_COUNT`."""
+        return {c for r in self.memory_rules if r.kind == MemoryRuleKind.KEEP_COUNT for c in r.counters}
 
     def requirements_on(self, target: str) -> list[Operation]:
         """What must not be so while the output runs. A stop button that is said the same way ends the run instead."""

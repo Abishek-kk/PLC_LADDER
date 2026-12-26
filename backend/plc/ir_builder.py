@@ -8,16 +8,17 @@ from dataclasses import dataclass, replace
 from itertools import product
 
 from .binding import COUNTED, RUNS_ON, Command, Delay, Fact, FactTrigger, bind, counting_problem
-from .counting import UP_AND_DOWN, Count, cannot_begin, mentions_counting, same_noun, singular
+from .counting import UP_AND_DOWN, Count, cannot_begin, mentions_counting, plural, same_noun, singular
 from .dictionary import ABORT_INPUTS, INPUTS, MOMENTARY_PATTERNS, OUTPUTS
 from .durations import asks_for_pause, is_wait
-from .expressions import all_of, negate, paths, satisfying_values, to_text
+from .expressions import all_of, as_states, negate, paths, satisfying_values, to_text
+from .expressions import Device as DeviceOn
 from .ir import CounterType, TimerType
 from .names import kind_of
-from .memory_grammar import is_retentive, read_rule
+from .memory_grammar import Reading, is_retentive, read_rule
 from .parser import ParsedInstruction, named_outputs
 from .program_ir import (
-    ActionType, Condition, ConditionKind, ControlKind, Counter, Device, DeviceRole, GivenAmount, MemoryRule, MemoryRuleKind,
+    ActionType, Condition, ConditionKind, ControlKind, Counter, Device, DeviceRole, GivenAmount, MemoryRule, MemoryRuleKind, MemoryScope,
     Operation, OperationRole, ProgramIR, Question, QuestionKind, Relationship, Resolution, RestartInhibit, Sequence, SequenceControl,
     SignalState, State, StateValue, Statement, Timer, Trace, Trigger, Unresolved, trigger_expression,
 )
@@ -109,6 +110,16 @@ class _Counted:
         return " or ".join(" and ".join(f"{f.device} {f.edge or f.state.value}" for f in a) for a in self.facts)
 
 
+@dataclass(eq=False)
+class _KeptCount:
+    """'Stop keeps the count': what the sentence names, until every instruction has been read."""
+    said: Reading
+    statement: str
+    signals: list[str]
+    outputs: list[str]
+    several: bool  # "the counts"
+
+
 class _Builder:
     def __init__(self) -> None:
         self.counted: list[_Counted] = []
@@ -131,6 +142,7 @@ class _Builder:
         self.rules: list[MemoryRule] = []
         self.pauses: list[tuple[str, str]] = []  # statement and words that ask a timer to pause
         self.new_starts: list[tuple[MemoryRule, bool]] = []  # with whether it was said to be about the time after a stop
+        self.kept_counts: list[_KeptCount] = []
 
     def build(self, instructions: list[ParsedInstruction]) -> ProgramIR:
         explicit_holds: set[str] = set()
@@ -208,6 +220,7 @@ class _Builder:
                     self.held.setdefault(t, [])
                     self.held_by.setdefault(t, []).extend(f"S{order}" for order, _ in inst.sources)
         self._resolve_placeholders()
+        self._read_resets_by_events()
         self._apply_permissives()
         self._read_run_ons()
         self._read_pulses()
@@ -220,6 +233,7 @@ class _Builder:
         self._build_relationships()
         self._build_sequences()
         self._assign_roles()
+        self._resolve_kept_counts()
         self._resolve_new_starts()
         self._inhibit_restarts()
         self._ask_what_begins_the_delay()
@@ -274,7 +288,7 @@ class _Builder:
         """The condition 'this counter is done' for '10 products', or None with the reason in `count_problems`."""
         problem = lambda text: self.count_problems.append(text)  # noqa: E731
         count = fact.count
-        things = f"{count.noun or 'product'}s" if not count.noun.endswith(("x", "ch", "sh", "s")) else f"{count.noun}es"
+        things = plural(count.noun or "product")
         if fact.device != COUNTED:
             known = [k for k in self.counted if any(f.device == fact.device and f.state == fact.state for a in k.facts for f in a)
                      and same_noun(k.noun, count.noun)]
@@ -287,7 +301,7 @@ class _Builder:
             known = exact or known
             if len(known) != 1:
                 if not known and self.counted:
-                    problem(f"Nothing counts the {things}: {self.counted[0].signal} counts {self.counted[0].noun}s.")
+                    problem(f"Nothing counts the {things}: {self.counted[0].signal} counts {plural(self.counted[0].noun)}.")
                 elif not known:
                     problem(f"Nothing says what counts the {things}. Add for example 'Count every {count.noun or 'product'} detected by Sensor 1'.")
                 elif {k.down for k in known} == {True, False}:
@@ -836,6 +850,11 @@ class _Builder:
             # "the motors" and "it" are whatever is started; only a device that is named by itself limits the rule.
             one = [e.canonical for e in inst.outputs if e.span[1] and not e.original.endswith("s")]
             self.new_starts.append((MemoryRule(kind=rule.kind, devices=one, statement=ids[0], button=rule.button), rule.after_stop))
+        elif rule.kind == MemoryRuleKind.KEEP_COUNT:
+            several = bool(re.search(r"\bcount(?:er)?s\b", inst.original.lower()))
+            if rule.button:  # "keep the count until Reset is pressed": Reset is not the stop that keeps it
+                signals = [rule.button] if rule.only_reset else [s for s in signals if s != rule.button]
+            self.kept_counts.append(_KeptCount(rule, ids[0], signals, named, several))
         elif rule.kind:
             self.rules.append(MemoryRule(kind=rule.kind, scope=rule.scope, devices=named, statement=ids[0]))
             text = inst.original.lower()
@@ -884,6 +903,15 @@ class _Builder:
                 self._describe(copy)
                 resolved.append(copy)
                 replaced.setdefault(op.id, copy.id)
+        for op in [o for o in self.ir.operations if o.target == "SEQUENCE" and o.trace.phrase.startswith(("reset", "clear"))]:
+            # "Reset everything" also means the counts, except those that are said to stay.
+            for c in [c.id for c in self.ir.counters if not self._leaves_the_count(op, c.id)]:
+                if twin := next((o for o in resolved if o.target == c and _signature(self.ir, o) == _signature(self.ir, op)), None):
+                    twin.trace.statements += [s for s in op.trace.statements if s not in twin.trace.statements]
+                    continue
+                number += 1
+                resolved.append(op.model_copy(deep=True, update={"id": f"OP{number}", "target": c}))
+                self._describe(resolved[-1])
         kept = {o.id for o in resolved}
         self.concurrent = [(replaced.get(a, a), replaced.get(b, b)) for a, b in self.concurrent]
         self.concurrent = [(a, b) for a, b in self.concurrent if {a, b} <= kept]
@@ -914,12 +942,97 @@ class _Builder:
             return started if len(started) == 1 else []
         if op.target == "TIMER":
             return [self.ir.timers[0].id] if len(self.ir.timers) == 1 else []
-        noun = singular(self.reset_nouns.get(op.id, ""))
+        return self._counters_called(singular(self.reset_nouns.get(op.id, "")), op.target == "COUNTERS")
+
+    def _counters_called(self, noun: str, several: bool) -> list[str]:
+        """'The bottle count', 'the counters'. Nothing if it is not clear which one is meant."""
         counted = list({id(k): k for k in self.counters.values()}.values())
-        if op.target == "COUNTER" and len(counted) > 1:
+        if not several and len(counted) > 1:
             counted = [k for k in counted if noun and k.noun == noun]
         # Two numbers of the same count are two counters, and both start again.
-        return [c.id for c in self.ir.counters if self.counters[c.id] in counted] if len(counted) == 1 or op.target == "COUNTERS" else []
+        return [c.id for c in self.ir.counters if self.counters[c.id] in counted] if len(counted) == 1 or several else []
+
+    # -- what a stop leaves as it is, and when a count is set back -----
+
+    def _pressed_for(self, op: Operation) -> set[str]:
+        """The inputs that are on when the operation happens."""
+        return {c.source for a in self.ir.device_trigger(op) for c in map(self.ir.condition, a) if c.state == SignalState.ON}
+
+    def _stops_meant(self, rule: _KeptCount) -> list[Operation]:
+        """The stops that leave the count as it is: those of the button that is named, those of the sentence before, or else every stop."""
+        named = {s for s in rule.signals if split_device_id(s)[0] != "START_BUTTON"}  # "after the next start" does not name the stop before it
+        ends = [o for o in self.ir.operations if o.action in (*_ENDS_ON, ActionType.INHIBIT) and o.trigger and (
+            self.ir.device(o.target) or o.target == "SEQUENCE")]
+        by_stop = [o for o in ends if self._pressed_for(o) & {d.id for d in self.ir.devices if split_device_id(d.id)[0] in ABORT_INPUTS}]
+        if rule.said.only_reset:
+            return by_stop
+        if named:
+            return [o for o in ends if self._pressed_for(o) & named]
+        before = f"S{int(rule.statement[1:]) - 1}"
+        return [o for o in ends if before in o.trace.statements] or by_stop
+
+    def _leaves_the_count(self, op: Operation, counter: str) -> bool:
+        """'Reset resets everything except the count', 'Only Reset 2 clears the count'."""
+        for rule in [r for r in self.kept_counts if counter in self._counters_called(r.said.noun, r.several)]:
+            if rule.said.only_reset:
+                stays = not self._pressed_for(op) & set(rule.signals)
+            else:
+                stays = any(_signature(self.ir, o) == _signature(self.ir, op) for o in self._stops_meant(rule))
+            if stays:
+                return True
+        return False
+
+    def _resolve_kept_counts(self) -> None:
+        """Say which counters a rule about keeping the count is about, and refuse it where another instruction contradicts it."""
+        ir = self.ir
+        for rule in self.kept_counts:
+            counters, stops = self._counters_called(rule.said.noun, rule.several), self._stops_meant(rule)
+            resets = [o for o in ir.operations if o.target in counters and o.action == ActionType.RESET and o.trigger]
+            unused = [d for d in rule.signals if not any(d == c.source for c in ir.conditions)]
+            if not counters:
+                reason = ("There is more than one count. Say which one is kept, for example 'the bottle count'." if self.counters else
+                          "Nothing says what is counted, or up to which number.")
+            elif unused:
+                reason = f"No other instruction says what {' and '.join(unused)} does."
+            elif not stops and not rule.signals:
+                reason = "The instruction that it belongs to could not be read." if any(u.affects_stop for u in ir.unresolved) else (
+                    "Nothing is stopped, so it is not clear when the count is kept. Say for example 'The Stop button stops everything but keeps the count'.")
+            elif against := next((o for o in resets if self._sets_back(o, rule, stops)), None):
+                kept = "only the reset that is named may do that" if rule.said.only_reset else "it is said to be kept then"
+                reason = f"'{against.trace.normalized}' sets the count back, although {kept}. Leave out one of the two instructions."
+            else:
+                ir.memory_rules.append(MemoryRule(
+                    kind=MemoryRuleKind.KEEP_COUNT, scope=MemoryScope.COUNTER, statement=rule.statement, counters=counters,
+                    operations=[o.id for o in stops], only_reset=rule.said.only_reset))
+                continue
+            waiting = [o.target for o in ir.operations if ir.device(o.target) and any(c.id in self.counters for c in ir.counters_of(o))]
+            ir.unresolved.append(Unresolved(statement=rule.statement, reason=reason, devices=list(dict.fromkeys(waiting)), affects_stop=True))
+
+    def _sets_back(self, reset: Operation, rule: _KeptCount, stops: list[Operation]) -> bool:
+        """Whether the count goes back to zero by the very stop that has to keep it: directly, or because of what the stop switches off."""
+        ir = self.ir
+        if rule.said.only_reset:
+            return not self._pressed_for(reset) & set(rule.signals)
+        off = [negate(DeviceOn(id=d)) for d in dict.fromkeys([*rule.outputs, *(o.target for o in stops if ir.device(o.target))])]
+        moments = [as_states(trigger_expression(ir, ir.signal_trigger(o))) for o in stops] + [DeviceOn(id=d) for d in rule.signals]
+        when = as_states(trigger_expression(ir, reset.trigger))
+        return any(satisfying_values(all_of([m, *off])) is not None and satisfying_values(all_of([m, *off, negate(when)])) is None for m in moments)
+
+    def _read_resets_by_events(self) -> None:
+        """'When Sensor 2 detects a pallet, reset the count': at that moment, and not for as long as the pallet stays there. What is counted in
+        the meantime would be lost. A button is only pressed for a moment, so nothing changes there."""
+        for op in [o for o in self.ir.operations if o.target in self.counters and o.action == ActionType.RESET]:
+            trigger: Trigger = []
+            for alternative in op.trigger:
+                events = [c for c in map(self.ir.condition, alternative) if c.kind == ConditionKind.DEVICE_STATE and c.happens and not c.edge
+                          and self.ir.device(c.source).role == DeviceRole.INPUT and ("BUTTON" not in c.source or c.state == SignalState.OFF)]
+                edges = {c.id: self._condition(ConditionKind.DEVICE_STATE, c.source, c.state, text=c.text, happens=True,
+                                               edge="RISING" if c.state == SignalState.ON else "FALLING") for c in events}
+                # Two sensors together: the moment in which the second one follows.
+                trigger += [[edges[i] if i == e.id else i for i in alternative] for e in events] or [alternative]
+            if trigger != op.trigger:
+                op.trigger = trigger
+                self._describe(op)
 
     # -- states --------------------------------------------------------
 

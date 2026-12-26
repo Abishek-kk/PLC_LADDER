@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Iterable
 
 from .program_ir import MemoryRuleKind, MemoryScope
-from .restart_grammar import read_new_start, split_new_start
+from .restart_grammar import read_kept_count, read_new_start, split_kept_count, split_new_start
 
 _POWER = (
     r"(?:\bpower(?:[\s-]+(?:failures?|loss(?:es)?|outages?|cuts?|cycles?|cycling|interruptions?)"
@@ -75,12 +75,15 @@ class Reading:
     overrides_stop: bool = False
     button: str = ""  # see `NewStart`, like the next one
     after_stop: bool = False
+    noun: str = ""  # see `KeptCount`, like the next one
+    only_reset: bool = False
 
 
 def split_rules(sentence: str) -> list[str]:
     """Separate a rule about memory from the command it was added to."""
     joint = _OWN_SENTENCE.search(sentence)
-    return [sentence[:joint.start()], sentence[joint.end():]] if joint else split_new_start(sentence)
+    parts = [sentence[:joint.start()], sentence[joint.end():]] if joint else split_new_start(sentence)
+    return [rule for part in parts for rule in (not _ABOUT_POWER.search(part) and split_kept_count(part) or [part])]
 
 
 def _keeps(text: str) -> bool | None:
@@ -116,6 +119,8 @@ def read_rule(text: str, signals: Iterable[str] = ()) -> Reading | None:
             "at any moment."))
     if not _ABOUT_POWER.search(text) and (new := read_new_start(text)):
         return Reading(MemoryRuleKind.NEW_START, button=new.button, after_stop=new.after_stop)
+    if not _ABOUT_POWER.search(text) and (kept := read_kept_count(text)):
+        return Reading(MemoryRuleKind.KEEP_COUNT, MemoryScope.COUNTER, button=kept.button, noun=kept.noun, only_reset=kept.only_reset)
     if not _ABOUT_POWER.search(text) and (signals or not _RETENTIVE.search(text)):
         return None
     if any(not s.startswith("START_BUTTON") for s in signals):
