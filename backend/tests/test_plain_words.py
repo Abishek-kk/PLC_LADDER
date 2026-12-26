@@ -328,3 +328,33 @@ def test_a_press_before_a_command_is_its_condition():
     assert valid("Press Start. Run the motor.") == {"MOTOR": "START_BUTTON"}
     plc = Program("Press Start. After 5 seconds, turn on the lamp.")
     assert plc.press("START_BUTTON") == set() and plc.run(5) == {"INDICATOR_LAMP"}
+
+
+# ── What happens at a sensor ──
+
+@pytest.mark.parametrize("words", [
+    "When the bottle leaves Sensor 1", "When a box has left Sensor 1", "When the box has not left Sensor 1", "When the box exits Sensor 1",
+    "After the box departs Sensor 1", "When the box ignores Sensor 1", "When the bottle leaves the bottle sensor",
+    "When the box leaves Sensor 1 and Sensor 2 is active", "When the box leaves Sensor 1 or Sensor 2", "When Sensor 1 misses the box", "When Sensor 1 fails"])
+def test_a_verb_that_is_not_known_is_no_detection(words):
+    """Each of them was taken for the sensor being on, and that is the opposite for most of them."""
+    text = f"{words}, start the conveyor."
+    refused(text)
+    assert re.search(r"'leaves'|'left'|'exits'|'departs'|'ignores'|'not' means|state in 'sensor 1 (?:misses|fails)'", told(process_text(text)))
+
+
+@pytest.mark.parametrize("verb", ["enters", "reaches", "arrives at", "touches", "blocks", "passes", "activates"])
+def test_what_comes_to_a_sensor_is_detected(verb):
+    assert valid(f"When the box {verb} Sensor 1, start the conveyor.") == {"CONVEYOR": "SENSOR_1"}
+
+
+@pytest.mark.parametrize("state, logic", [("is free", "NOT SENSOR_1"), ("becomes free", "NOT SENSOR_1"), ("is uncovered", "NOT SENSOR_1"),
+                                          ("does not come on", "NOT SENSOR_1"), ("comes on", "SENSOR_1")])
+def test_a_sensor_that_is_free_or_does_not_come_on_is_off(state, logic):
+    assert valid(f"If Sensor 1 {state}, turn on the lamp.") == {"INDICATOR_LAMP": logic}
+
+
+@pytest.mark.parametrize("text", ["Press Start to run Motor 1. Leave it running until Stop is pressed.",
+                                  "When Start is pressed, Motor 1 comes on and remains on until Stop is pressed."])
+def test_leave_it_on_and_come_on_are_still_orders(text):
+    assert valid(text) == {"MOTOR_1": "(START_BUTTON OR MOTOR_1) AND NOT STOP_BUTTON"}

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 
-from .names import NO_NAME, PLACE
+from .names import NO_NAME, PLACE, THING
 
 # Words that join the others or say nothing about the logic.
 _JOINING = """the a an and or nor to for with then of by at in on into from as so but also it its this that these those there which who whom them they
@@ -24,7 +24,7 @@ permit permitted provided whichever match matches differ disagree state states u
 pushed pushing release released releases releasing hold holds held holding down begin begins began begun beginning end ends ended ending run runs
 running keep keeps set sets reset resets resetting cancel cancels abort aborts latch latches latched latching maintain maintains maintained memorize
 memorise stored come comes came goes went gets get turn turns turned switch switches switched activate activates activated active on zero wait waits
-waiting delay delays delayed time times timer timers count counts counted counting counter counters pass passes passed passing leaves leave
+waiting delay delays delayed time times timer timers count counts counted counting counter counters pass passes passed passing
 accumulate detect detects detected see sees sequence sequences cycle cycles process processes system everything repeat repeats repeated repeating
 alternating changes change takes priority move moves operate operates operated pulse pulses give gives done""".split()
 # Only where something is counted: "increase it by one", "when the counter reaches its target".
@@ -76,6 +76,8 @@ _READ_TOGETHER = re.compile(
     # a motor without a speed runs at full speed, and what is different is compared
     r"|\bat\s+full\s+speed\b|\b(?:are|is)\s+(?:different|opposite|equal|unequal)\b(?!\s+(?!and\b|or\b|then\b)[a-z])"
     r"|\bhave\s+(?:different|opposite|equal)\s+(?:states|values)\b|\bdiffers\s+from\b"
+    # "the box enters Sensor 1" is what Sensor 1 detects anyway, but "the box leaves Sensor 1" is the opposite
+    rf"|\b{THING}\s+(?:enters|reaches|touches|covers|blocks|crosses|interrupts|hits|triggers|arrives\s+at)\b|\b{THING}\s+(?:that|which)\s+leaves\b(?=\s*,)"
     # the things that a machine works on: "clamp the product with the cylinder", "reset the part counter"
     r"|\b(?:products?|parts?|pieces?|items?|objects?|box(?:es)?|bottles?|units?|workpieces?|components?|packages?)\b")
 # "Count each filled bottle with Sensor 1": every signal of the sensor is counted, whatever the bottles are called.

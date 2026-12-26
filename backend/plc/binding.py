@@ -141,7 +141,7 @@ _ON_WORDS = (
 )
 _OFF_WORDS = (
     r"off|inactive|released|releases|deactivated|deactivates|stopped|stops|de-?energi[sz]ed|disabled|"
-    r"clear|cleared|clears|lost|loses|finished|finishes|completed|completes|idle|absent|missing|false"
+    r"clear|cleared|clears|free|uncovered|unblocked|lost|loses|finished|finishes|completed|completes|idle|absent|missing|false"
 )
 _CONTEXT_WORDS = (  # their meaning depends on the device, see _context_word_is_off
     r"open(?:ed|s)?|close[ds]?|shut|high|full|filled|above|low|empty|drained|below|healthy|normal|ok|okay"
@@ -190,12 +190,14 @@ def _context_word_is_off(word: str, device: str, is_input: bool) -> bool:
     return False
 
 
-_PREDICATE = _predicate(_ON_WORDS, _OFF_WORDS)
+_PREDICATE = _predicate(rf"{_ON_WORDS}|comes?\s+on", _OFF_WORDS)
 _OUTPUT_PREDICATE = _predicate(f"{_ON_WORDS}|{_BARE_ON}|set|latched", f"{_OFF_WORDS}|{_BARE_OFF}|reset|unlatched")
 
 _UNKNOWN_STATE = re.compile(
     r"\s+(?:is|are|was|were|becomes?|gets?|goes|remains?|stays?)\s+(?P<neg>not\s+|no\s+longer\s+)?(?P<word>[a-z]+)\b"
     r"|\s+(?P<verb>(?!is\b|as\b|has\b|this\b|its\b)[a-z]{3,}s)\b")
+
+_GIVES_A_SIGNAL = {"sees", "signals", "fires", "responds", "reacts", "gives", "reports", "shows", "indicates", "reads"}
 
 # "Sensor 1 is active but Sensor 2 is not": the state word of the condition before it still applies.
 _ELLIPSIS = re.compile(r"\s+(?:is|are|does|has)(?P<neg>\s+not)?(?=\s*(?:$|[,.)]|\b(?:and|or|but|when|if|then)\b))")
@@ -284,7 +286,7 @@ _BUTTON_PRESS = re.compile(r"\b(?:press|push|hit|click)(?:es|ed|ing)?\b(?:\s+[\w
 _NUMBER = re.compile(r"\b\d+(?:\.\d+)?\b")
 
 _HOLD_BEFORE = re.compile(
-    r"\b(?:keep|keeps|keeping|maintain|maintaining|hold|holding|leave|leaves|leaving)\b(?P<subject>.{0,40}?)"
+    r"\b(?:keep|keeps|keeping|maintain|maintaining|hold|holding|leave|leaving)\b(?P<subject>.{0,40}?)"
     r"\b(?:running|on|active|energi[sz]ed|operating|open|extended|clamped)\b")
 _HOLD_AFTER = re.compile(
     r"\b(?:continues?|stays?|remains?)\b.{0,20}?\b(?:to\s+run|running|on|active|energi[sz]ed|operating)\b")
@@ -838,6 +840,9 @@ class _Binder:
             return False
         if self._is_button(m):
             self.problems.append(f"The state in '{self.text[m.start:unknown.end()]}' was not understood. Say 'is pressed' or 'is released'.")
+            return False
+        if unknown.group("verb") and unknown.group("verb") not in _GIVES_A_SIGNAL:  # "Sensor 1 fails", "Sensor 1 misses the box"
+            self.problems.append(f"The state in '{self.text[m.start:unknown.end()]}' was not understood. Say 'is active' or 'is not active'.")
             return False
         off = bool(unknown.group("neg"))
         m.end = unknown.end()

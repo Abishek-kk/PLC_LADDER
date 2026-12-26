@@ -61,6 +61,10 @@ _BEFORE_OUTPUT = {"run", "open", "close", "extend", "retract", "sound", "silence
 _BEFORE_INPUT = {"when", "whenever", "if", "once", "until", "till", "unless", "while", "after", "at", "press", "push", "pressing", "pushing", "release",
                  "releasing", "hold", "holding", "hit", "using", "from", "not", "nor", "than", "as", "before", "prevent", "inhibit", "block", "passed",
                  "past", "with", "by", "of"}
+# "the box leaves sensor 1", "the bottle ignores the cap sensor": what a thing does belongs to no name.
+THING = (r"(?:products?|parts?|pieces?|items?|objects?|box(?:es)?|bottles?|units?|workpieces?|components?|packages?|cartons?|crates?|pallets?|trays?|cans?|"
+         r"jars?|bags?|containers?|vehicles?|cars?|trucks?|tablets?|caps?)")
+_THING_DOES = re.compile(rf"\b{THING}\s+(?:(?:has|have)\s+(?:not\s+)?(?:yet\s+)?(?=[a-z])|(?=[a-z]+(?<!s)s\b))")
 # "Start left motor 1": with a number, only these words are taken for a name without "the". Any other one may be a word that was misheard.
 _USUAL_NAME = set("left right main front rear back upper lower top bottom inner outer middle inlet outlet fill filling drain draining feed infeed outfeed "
                   "discharge supply mixing mixer cooling heating exhaust drilling cutting hydraulic pneumatic vacuum water oil air coolant spare standby "
@@ -605,6 +609,7 @@ def _description(kind: Kind, before: str, is_subject: bool, numbered: bool, othe
     said_before = _BEFORE_NAME if kind.is_light else _BEFORE_INPUT if kind.is_input else _BEFORE_NAME | _BEFORE_INPUT | _BEFORE_OUTPUT
     clause = re.search(r"[^,.;:()]*$", before)
     tokens = [(m.group(), clause.start() + m.start()) for m in re.finditer(r"[a-z0-9]+(?:-[a-z0-9]+)*", clause.group()) if clause.start() + m.start() >= other]
+    does = {m.end() for m in _THING_DOES.finditer(before)}
     words: list[tuple[str, int]] = []
     for word, at in reversed(tokens):
         if numbered and word in _OF_SEVERAL | _ONE_OF_THEM:
@@ -613,7 +618,7 @@ def _description(kind: Kind, before: str, is_subject: bool, numbered: bool, othe
             while words and words[0][0].isdigit():
                 words.pop(0)
             return *_result(kind, words, word, at), False, ""
-        if word in ends or NO_NAME.fullmatch(word) or len(words) == 5:
+        if word in ends or at in does or NO_NAME.fullmatch(word) or len(words) == 5:
             break
         words.insert(0, (word, at))
     # Without "the" the name ends at the command: "turn on batch complete light".
@@ -623,7 +628,7 @@ def _description(kind: Kind, before: str, is_subject: bool, numbered: bool, othe
         if word.isdigit() and i and _DEVICE_WORD.fullmatch(tokens[i - 1][0]):
             words.insert(0, (word, at))  # "when motor 1 overload trips"
             continue
-        if word in ends | _STATES | levels | (set() if kind.is_light else said_before) or word.isdigit() or NO_NAME.fullmatch(word) \
+        if word in ends | _STATES | levels | (set() if kind.is_light else said_before) or word.isdigit() or at in does or NO_NAME.fullmatch(word) \
                 or numbered and word in _OF_SEVERAL:
             boundary = word
             break
